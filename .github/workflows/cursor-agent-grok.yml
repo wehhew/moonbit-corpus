@@ -1,6 +1,7 @@
 # grok娘：按模式启动 Cursor Cloud Agent。
 # 人设不在本分支，运行时从 persona ref（默认 agent-persona/grok）稀疏检出。
 # 评论、标题、正文只经 env 进入 Python，禁止拼进 shell。
+# 安全与路由校验通过后，先给评论、Issue 或 PR 打 eyes，再调用 Cloud Agents API。失败只告警。
 
 name: grok娘
 
@@ -117,6 +118,7 @@ jobs:
         env:
           CURSOR_API_KEY: ${{ secrets.CURSOR_API_KEY }}
           GH_TOKEN: ${{ github.token }}
+          GITHUB_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           EVENT_NAME: ${{ github.event_name }}
           EVENT_ACTION: ${{ github.event.action }}
@@ -131,6 +133,7 @@ jobs:
           ISSUE_AUTHOR_ASSOCIATION: ${{ github.event.issue.author_association }}
           ISSUE_CREATED_AT: ${{ github.event.issue.created_at }}
           ISSUE_IS_PR: ${{ github.event.issue.pull_request && 'true' || 'false' }}
+          COMMENT_ID: ${{ github.event.comment.id }}
           COMMENT_BODY: ${{ github.event.comment.body }}
           COMMENT_ASSOCIATION: ${{ github.event.comment.author_association }}
           COMMENT_USER_TYPE: ${{ github.event.comment.user.type }}
@@ -171,9 +174,11 @@ jobs:
           API_URL = "https://api.cursor.com/v1/agents"
           ALLOWED = {"OWNER", "MEMBER", "COLLABORATOR"}
           WORK_LABELS = {"todo", "agent:grok"}
+          TRIGGERS = ("@grok", "/grok", "@cursor")
           LOGIN_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$")
           REF_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,200}$")
           NUMBER_RE = re.compile(r"^[1-9][0-9]{0,8}$")
+          COMMENT_ID_RE = re.compile(r"^[1-9][0-9]{0,17}$")
           AGENT_ID_RE = re.compile(r"^bc-[A-Za-z0-9-]{8,80}$")
           CONNECTIVITY_PROMPT = (
               "只读连通性测试：确认你可以读取本仓库与 grok 人设，并用中文简短回复已连通。"
@@ -264,6 +269,10 @@ jobs:
 
           def has_work_label(names):
               return any(is_work_label(name) for name in names)
+
+          def has_trigger(body):
+              folded = (body or "").casefold()
+              return any(token in folded for token in TRIGGERS)
 
           def clean_number(raw):
               value = (raw or "").strip()
@@ -417,6 +426,8 @@ jobs:
               if event == "issue_comment":
                   assert_not_bot(sender_type, env("COMMENT_USER_TYPE"))
                   assert_association("commenter", env("COMMENT_ASSOCIATION"))
+                  if not has_trigger(env("COMMENT_BODY")):
+                      skip("Comment does not mention @grok, /grok, or @cursor. Skipping.")
                   if env("ISSUE_IS_PR") == "true":
                       return "review-pr"
                   labels = parse_labels(env("ISSUE_LABELS_JSON"))
@@ -702,10 +713,109 @@ jobs:
               print(f"agent_url={agent_url}")
               return agent_id, agent_url, True
 
+          def github_token():
+              return env("GH_TOKEN").strip() or env("GITHUB_TOKEN").strip()
+
+          def post_eyes(url):
+              token = github_token()
+              if not token:
+                  print(
+                      "WARNING: eyes reaction skipped because GH_TOKEN and GITHUB_TOKEN are empty. Continuing."
+                  )
+                  return
+              request = urllib.request.Request(
+                  url,
+                  data=json.dumps({"content": "eyes"}).encode("utf-8"),
+                  headers={
+                      "Authorization": f"Bearer {token}",
+                      "Accept": "application/vnd.github+json",
+                      "Content-Type": "application/json",
+                      "X-GitHub-Api-Version": "2022-11-28",
+                      "User-Agent": "moonbit-corpus-grok-workflow",
+                  },
+                  method="POST",
+              )
+              try:
+                  with urllib.request.urlopen(request, timeout=30) as response:
+                      final = urllib.parse.urlparse(response.geturl())
+                      if final.netloc != "api.github.com":
+                          print(
+                              "WARNING: eyes reaction response came from an unexpected host. Continuing."
+                          )
+                          return
+                      status = response.status
+                      response.read()
+              except urllib.error.HTTPError as exc:
+                  detail = ""
+                  try:
+                      detail = exc.read().decode("utf-8", "replace")[:300]
+                  except Exception:
+                      detail = ""
+                  print(
+                      f"WARNING: eyes reaction failed with HTTP {exc.code}: {redact(detail)}. Continuing."
+                  )
+                  return
+              except Exception as exc:
+                  print(f"WARNING: eyes reaction failed: {redact(str(exc))}. Continuing.")
+                  return
+              if status not in (200, 201):
+                  print(f"WARNING: eyes reaction returned HTTP {status}. Continuing.")
+                  return
+              target = urllib.parse.urlparse(url).path
+              print(f"eyes reaction status={status} target={target}")
+
+          def acknowledge():
+              # route() 已通过。打表情是 best-effort，请求失败不能挡住后面的 Cursor API。
+              # 编号先全部校验再发送，避免一个非法编号已经打上表情后又中止。
+              # clean_number/die 抛出的 SystemExit 是校验失败，不在这里吞掉。
+              event = env("EVENT_NAME")
+              try:
+                  if event == "issue_comment":
+                      comment_id = env("COMMENT_ID").strip()
+                      if not COMMENT_ID_RE.fullmatch(comment_id):
+                          print(
+                              "WARNING: eyes reaction skipped because the comment id is missing or invalid. Continuing."
+                          )
+                          return
+                      post_eyes(
+                          "https://api.github.com/repos/"
+                          f"{CANONICAL_REPO}/issues/comments/{comment_id}/reactions"
+                      )
+                      return
+                  numbers = []
+                  if event == "issues":
+                      numbers.append(clean_number(env("ISSUE_NUMBER")))
+                  elif event == "pull_request":
+                      numbers.append(clean_number(env("PR_NUMBER")))
+                  elif event == "workflow_dispatch":
+                      numbers.append(clean_number(env("INPUT_ISSUE_NUMBER")))
+                      numbers.append(clean_number(env("INPUT_PR_NUMBER")))
+                  else:
+                      return
+                  sent = []
+                  for number in numbers:
+                      if not number or number in sent:
+                          continue
+                      sent.append(number)
+                      post_eyes(
+                          f"https://api.github.com/repos/{CANONICAL_REPO}/issues/{number}/reactions"
+                      )
+                  if event == "workflow_dispatch" and not sent:
+                      print(
+                          "workflow_dispatch has no issue or pull request number; skipped the eyes reaction"
+                      )
+                  elif event != "workflow_dispatch" and not sent:
+                      print(
+                          "WARNING: eyes reaction skipped because the issue or pull request number is missing. Continuing."
+                      )
+              except Exception as exc:
+                  print(f"WARNING: eyes reaction failed: {redact(str(exc))}. Continuing.")
+
           def main():
               if env("REPO") and env("REPO") != CANONICAL_REPO:
                   die(f"ERROR: this workflow only runs for {CANONICAL_REPO}.")
               mode = route()
+              acknowledge()
               print(f"mode={mode}")
               api_key = require_api_key()
               persona = load_persona()
