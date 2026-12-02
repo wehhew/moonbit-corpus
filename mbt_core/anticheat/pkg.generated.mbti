@@ -1,0 +1,33 @@
+// Generated using `moon info`, DON'T EDIT IT
+package "wehhew/mbt_core/anticheat"
+
+import {
+  "moonbitlang/core/json",
+}
+
+// Values
+pub fn scan_candidate(filename~ : String, source~ : String, allow_abort? : Bool) -> AnticheatReport
+
+// Errors
+
+// Types and methods
+#derive(Eq, @json.ToJson)
+pub(all) struct AnticheatReport {
+  filename : String
+  passed : Bool
+  has_parse_error : Bool
+  has_test_block : Bool
+  has_init_fn : Bool
+  has_main_fn : Bool
+  has_extern : Bool
+  has_abort_or_panic_stub : Bool
+  has_suppressed_attrs : Bool
+  has_shadowed_assertions : Bool
+  has_stdout_spoof_literal : Bool
+  has_double_option_antipattern : Bool
+  violations : Array[String]
+}
+
+// Type aliases
+
+// Traits

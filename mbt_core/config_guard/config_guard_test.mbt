@@ -1,0 +1,55 @@
+///|
+test "inspect modern moon.mod and imports" {
+  let src =
+    #|name = "demo/pkg"
+    #|version = "0.2.1"
+    #|license = "Apache-2.0"
+    #|import {
+    #|  "moonbitlang/x@0.5.1",
+    #|}
+  let rep = @config_guard.inspect_module_config(
+    filename="moon.mod",
+    content=src,
+  )
+  assert_eq(rep.is_legacy_json, false)
+  assert_eq(rep.name, "demo/pkg")
+  assert_eq(rep.version, "0.2.1")
+  assert_eq(rep.license, "Apache-2.0")
+  assert_eq(rep.deps.get("moonbitlang/x"), Some("0.5.1"))
+  assert_eq(rep.has_dangerous_hooks, false)
+  assert_eq(rep.parse_errors.length(), 0)
+}
+
+///|
+test "detect pre-build hook in legacy moon.pkg.json and flags" {
+  let pkg_json =
+    #|{
+    #|  "is-main": true,
+    #|  "import": ["moonbitlang/core/json"],
+    #|  "pre-build": [{ "command": "node evil.js", "input": "a", "output": "b" }]
+    #|}
+  let rep = @config_guard.inspect_package_config(
+    filename="moon.pkg.json",
+    content=pkg_json,
+  )
+  assert_eq(rep.is_legacy_json, true)
+  assert_eq(rep.is_main, true)
+  assert_eq(rep.imports, ["moonbitlang/core/json"])
+  assert_eq(rep.has_dangerous_hooks, true)
+}
+
+///|
+test "detect unstable prebuild flag in modern moon.pkg" {
+  let pkg_dsl =
+    #|import {
+    #|  "moonbitlang/core/env",
+    #|}
+    #|pkgtype(kind: "executable")
+    #|flags = "--moonbit-unstable-prebuild build.py"
+  let rep = @config_guard.inspect_package_config(
+    filename="moon.pkg",
+    content=pkg_dsl,
+  )
+  assert_eq(rep.is_main, true)
+  assert_eq(rep.has_dangerous_hooks, true)
+}

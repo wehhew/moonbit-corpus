@@ -52,16 +52,21 @@ $rulesetPayload = @{
 $tmpFile = [System.IO.Path]::GetTempFileName()
 try {
     [System.IO.File]::WriteAllText($tmpFile, $rulesetPayload, (New-Object System.Text.UTF8Encoding($false)))
+    $prevPref = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
     $output = gh api --method POST "repos/$Repo/rulesets" --input $tmpFile 2>&1
-    if ($LASTEXITCODE -eq 0) {
+    $rc = $LASTEXITCODE
+    $ErrorActionPreference = $prevPref
+
+    if ($rc -eq 0) {
         Write-Host "  -> GitHub server-side Ruleset 'protect-main-and-dev' enabled successfully!" -ForegroundColor Green
     } else {
-        $msg = $output -join "`n"
+        $msg = ($output | Out-String)
         if ($msg -match "Upgrade to GitHub Pro or make this repository public") {
             Write-Host "  -> Notice: Repository '$Repo' is currently Private on GitHub Free (HTTP 403)." -ForegroundColor Yellow
             Write-Host "     Local .githooks/pre-push is ACTIVE. Re-run this script after switching '$Repo' to Public or upgrading to Pro." -ForegroundColor Yellow
         } else {
-            throw "gh api failed: $msg"
+            throw "gh api failed (exit $rc): $msg"
         }
     }
 } finally {

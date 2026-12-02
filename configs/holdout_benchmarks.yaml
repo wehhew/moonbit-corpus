@@ -1,0 +1,52 @@
+# Locked holdout benchmarks excluded from all CPT, SFT, and RL training splits.
+
+huggingface_benchmarks:
+  - dataset_id: "Devy1/humaneval-no-resource"
+    split: "moonbit"
+    expected_rows: 154
+    spdx: "MIT"
+  - dataset_id: "Devy1/mbpp-no-resource"
+    split: "moonbit"
+    expected_rows: 355
+    spdx: "MIT"
+  - dataset_id: "Devy1/mceval-hard"
+    split: "moonbit"
+    expected_rows: 227
+    spdx: "CC-BY-SA-4.0"
+
+swe_agi_holdout:
+  repo: "moonbitlang/SWE-AGI"
+  eval_repo: "moonbitlang/SWE-AGI-Eval"
+  tasks:
+    - "c99"
+    - "capnp"
+    - "cdcl"
+    - "csv"
+    - "ecma262"
+    - "git_object"
+    - "hpack"
+    - "html5"
+    - "ini"
+    - "jq"
+    - "lua"
+    - "protobuf"
+    - "pug"
+    - "python"
+    - "r6rs"
+    - "toml"
+    - "uri"
+    - "url"
+    - "wasm"
+    - "xml"
+    - "yaml"
+    - "zip"
+
+decontamination:
+  normalized_token_kgram: 15
+  extract_test_io_fingerprints: true
+  repo_name_block_patterns:
+    - "(?i)humaneval"
+    - "(?i)mbpp"
+    - "(?i)mceval"
+    - "(?i)swe-agi"
+    - "(?i)leetcode"

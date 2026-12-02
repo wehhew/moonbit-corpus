@@ -1,0 +1,71 @@
+# Upstream authoritative sources and version pins for moonbit-corpus.
+
+toolchain:
+  moon_version: "0.1.20261126"
+  moonc_version: "v1.0.0-rc1+3c0520448"
+
+mooncakes_registry:
+  git_index_url: "https://mooncakes.io/git/index"
+  modules_api_url: "https://mooncakes.io/api/v0/modules"
+  statistics_api_url: "https://mooncakes.io/api/v0/modules/statistics"
+  download_url_template: "https://download.mooncakes.io/user/{module_name}/{version}.zip"
+  max_major_fallback_attempts: 1
+
+official_permissive_repos:
+  - repo: "moonbitlang/core"
+    url: "https://github.com/moonbitlang/core.git"
+    spdx: "Apache-2.0"
+    stage_lock: "cpt_only"
+  - repo: "moonbitlang/async"
+    url: "https://github.com/moonbitlang/async.git"
+    spdx: "Apache-2.0"
+    stage_lock: "cpt_only"
+  - repo: "moonbitlang/parser"
+    url: "https://github.com/moonbitlang/parser.git"
+    spdx: "Apache-2.0"
+    stage_lock: "cpt_only"
+  - repo: "moonbitlang/quickcheck"
+    url: "https://github.com/moonbitlang/quickcheck.git"
+    spdx: "Apache-2.0"
+    stage_lock: "cpt_only"
+  - repo: "moonbitlang/moonbit-agent-guide"
+    url: "https://github.com/moonbitlang/moonbit-agent-guide.git"
+    spdx: "Apache-2.0"
+    stage_lock: "cpt_or_sft"
+  - repo: "moonbitlang/openseek"
+    url: "https://github.com/moonbitlang/openseek.git"
+    spdx: "Apache-2.0"
+    stage_lock: "auto"
+  - repo: "moonbitlang/mbtcc"
+    url: "https://github.com/moonbitlang/mbtcc.git"
+    spdx: "Apache-2.0"
+    stage_lock: "auto"
+  - repo: "moonbitlang/wasm5"
+    url: "https://github.com/moonbitlang/wasm5.git"
+    spdx: "Apache-2.0"
+    stage_lock: "auto"
+  - repo: "moonbitlang/BuildYourOwnMBT"
+    url: "https://github.com/moonbitlang/BuildYourOwnMBT.git"
+    spdx: "Apache-2.0"
+    stage_lock: "auto"
+
+official_docs:
+  repo: "moonbitlang/moonbit-docs"
+  url: "https://github.com/moonbitlang/moonbit-docs.git"
+  require_full_clone: true
+  prose_cc_by_sa_cutoff_utc: "2024-07-04T00:00:00Z"
+  apache2_code_dirs:
+    - "next/sources"
+    - "next/example"
+
+explicitly_excluded_repos:
+  - repo: "moonbitlang/moonbit-textbook"
+    reason: "Copyright reserved (All rights reserved)"
+  - repo: "moonbitlang/moonbit-course"
+    reason: "Prose licensed under CC-BY-NC-ND-4.0"
+  - repo: "moonbitlang/moonbit-compiler"
+    reason: "MoonBit Public Source License v1"
+  - repo: "moonbitlang/SWE-AGI"
+    reason: "Locked holdout benchmark"
+  - repo: "moonbitlang/SWE-AGI-Eval"
+    reason: "Locked holdout benchmark trajectories"

@@ -1,0 +1,37 @@
+# Runtime execution, sandbox, deduplication, and split-routing configuration.
+
+paths:
+  data_root: "data"
+  raw_dir: "data/raw"
+  manifests_dir: "data/manifests"
+  work_pool_dir: "data/work_pool"
+  parquet_dir: "data/parquet"
+  reports_dir: "data/reports"
+  wasm_policy_file: "configs/empty_wasm_policy.json"
+
+sandbox:
+  worker_pool_size: 4
+  compile_timeout_sec: 45.0
+  test_timeout_sec: 15.0
+  job_memory_limit_mb: 1024
+  max_output_bytes: 1048576
+  lru_cache_size: 4096
+
+quality_filters:
+  min_non_template_lines: 30
+  max_single_line_chars: 1000
+  max_avg_line_chars: 200
+  max_file_bytes: 102400
+  min_gzip_ratio: 0.12
+  max_snapshot_literal_bytes: 1024
+  minhash_num_perm: 128
+  minhash_jaccard_threshold: 0.85
+  max_single_cluster_token_share: 0.08
+
+split_routing:
+  rl_exclusive_cluster_ratio: 0.18
+  rl_val_ratio_within_rl: 0.10
+  random_seed: 20261202
+
+tokenizer:
+  default_hf_tokenizer: "Qwen/Qwen2.5-Coder-7B"
