@@ -1,0 +1,28 @@
+#!/bin/sh
+# Local branch protection hook for moonbit-corpus.
+# Blocks direct pushes, force-pushes, and branch deletions targeting 'main' or 'dev'.
+# Activate via: git config core.hooksPath .githooks
+
+remote="$1"
+url="$2"
+
+while read local_ref local_sha remote_ref remote_sha
+do
+    case "$remote_ref" in
+        refs/heads/main|refs/heads/dev)
+            branch_name="${remote_ref#refs/heads/}"
+            echo "==================================================================" >&2
+            echo "[BLOCKED] Direct push to protected branch '$branch_name' is forbidden." >&2
+            echo "Remote: $remote ($url)" >&2
+            echo "" >&2
+            echo "Standard workflow:" >&2
+            echo "  1. Cut a feature branch from 'dev': git checkout -b feat/<topic> dev" >&2
+            echo "  2. Push the feature branch:         git push -u origin feat/<topic>" >&2
+            echo "  3. Open a Pull Request into 'dev' (and from 'dev' into 'main' for releases)." >&2
+            echo "==================================================================" >&2
+            exit 1
+            ;;
+    esac
+done
+
+exit 0

@@ -27,6 +27,7 @@ wandb/
 *.parquet
 *.arrow
 *.jsonl
+!tests/**/*.jsonl
 *.jsonl.zst
 *.zst
 *.pt
@@ -37,8 +38,11 @@ wandb/
 *.gguf
 
 # MoonBit
+_build/
 target/
 .mooncakes/
+.moonagent/
+symbols.jsonl
 
 # Environment & secrets
 .env
