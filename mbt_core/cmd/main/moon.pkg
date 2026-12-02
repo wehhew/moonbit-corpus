@@ -1,0 +1,14 @@
+import {
+  "wehhew/mbt_core/config_guard",
+  "wehhew/mbt_core/ast_analyzer",
+  "wehhew/mbt_core/anticheat",
+  "wehhew/mbt_core/mutator",
+  "moonbitlang/core/env",
+  "moonbitlang/core/json",
+  "moonbitlang/core/string",
+  "moonbitlang/x/fs",
+}
+
+supported_targets = "+wasm"
+
+pkgtype(kind: "executable")

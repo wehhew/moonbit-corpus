@@ -1,0 +1,33 @@
+// Generated using `moon info`, DON'T EDIT IT
+package "wehhew/mbt_core/mutator"
+
+import {
+  "moonbitlang/core/json",
+}
+
+// Values
+pub fn inject_compile_error(String, Int32) -> ErrorMutation?
+
+pub fn migrate_legacy_assertions(String) -> MigrationResult
+
+// Errors
+
+// Types and methods
+#derive(Eq, @json.ToJson)
+pub(all) struct ErrorMutation {
+  mutated_source : String
+  mutation_kind : String
+  mutated_line : Int32
+}
+
+#derive(Eq, @json.ToJson)
+pub(all) struct MigrationResult {
+  migrated_source : String
+  changed : Bool
+  replaced_count : Int32
+  replaced_macros : Array[String]
+}
+
+// Type aliases
+
+// Traits
