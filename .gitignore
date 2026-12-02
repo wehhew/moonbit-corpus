@@ -16,10 +16,19 @@ build/
 .ipynb_checkpoints/
 
 # ML artifacts, checkpoints & datasets
+data/
+raw/
+processed/
+datasets/
 checkpoints/
 outputs/
 logs/
 wandb/
+*.parquet
+*.arrow
+*.jsonl
+*.jsonl.zst
+*.zst
 *.pt
 *.pth
 *.bin

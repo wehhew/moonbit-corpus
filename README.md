@@ -1,3 +1,3 @@
-# moonbit-cpt-rl
+# moonbit-corpus
 
-通过继续预训练（Continued Pre-Training）与后训练强化学习（Post-Training RL），让模型学会 MoonBit。
+面向大模型继续预训练（CPT）、微调（SFT）与后训练强化学习（RL）的 MoonBit 训练语料集成项目。
