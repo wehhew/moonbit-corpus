@@ -1129,3 +1129,85 @@ def test_audit_regressions_generic_method_mbti_pruning_and_ndarray_containers() 
         }
     )
     assert prov["repo_cluster_id"] == "cluster_box123456789"
+
+
+def test_grok_review_regressions_receiver_generics_manifest_and_legacy_try_q(tmp_path: Path) -> None:
+    # 1. `signature_preserves_parameter_names` MUST accept `Type[T]::method` with named params
+    #    and MUST STILL reject `.mbti` parameter-erased `Type[T]::method(Type[T])`!
+    assert signature_preserves_parameter_names(
+        "pub fn[T] Box[T]::unbox(self : Box[T]) -> T"
+    )
+    assert signature_preserves_parameter_names(
+        "pub fn[K, V] Map[K, V]::get(self : Map[K, V], key : K) -> V?"
+    )
+    assert signature_preserves_parameter_names(
+        "pub fn Box::unbox[T](self : Box[T]) -> T"
+    )
+    assert not signature_preserves_parameter_names(
+        "pub fn Box[T]::unbox(Box[T]) -> T"
+    )
+    assert not signature_preserves_parameter_names(
+        "pub fn[T] Box[T]::unbox(Box[T]) -> T"
+    )
+    assert not signature_preserves_parameter_names(
+        "pub fn[K, V] Map[K, V]::get(Map[K, V], K) -> V?"
+    )
+
+    # 2. End-to-end `build_docstring_to_code_pairs` on `pub fn[T] Box[T]::unbox(self : Box[T]) -> T`
+    #    must emit the SFT pair (NOT drop it!) and strip `Box[T]::unbox(Box[T])` from `.mbti` context.
+    box_mbti = (
+        'package "acme/box"\n\n'
+        "pub struct Box[T] {\n  val : T\n}\n"
+        "pub fn[T] Box[T]::unbox(Box[T]) -> T\n"
+        "pub fn[T] Box[T]::peek(Box[T]) -> T\n"
+    )
+    box_mbt = (
+        "///|\n"
+        "pub struct Box[T] {\n  val : T\n}\n\n"
+        "///|\n"
+        "/// Extract the inner value stored in `self`.\n"
+        "pub fn[T] Box[T]::unbox(self : Box[T]) -> T {\n"
+        "  self.val\n"
+        "}\n"
+    )
+    mock_pool: Any = _MockOfflinePool()
+    recs = build_docstring_to_code_pairs(
+        _make_routed_record(candidate_id="box_cand", module_or_repo="acme/box"),
+        {"pkg.generated.mbti": box_mbti, "box.mbt": box_mbt},
+        pool=mock_pool,
+        bridge=None,
+        moonc_version="v1.0.0-rc1+3c0520448",
+    )
+    assert len(recs) == 1
+    prompt_txt = recs[0].messages[1]["content"]
+    assert "pub fn[T] Box[T]::unbox(self : Box[T]) -> T" in prompt_txt
+    assert "Box[T]::unbox(Box[T])" not in prompt_txt
+    assert "Box[T]::peek(Box[T])" in prompt_txt
+
+    # 3. Static `f?(...)` legacy Result-call syntax detection vs valid 1.0 `try? (...)`
+    assert has_legacy_bang_call("pub fn f(s : String) -> Result[Int, Error] { parse_int?(s) }")
+    assert not has_legacy_bang_call("pub fn f(s : String) -> Result[Int, Error] { try? (parse_int(s)) }")
+
+    # 4. Empty `spdx_license` rejected by `validate_sft_routing_gate`
+    for bad_spdx in ("", "  ", "UNKNOWN", "NOASSERTION"):
+        with pytest.raises(ValueError, match="spdx_license"):
+            validate_sft_routing_gate(
+                _make_routed_record(spdx_license=bad_spdx).to_row_dict()
+            )
+
+    # 5. `build_sft_dataset(..., parquet_output_path=...)` writes both Parquet and `sft_manifest.json`
+    pq_path = tmp_path / "sft_permissive" / "train.parquet"
+    built = build_sft_dataset(
+        [SftCandidateInput(routing=_make_routed_record(), files={"box.mbt": box_mbt, "pkg.generated.mbti": box_mbti})],
+        pool=mock_pool,
+        bridge=None,
+        moonc_version="v1.0.0-rc1+3c0520448",
+        parquet_output_path=pq_path,
+    )
+    assert len(built) >= 1
+    assert pq_path.is_file()
+    manifest_path = pq_path.parent / "sft_manifest.json"
+    assert manifest_path.is_file()
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    assert manifest["stage"] == "sft"
+    assert manifest["total_records"] == len(built)

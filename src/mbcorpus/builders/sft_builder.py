@@ -133,18 +133,18 @@ _KEYWORDS_NOT_BANG_CALL: frozenset[str] = frozenset(
     }
 )
 
-_LEGACY_BANG_CALL_RE = re.compile(r"\b([a-z_][A-Za-z0-9_]*)!\s*\(")
+_LEGACY_BANG_CALL_RE = re.compile(r"\b([a-z_][A-Za-z0-9_]*)[!?]\s*\(")
 _LEGACY_ASSERT_MACRO_RE = re.compile(
     r"\b(assert_eq|assert_ne|assert_true|assert_false|inspect|fail)!\s*\("
 )
 _LEGACY_GENERIC_HEADER_RE = re.compile(
     r"^(\s*(?:pub(?:\([^)]*\))?\s+)?(?:priv\s+)?(?:async\s+)?)fn\s+"
-    r"((?:[A-Z][A-Za-z0-9_]*\s*::\s*)?[A-Za-z_][A-Za-z0-9_]*)\s*(\[[^\n\]]+\])\s*\(",
+    r"((?:[A-Z][A-Za-z0-9_]*(?:\s*\[[^\]]*\])?\s*::\s*)?[A-Za-z_][A-Za-z0-9_]*)\s*(\[[^\n\]]+\])\s*\(",
     re.MULTILINE,
 )
 _MODERN_GENERIC_HEADER_RE = re.compile(
     r"^(\s*(?:pub(?:\([^)]*\))?\s+)?(?:priv\s+)?(?:async\s+)?)fn\s*(\[[^\n\]]+\])\s+"
-    r"((?:[A-Z][A-Za-z0-9_]*\s*::\s*)?[a-z_][A-Za-z0-9_]*)\s*\(",
+    r"((?:[A-Z][A-Za-z0-9_]*(?:\s*\[[^\]]*\])?\s*::\s*)?[a-z_][A-Za-z0-9_]*)\s*\(",
     re.MULTILINE,
 )
 _INTERNAL_PACKAGE_TYPE_RE = re.compile(
@@ -376,10 +376,12 @@ def validate_sft_routing_gate(
     stage_lock = str(row.get("stage_lock") or "")
     repo_cluster_id = str(row.get("repo_cluster_id") or "").strip()
 
-    if row.get("contaminated"):
+    if row.get("contaminated") or row.get("decontam_clean") is False:
         raise ValueError(f"SFT gate rejected contaminated candidate {cand_id!r}")
     if row.get("has_dangerous_hooks"):
         raise ValueError(f"SFT gate rejected quarantined build-script candidate {cand_id!r}")
+    if row.get("license_ok") is False:
+        raise ValueError(f"SFT gate rejected license-disallowed candidate {cand_id!r}")
 
     if assigned_cluster != "cpt_cluster":
         raise ValueError(
@@ -394,6 +396,12 @@ def validate_sft_routing_gate(
             f"'sft' not in allowed_stages={list(allowed_stages)!r} (stage_lock={stage_lock!r})"
         )
 
+    if "rl" in allowed_stages:
+        raise ValueError(
+            f"SFT split-isolation violation for candidate {cand_id!r}: "
+            f"forbidden 'rl' stage found in allowed_stages={list(allowed_stages)!r}"
+        )
+
     if stage_lock in ("cpt_only", "docs_cc_by_sa"):
         raise ValueError(
             f"SFT stage-lock violation for candidate {cand_id!r}: "
@@ -405,6 +413,12 @@ def validate_sft_routing_gate(
             f"SFT license violation for candidate {cand_id!r}: "
             f"license_status={license_status!r} (spdx={spdx_license!r}; "
             f"sft_permissive admits ONLY 'permissive' licenses)"
+        )
+
+    if not spdx_license or spdx_license.upper() in ("UNKNOWN", "NONE", "NOASSERTION"):
+        raise ValueError(
+            f"SFT license violation for candidate {cand_id!r}: "
+            f"missing or unverified spdx_license={spdx_license!r}"
         )
 
     if "CC-BY-SA" in spdx_license.upper():
@@ -429,7 +443,7 @@ def validate_sft_routing_gate(
         "repo_cluster_id": repo_cluster_id,
         "source_repo": source_repo,
         "source_version_or_sha": version_or_sha,
-        "spdx_license": spdx_license or "Apache-2.0",
+        "spdx_license": spdx_license,
         "quality_tier": quality_tier,
         "assigned_cluster": assigned_cluster,
         "allowed_stages": allowed_stages,
@@ -616,8 +630,9 @@ def signature_preserves_parameter_names(signature: str) -> bool:
         return False
 
     # Locate the parameter list `(...)` after `fn[...]` and function/method name
+    # (including generic receiver types like `Box[T]::unbox` or `Map[K, V]::get`)
     fn_match = re.search(
-        r"\bfn(?:\s*\[[^\]]*\])?\s+(?:[A-Z][A-Za-z0-9_]*\s*::\s*)?[a-z_][A-Za-z0-9_]*\s*\(",
+        r"\bfn(?:\s*\[[^\]]*\])?\s+(?:[A-Z][A-Za-z0-9_]*(?:\s*\[[^\]]*\])?\s*::\s*)?[a-z_][A-Za-z0-9_]*(?:\s*\[[^\]]*\])?\s*\(",
         scrubbed,
     )
     if fn_match is None:
@@ -975,7 +990,7 @@ def analyze_source_fallback(filename: str, content: str) -> dict[str, Any]:
 
         if kw == "fn":
             fn_name_m = re.search(
-                r"\bfn(?:\s*\[[^\]]*\])?\s+((?:[A-Z][A-Za-z0-9_]*\s*::\s*)?[a-z_][A-Za-z0-9_]*)",
+                r"\bfn(?:\s*\[[^\]]*\])?\s+((?:[A-Z][A-Za-z0-9_]*(?:\s*\[[^\]]*\])?\s*::\s*)?[a-z_][A-Za-z0-9_]*)",
                 sig,
             )
             full_name = fn_name_m.group(1).replace(" ", "") if fn_name_m else "unknown_fn"
@@ -2416,9 +2431,22 @@ def build_sft_dataset(
                 seen_sha.add(r.sha256)
                 all_records.append(r)
 
-    verify_sft_records(all_records, pool)
+    summary = verify_sft_records(all_records, pool)
 
     if parquet_output_path is not None:
-        write_sft_parquet(all_records, parquet_output_path)
+        out_pq = write_sft_parquet(all_records, parquet_output_path)
+        manifest = {
+            "stage": "sft",
+            "moonc_version": active_moonc,
+            "total_records": summary["total_records"],
+            "total_code_blocks": summary["total_code_blocks"],
+            "zero_warning_compile_rate": summary["zero_warning_compile_rate"],
+            "task_type_counts": summary["task_type_counts"],
+            "repo_cluster_ids": sorted({r.repo_cluster_id for r in all_records}),
+        }
+        write_text_lf_nobom(
+            out_pq.parent / "sft_manifest.json",
+            json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
+        )
 
     return all_records
