@@ -790,6 +790,8 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertIn("contents: write", text)
         self.assertIn("issues: write", text)
         self.assertIn("pull-requests: write", text)
+        self.assertIn("checks: read", text)
+        self.assertIn("actions: read", text)
         self.assertIn("timeout-minutes: 20", text)
         self.assertIn('CLI_TIMEOUT_SECONDS: "900"', text)
         self.assertIn("cancel-in-progress: false", text)
@@ -823,6 +825,8 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertEqual(document["permissions"]["contents"], "write")
         self.assertEqual(document["permissions"]["issues"], "write")
         self.assertEqual(document["permissions"]["pull-requests"], "write")
+        self.assertEqual(document["permissions"]["checks"], "read")
+        self.assertEqual(document["permissions"]["actions"], "read")
         self.assertIs(document["concurrency"]["cancel-in-progress"], False)
         job = document["jobs"]["grok"]
         self.assertEqual(job["timeout-minutes"], 20)
