@@ -1155,3 +1155,143 @@ def test_audit_regressions_indented_enum_deprecated_ndarray_gate_and_recheck(tmp
     assert not cls_res.accepted
     assert cls_res.rejection_reason == "broken_after_heuristic_pruning"
     assert mod_audit is not None and len(mod_audit.rejected_files) == 1
+
+
+def test_grok_review_regressions_strict_parquet_cap_and_nonempty_spdx(tmp_path: Path) -> None:
+    from mbcorpus.builders.cpt_builder import assert_cluster_token_cap
+
+    builder = CptCorpusBuilder()
+
+    # 1. Empty / missing / NOASSERTION `spdx_license` MUST be rejected at the routing gate
+    #    (never silently invented as "Apache-2.0" or "CC-BY-SA-4.0").
+    for bad_spdx in ("", "   ", "UNKNOWN", "NOASSERTION"):
+        with pytest.raises(ValueError, match="spdx_license"):
+            validate_cpt_routing_gate(_make_routed_dict(spdx_license=bad_spdx))
+        with pytest.raises(ValueError, match="spdx_license"):
+            build_markdown_cpt_record(
+                routed=_make_routed_dict(
+                    license_status="share_alike",
+                    spdx_license=bad_spdx,
+                    allowed_stages=["cpt"],
+                ),
+                rel_path="next/tour.md",
+                markdown_text="# Title\n\nLine 1\n\nLine 2\n",
+            )
+
+    # 2. Near-dup collapse: 15 records across 15 clusters where 14 are near-identical clones
+    #    so MinHash deduplication collapses active clusters from 15 down to 2 (max_share >> 8%).
+    #    `finalize_splits(..., parquet_root_dir=...)` MUST raise ValueError and write NO Parquet!
+    shared_clone_body = "\n".join(
+        f"pub fn clone_fn_{k}(x : Int, y : Int) -> Int {{ (x * {k + 11}) + (y - {k}) }}"
+        for k in range(35)
+    ) + "\n"
+    distinct_small_body = "\n".join(
+        f"pub enum DistinctKind_{k} {{ Alpha(Int); Beta(String) }}"
+        for k in range(8)
+    ) + "\n"
+
+    collapse_records: list[CptCorpusRecord] = []
+    for idx in range(15):
+        txt = (
+            shared_clone_body + f"// minor comment {idx}\n"
+            if idx < 14
+            else distinct_small_body
+        )
+        collapse_records.append(
+            CptCorpusRecord(
+                id=f"collapse_rec_{idx:02d}",
+                repo_cluster_id=f"collapse_cluster_{idx:02d}",
+                assigned_stage="cpt",
+                source_repo=f"org/collapse_{idx:02d}",
+                source_version_or_sha="0.1.0",
+                spdx_license="MIT",
+                moonc_version="v1.0.0-rc1+3c0520448",
+                quality_tier="tier1_verified",
+                sha256=f"{idx:064x}",
+                text=txt,
+                doc_type="module_pack",
+                fim_spans=(),
+                token_count=estimate_code_tokens(txt),
+            )
+        )
+
+    collapse_out = tmp_path / "collapse_parquet"
+    with pytest.raises(ValueError, match="non-compliant cpt_permissive"):
+        builder.finalize_splits(collapse_records, parquet_root_dir=collapse_out)
+    assert not (collapse_out / "cpt_permissive" / "train-00000-of-00001.parquet").exists()
+
+    # 3. Untrimmable single monolithic function at `active_clusters == 13`:
+    #    Cannot trim inside a single huge function body and dropping it leaves 12 < 13 clusters,
+    #    leaving `max_share ~ 0.89`. `finalize_splits(..., parquet_root_dir=...)` MUST refuse to write!
+    giant_monolith = (
+        "pub fn mega_monolith(x : Int) -> Int {\n"
+        + "".join(f"  let v_{k} = x + {k}\n" for k in range(400))
+        + "  v_399\n}\n"
+    )
+    untrimmable_13: list[CptCorpusRecord] = [
+        CptCorpusRecord(
+            id="giant_00",
+            repo_cluster_id="cluster_giant_00",
+            assigned_stage="cpt",
+            source_repo="org/giant",
+            source_version_or_sha="0.1.0",
+            spdx_license="Apache-2.0",
+            moonc_version="v1.0.0-rc1+3c0520448",
+            quality_tier="tier1_verified",
+            sha256="f" * 64,
+            text=giant_monolith,
+            doc_type="module_pack",
+            fim_spans=(),
+            token_count=5000,
+        )
+    ]
+    for idx in range(1, 13):
+        untrimmable_13.append(
+            CptCorpusRecord(
+                id=f"tiny_{idx:02d}",
+                repo_cluster_id=f"cluster_tiny_{idx:02d}",
+                assigned_stage="cpt",
+                source_repo=f"org/tiny_{idx:02d}",
+                source_version_or_sha="0.1.0",
+                spdx_license="MIT",
+                moonc_version="v1.0.0-rc1+3c0520448",
+                quality_tier="tier1_verified",
+                sha256=f"{idx + 100:064x}",
+                text=f"pub enum UniqueTiny_{idx} {{ A_{idx}(Int); B_{idx}(String) }}\n",
+                doc_type="module_pack",
+                fim_spans=(),
+                token_count=50,
+            )
+        )
+
+    untrim_out = tmp_path / "untrim_parquet"
+    with pytest.raises(ValueError, match="non-compliant cpt_permissive"):
+        builder.finalize_splits(untrimmable_13, parquet_root_dir=untrim_out)
+    assert not (untrim_out / "cpt_permissive" / "train-00000-of-00001.parquet").exists()
+
+    # And when there ARE 14 clusters (1 giant untrimmable + 13 distinct clusters), dropping the
+    # untrimmable cluster leaves 13 balanced clusters (`1/13 = 7.69% <= 8%`), exporting cleanly!
+    untrimmable_14 = list(untrimmable_13) + [
+        CptCorpusRecord(
+            id="tiny_13",
+            repo_cluster_id="cluster_tiny_13",
+            assigned_stage="cpt",
+            source_repo="org/tiny_13",
+            source_version_or_sha="0.1.0",
+            spdx_license="MIT",
+            moonc_version="v1.0.0-rc1+3c0520448",
+            quality_tier="tier1_verified",
+            sha256=f"{113:064x}",
+            text="pub enum UniqueTiny_13 { A_13(Int); B_13(String) }\n",
+            doc_type="module_pack",
+            fim_spans=(),
+            token_count=50,
+        )
+    ]
+    ok_out = tmp_path / "ok_14_parquet"
+    ok_res = builder.finalize_splits(untrimmable_14, parquet_root_dir=ok_out)
+    shares = assert_cluster_token_cap(ok_res.cpt_permissive, 0.08)
+    assert len(shares) == 13
+    assert max(shares.values()) <= 0.08 + 1e-9
+    assert (ok_out / "cpt_permissive" / "train-00000-of-00001.parquet").is_file()
+    assert (ok_out / "cpt_manifest.json").is_file()

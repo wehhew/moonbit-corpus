@@ -345,10 +345,12 @@ def validate_cpt_routing_gate(
         raise TypeError(f"Unsupported routed record type: {type(routed)!r}")
 
     cid = str(row.get("candidate_id") or row.get("id") or "<unknown>")
-    if bool(row.get("contaminated", False)):
+    if bool(row.get("contaminated", False)) or row.get("decontam_clean") is False:
         raise ValueError(f"CPT gate rejected contaminated candidate {cid!r}")
     if bool(row.get("has_dangerous_hooks", False)):
         raise ValueError(f"CPT gate rejected quarantined build-script candidate {cid!r}")
+    if row.get("license_ok") is False:
+        raise ValueError(f"CPT gate rejected license-disallowed candidate {cid!r}")
 
     assigned_cluster = str(row.get("assigned_cluster") or "")
     raw_stages = row.get("allowed_stages")
@@ -383,6 +385,10 @@ def validate_cpt_routing_gate(
         )
     if not repo_cluster_id:
         raise ValueError(f"Missing repo_cluster_id on routed candidate {cid!r}")
+    if not spdx_license or spdx_license.upper() in ("UNKNOWN", "NONE", "NOASSERTION"):
+        raise ValueError(
+            f"Missing or unverified spdx_license={spdx_license!r} on routed candidate {cid!r}"
+        )
 
     if license_status == "permissive":
         if "CC-BY-SA" in spdx_license.upper():
@@ -391,6 +397,10 @@ def validate_cpt_routing_gate(
             )
         target_cfg: CptConfigName = "cpt_permissive"
     elif license_status == "share_alike":
+        if "CC-BY-SA" not in spdx_license.upper():
+            raise ValueError(
+                f"share_alike CPT candidate {cid!r} requires a CC-BY-SA SPDX identifier, got {spdx_license!r}"
+            )
         target_cfg = "cpt_docs_cc_by_sa"
     else:
         raise ValueError(
@@ -1606,7 +1616,7 @@ def pack_verified_module(
     cluster_id = str(row["repo_cluster_id"])
     source_repo = str(row.get("module_or_repo") or row.get("normalized_repo_url") or cand_id)
     source_ver = str(row.get("version_or_sha") or "")
-    spdx = str(row.get("spdx_license") or "Apache-2.0")
+    spdx = str(row["spdx_license"]).strip()
     total_parts = len(pack_groups)
 
     records: list[CptCorpusRecord] = []
@@ -1758,10 +1768,7 @@ def build_markdown_cpt_record(
     cluster_id = str(row["repo_cluster_id"])
     source_repo = str(row.get("module_or_repo") or row.get("normalized_repo_url") or cand_id)
     source_ver = str(row.get("version_or_sha") or "")
-    spdx = str(
-        row.get("spdx_license")
-        or ("CC-BY-SA-4.0" if target_cfg == "cpt_docs_cc_by_sa" else "Apache-2.0")
-    )
+    spdx = str(row["spdx_license"]).strip()
 
     prefix = "cpt_lit" if inferred_type == "literate_mbt_md" else "cpt_doc"
     rec_id = _deterministic_record_id(prefix, f"{cand_id}/{rel_posix}", 0, 1)
@@ -1856,16 +1863,43 @@ def _trim_single_record_to_token_budget(
     acc_chars = 0
     is_md = rec.doc_type in ("literate_mbt_md", "doc_markdown")
     in_md_fence = False
+    brace_depth = 0
+    top_mbt_decl_prefixes = (
+        "pub fn ",
+        "pub fn[",
+        "pub async fn ",
+        "pub(all) ",
+        "pub(open) ",
+        "pub struct ",
+        "pub enum ",
+        "pub suberror ",
+        "pub type ",
+        "pub trait ",
+        "fn ",
+        "fn[",
+        "async fn ",
+        "struct ",
+        "enum ",
+        "suberror ",
+        "type ",
+        "trait ",
+        "test ",
+        "test {",
+    )
     for idx, ln in enumerate(lines):
         if is_md and ln.lstrip(" \t").startswith(("```", "~~~", ":::")):
             in_md_fence = not in_md_fence
         if idx > 0:
             if ln.startswith("// === File: ") or ln.lstrip(" \t").startswith("///|"):
                 cut_positions.append(acc_chars)
+            elif not is_md and brace_depth == 0 and ln.startswith(top_mbt_decl_prefixes):
+                cut_positions.append(acc_chars)
             elif is_md and not in_md_fence and (
                 ln.startswith(("# ", "## ", "### ")) or not ln.strip()
             ):
                 cut_positions.append(acc_chars)
+        if not is_md and not ln.lstrip(" \t").startswith("//"):
+            brace_depth = max(0, brace_depth + ln.count("{") - ln.count("}"))
         acc_chars += len(ln)
 
     best_prefix = ""
@@ -2064,6 +2098,41 @@ def enforce_cluster_token_cap(
         total_tokens_after=total_after,
         cluster_shares_after=shares_after,
     )
+
+
+def assert_cluster_token_cap(
+    records: Sequence[CptCorpusRecord],
+    max_single_cluster_token_share: float = 0.08,
+) -> dict[str, float]:
+    """Hard-assert that no `repo_cluster_id` in `records` exceeds `max_single_cluster_token_share`.
+
+    Raises `ValueError` immediately if any cluster's token share exceeds the cap so
+    non-compliant `cpt_permissive` splits can never be silently exported to Parquet.
+    """
+    if not records:
+        return {}
+    total_tokens = sum(int(r.token_count) for r in records)
+    if total_tokens <= 0:
+        raise ValueError("Cannot export non-empty CPT split with total_tokens <= 0")
+
+    totals_by_cluster: dict[str, int] = defaultdict(int)
+    for rec in records:
+        totals_by_cluster[rec.repo_cluster_id] += int(rec.token_count)
+
+    shares = {cid: c_tot / total_tokens for cid, c_tot in sorted(totals_by_cluster.items())}
+    offenders = [
+        (cid, share)
+        for cid, share in shares.items()
+        if share > max_single_cluster_token_share + 1e-9
+    ]
+    if offenders:
+        worst_cid, worst_share = max(offenders, key=lambda item: item[1])
+        raise ValueError(
+            f"Refusing to export non-compliant cpt_permissive split: cluster {worst_cid!r} "
+            f"token share {worst_share:.4f} exceeds max_single_cluster_token_share="
+            f"{max_single_cluster_token_share:.4f} (active_clusters={len(shares)})"
+        )
+    return shares
 
 
 def records_to_arrow_table(records: Sequence[CptCorpusRecord]) -> pa.Table:
@@ -2275,6 +2344,15 @@ class CptCorpusBuilder:
         )
 
         if parquet_root_dir is not None:
+            if perm_list and not cap_summary.kept:
+                raise ValueError(
+                    "Refusing to write empty cpt_permissive Parquet after all candidate records "
+                    "were dropped during deduplication/cap enforcement"
+                )
+            verified_shares = assert_cluster_token_cap(
+                cap_summary.kept,
+                self.config.max_single_cluster_token_share,
+            )
             root = Path(parquet_root_dir).resolve()
             write_cpt_parquet(
                 cap_summary.kept,
@@ -2283,6 +2361,26 @@ class CptCorpusBuilder:
             write_cpt_parquet(
                 deduped_docs,
                 root / "cpt_docs_cc_by_sa" / "train-00000-of-00001.parquet",
+            )
+            manifest = {
+                "stage": "cpt",
+                "moonc_version": self.config.moonc_version,
+                "max_single_cluster_token_share": self.config.max_single_cluster_token_share,
+                "cpt_permissive": {
+                    "record_count": len(cap_summary.kept),
+                    "total_tokens": cap_summary.total_tokens_after,
+                    "active_clusters": len(verified_shares),
+                    "max_cluster_share": max(verified_shares.values(), default=0.0),
+                    "cap_applied": cap_summary.cap_applied,
+                },
+                "cpt_docs_cc_by_sa": {
+                    "record_count": len(deduped_docs),
+                    "total_tokens": sum(int(r.token_count) for r in deduped_docs),
+                },
+            }
+            write_text_lf_nobom(
+                root / "cpt_manifest.json",
+                json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
             )
 
         return CptFinalizeResult(
