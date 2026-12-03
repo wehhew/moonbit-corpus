@@ -869,6 +869,92 @@ def test_audit_regressions_eval_stem_bpe_boundary_and_missing_val_ppl(tmp_path: 
     assert encoded["labels"] == [-100, -100, 25, 26, 99]
 
 
+def test_colab_t4_fp16_fallback_lora_upcast_and_stratified_eval_cap() -> None:
+    """Verify Colab T4 (`cuda=True, bf16=False -> fp16=True`) vs L4/A100 (`bf16=True`)
+    dtype selection, trainable LoRA `float32` GradScaler upcast, and stratified `--max-eval-tasks`.
+    """
+
+    class _FakeCuda:
+        def __init__(self, avail: bool, bf16_ok: bool) -> None:
+            self._avail = avail
+            self._bf16_ok = bf16_ok
+
+        def is_available(self) -> bool:
+            return self._avail
+
+        def is_bf16_supported(self) -> bool:
+            return self._bf16_ok
+
+    class _FakeTorch:
+        float16 = "fp16_dtype"
+        bfloat16 = "bf16_dtype"
+        float32 = "fp32_dtype"
+
+        def __init__(self, avail: bool, bf16_ok: bool) -> None:
+            self.cuda = _FakeCuda(avail, bf16_ok)
+
+    cfg = ProxyTrainingConfig()
+    # Colab T4 (Turing SM75): CUDA available, BF16 unsupported -> auto FP16!
+    assert HfPeftTrlProxyRunner._resolve_cuda_amp_and_dtype(cfg, _FakeTorch(True, False)) == (
+        False,
+        True,
+        "fp16_dtype",
+    )
+    # Colab L4 / A100: CUDA available, BF16 supported -> BF16!
+    assert HfPeftTrlProxyRunner._resolve_cuda_amp_and_dtype(cfg, _FakeTorch(True, True)) == (
+        True,
+        False,
+        "bf16_dtype",
+    )
+    # CPU fallback -> FP32
+    assert HfPeftTrlProxyRunner._resolve_cuda_amp_and_dtype(cfg, _FakeTorch(False, False)) == (
+        False,
+        False,
+        "fp32_dtype",
+    )
+
+    class _FakeTensor:
+        def __init__(self, dtype: str) -> None:
+            self.dtype = dtype
+
+        def to(self, target_dtype: str) -> "_FakeTensor":
+            return _FakeTensor(target_dtype)
+
+    class _FakeParam:
+        def __init__(self, requires_grad: bool, dtype: str) -> None:
+            self.requires_grad = requires_grad
+            self.data = _FakeTensor(dtype)
+
+        @property
+        def dtype(self) -> str:
+            return self.data.dtype
+
+    class _FakeModel:
+        def __init__(self) -> None:
+            self._params = [_FakeParam(False, "fp16_dtype"), _FakeParam(True, "fp16_dtype")]
+
+        def parameters(self) -> list[_FakeParam]:
+            return self._params
+
+    fake_m = _FakeModel()
+    upcast_n = HfPeftTrlProxyRunner._upcast_trainable_params_for_fp16(fake_m, _FakeTorch(True, False))
+    assert upcast_n == 1
+    assert fake_m.parameters()[0].dtype == "fp16_dtype"
+    assert fake_m.parameters()[1].dtype == "fp32_dtype"
+
+    # Stratified holdout subsampling keeps every benchmark represented
+    pool_tasks = [
+        HoldoutBenchmarkTask("humaneval", f"he/{i}", f"he_{i}", "p", "t", "t", 1) for i in range(10)
+    ] + [
+        HoldoutBenchmarkTask("mbpp", f"mb/{i}", f"mb_{i}", "p", "t", "t", 1) for i in range(20)
+    ] + [
+        HoldoutBenchmarkTask("mceval_hard", f"mc/{i}", f"mc_{i}", "p", "t", "t", 1) for i in range(5)
+    ]
+    sub = HfPeftTrlProxyRunner._stratified_subsample_holdouts(pool_tasks, max_eval_tasks=7, seed=42)
+    assert len(sub) == 7
+    assert {t.benchmark for t in sub} == {"humaneval", "mbpp", "mceval_hard"}
+
+
 def test_touched_stage6_files_are_utf8_without_bom_and_strict_lf() -> None:
     touched_rel_paths = (
         "src/mbcorpus/toolchain/win_job.py",

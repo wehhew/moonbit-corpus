@@ -170,6 +170,9 @@ def _cmd_proxy_eval(args: argparse.Namespace) -> int:
             replay_ratio=float(args.replay_ratio),
             fim_rate=float(args.fim_rate),
             bf16=not bool(args.no_bf16),
+            fp16=not bool(getattr(args, "no_fp16", False)),
+            gradient_checkpointing=bool(getattr(args, "gradient_checkpointing", False)),
+            max_eval_tasks=getattr(args, "max_eval_tasks", None),
             seed=args.seed,
         )
         runner = HfPeftTrlProxyRunner(config=cfg)
@@ -301,6 +304,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_prx.add_argument("--replay-ratio", type=float, default=0.20, help="General-code replay mix ratio")
     p_prx.add_argument("--fim-rate", type=float, default=0.50, help="FIM span formatting probability")
     p_prx.add_argument("--no-bf16", action="store_true", help="Disable BF16 mixed precision")
+    p_prx.add_argument("--no-fp16", action="store_true", help="Disable FP16 fallback on non-BF16 GPUs (e.g. Colab T4)")
+    p_prx.add_argument("--gradient-checkpointing", action="store_true", help="Enable gradient checkpointing to save GPU VRAM")
+    p_prx.add_argument("--max-eval-tasks", type=int, default=None, help="Optional stratified holdout task cap for fast pilot evals")
     p_prx.add_argument("--cpt-max-steps", type=int, default=200, help="LoRA CPT steps")
     p_prx.add_argument("--sft-max-steps", type=int, default=200, help="LoRA SFT steps")
     p_prx.add_argument("--rlvr-max-steps", type=int, default=60, help="TRL GRPO steps")

@@ -247,6 +247,123 @@ def _normalize_lf(text: str) -> str:
     return text.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
 
 
+_TOP_TYPE_DECL_START_RE = re.compile(
+    r"(?m)^([ \t]*)(?:pub(?:\([^)\n]*\))?[ \t]+|priv[ \t]+)?(?:struct|enum|suberror|type)\b"
+)
+
+
+def _normalize_derive_trait_list(raw_traits: str) -> str:
+    """Normalize derive trait list for MoonBit 1.0 RC1 (`Show` -> `Debug` without duplicates)."""
+    traits = [t.strip() for t in raw_traits.split(",") if t.strip()]
+    has_explicit_debug = any(t in ("Debug", "@debug.Debug") for t in traits)
+    out: list[str] = []
+    for tr in traits:
+        mapped = "Debug" if tr == "Show" else tr
+        if mapped == "Debug" and has_explicit_debug and tr == "Show":
+            continue
+        if mapped not in out:
+            out.append(mapped)
+    return ", ".join(out)
+
+
+def _upgrade_mbt_for_rc1(source: str) -> str:
+    """Upgrade common MoonBit pre-1.0 / 0.9 deprecations to zero-warning MoonBit 1.0 RC1 syntax:
+    1. `derive(Show)` / `#derive(Show)` -> `Debug` (`[0027] derive(Show) is deprecated`).
+    2. Trailing `} derive(...)` / `type ... derive(...)` -> prefix `#derive(...)` (`[0027]`).
+    3. `Array::new()` -> `Array(capacity=0)`, `Array::new(capacity=...)` -> `Array(capacity=...)`,
+       `StringBuilder::new(` -> `StringBuilder(` (`[0020]`), and legacy `assert_eq!(...)` -> `assert_eq(...)`.
+    """
+    src = _normalize_lf(source)
+
+    # 1. Upgrade `Show` -> `Debug` inside any `#derive(...)` or `derive(...)` clause
+    src = re.sub(
+        r"(#?\bderive[ \t]*)\(([^()\n]*)\)",
+        lambda m: f"{m.group(1)}({_normalize_derive_trait_list(m.group(2))})",
+        src,
+    )
+
+    # 2. Rewrite trailing `} derive(...)` / single-line `... derive(...)` on top-level type decls
+    if "derive" in src:
+        pieces: list[str] = []
+        cursor = 0
+        n = len(src)
+        for m in _TOP_TYPE_DECL_START_RE.finditer(src):
+            if m.start() < cursor:
+                continue
+            line_start = m.start()
+            indent = m.group(1)
+            decl_nl = src.find("\n", line_start)
+            if decl_nl == -1:
+                decl_nl = n
+
+            # Locate `{` on the declaration header line (outside comments/strings)
+            header_slice = src[m.end() : decl_nl]
+            header_code = header_slice.split("//", 1)[0]
+            rel_brace = header_code.find("{")
+            if rel_brace != -1:
+                open_b = m.end() + rel_brace
+                close_b = _find_matching_delim(src, open_b, "{", "}")
+                if close_b != -1:
+                    close_nl = src.find("\n", close_b + 1)
+                    if close_nl == -1:
+                        close_nl = n
+                    tail_after_brace = src[close_b + 1 : close_nl]
+                    m_tr = re.match(
+                        r"^([ \t]*derive[ \t]*\(([^()\n]*)\))([ \t]*(?://.*)?)$",
+                        tail_after_brace,
+                    )
+                    if m_tr:
+                        norm_tr = _normalize_derive_trait_list(m_tr.group(2))
+                        trailing_comment = m_tr.group(3)
+                        pieces.append(src[cursor:line_start])
+                        pieces.append(
+                            f"{indent}#derive({norm_tr})\n{src[line_start : close_b + 1]}{trailing_comment}"
+                        )
+                        cursor = close_nl
+                        continue
+            else:
+                decl_line = src[line_start:decl_nl]
+                code_part, sep_c, comment_part = decl_line.partition("//")
+                m_sl = re.search(r"[ \t]+derive[ \t]*\(([^()\n]*)\)[ \t]*$", code_part)
+                if m_sl:
+                    norm_tr = _normalize_derive_trait_list(m_sl.group(1))
+                    clean_decl = code_part[: m_sl.start()].rstrip()
+                    if sep_c:
+                        clean_decl = f"{clean_decl}  //{comment_part}"
+                    pieces.append(src[cursor:line_start])
+                    pieces.append(f"{indent}#derive({norm_tr})\n{clean_decl}")
+                    cursor = decl_nl
+                    continue
+
+        if cursor > 0:
+            pieces.append(src[cursor:])
+            src = "".join(pieces)
+
+    # 3. Upgrade 1.0 RC1 deprecated stdlib constructors & legacy assertion bang macros
+    src = re.sub(r"\bArray::new[ \t]*\([ \t]*\)", "Array(capacity=0)", src)
+    src = re.sub(r"\bArray::new[ \t]*\([ \t]*capacity[ \t]*=", "Array(capacity=", src)
+    src = re.sub(r"\bStringBuilder::new[ \t]*\(", "StringBuilder(", src)
+    src = re.sub(
+        r"\b(assert_eq|assert_not_eq|assert_true|assert_false|inspect)![ \t]*\(",
+        r"\1(",
+        src,
+    )
+    return src
+
+
+_upgrade_deprecated_derive_debug = _upgrade_mbt_for_rc1
+
+
+def _sanitize_rl_moon_mod(mod_text: str) -> str:
+    """Strip obsolete pre-1.0 `exclude` options from `moon.mod` (`exclude is no longer supported` in RC1)."""
+    cleaned = re.sub(
+        r'(?ms)^[ \t]*"?exclude"?[ \t]*[:=][ \t]*\[[^\]]*\][ \t]*,?[ \t]*\n?',
+        "",
+        mod_text,
+    )
+    return re.sub(r"(?ms)^[ \t]*options\([ \t\r\n]*\)[ \t]*\n?", "", cleaned)
+
+
 def _migrate_moon_pkg_json_imports(pkg_json_text: str) -> str:
     """Convert legacy `moon.pkg.json` `import` entries into MoonBit 1.0 `moon.pkg` syntax."""
     import json
@@ -1893,6 +2010,8 @@ def qualify_blackbox_test_calls(
     out: list[str] = []
     interp_depths: list[int] = []
     brace_depth = 0
+    using_clause_pending = False
+    using_brace_depth: int | None = None
     mode = "code"  # "code" | "comment" | "str" | "interp_line" | "chr"
     prev_word = ""
     prev_sig_char = ""
@@ -1971,6 +2090,9 @@ def qualify_blackbox_test_calls(
             continue
 
         if ch == "{":
+            if using_clause_pending and using_brace_depth is None:
+                using_brace_depth = brace_depth
+                using_clause_pending = False
             brace_depth += 1
             out.append(ch)
             prev_sig_char = ch
@@ -1979,6 +2101,8 @@ def qualify_blackbox_test_calls(
             continue
         if ch == "}":
             brace_depth -= 1
+            if using_brace_depth is not None and brace_depth == using_brace_depth:
+                using_brace_depth = None
             out.append(ch)
             prev_sig_char = ch
             prev_word = ""
@@ -1997,6 +2121,9 @@ def qualify_blackbox_test_calls(
                 j += 1
             ident = src[i:j]
 
+            if ident == "using" and prev_sig_char not in (".", "@"):
+                using_clause_pending = True
+
             # Lookahead past whitespace on same line to detect labeled arg `ident=` or `ident~`
             k = j
             while k < n and src[k] in (" ", "\t"):
@@ -2010,12 +2137,14 @@ def qualify_blackbox_test_calls(
             is_member_or_alias = prev_sig_char in (".", "@") or (
                 i >= 2 and src[i - 2 : i] == "::"
             )
+            in_using_decl = using_clause_pending or (using_brace_depth is not None)
 
             if (
                 ident in targets
                 and not is_member_or_alias
                 and not is_decl_binder
                 and not is_labeled_kwarg
+                and not in_using_decl
             ):
                 out.append(f"@{pkg_short_name}.{ident}")
             else:
@@ -2130,7 +2259,7 @@ def _format_test_block_list(blocks: Sequence[str]) -> str:
 
 
 def split_public_and_hidden_tests(
-    test_source_or_blocks: str | Sequence[str],
+    test_source_or_blocks: str | Sequence[str | tuple[str, str]],
     *,
     bridge: MbtCoreBridge | None = None,
 ) -> tuple[str, str, int]:
@@ -2147,11 +2276,17 @@ def split_public_and_hidden_tests(
     else:
         extracted = []
         for raw_b in test_source_or_blocks:
-            sub = extract_top_test_blocks(raw_b, bridge=bridge)
-            if sub:
-                extracted.extend(sub)
-            elif raw_b.strip():
-                extracted.append((raw_b.strip(), ""))
+            if isinstance(raw_b, tuple) and len(raw_b) == 2:
+                d_str, b_str = str(raw_b[0]).strip(), str(raw_b[1])
+                if d_str:
+                    extracted.append((d_str, b_str))
+            else:
+                raw_s = str(raw_b)
+                sub = extract_top_test_blocks(raw_s, bridge=bridge)
+                if sub:
+                    extracted.extend(sub)
+                elif raw_s.strip():
+                    extracted.append((raw_s.strip(), ""))
 
     # Deduplicate exact duplicate test blocks while preserving deterministic source order
     unique_blocks: list[tuple[str, str]] = []
@@ -2371,6 +2506,7 @@ def extract_hollowed_package_candidates(
         slug = validated["source_repo"].strip("/")
         mod_slug = slug if "/" in slug else f"rlpkg/{slug or 'eval'}"
         raw_mod = f'name = "{mod_slug}"\nversion = "0.1.0"\n'
+    raw_mod = _sanitize_rl_moon_mod(raw_mod)
 
     # Group `.mbt` files by package directory (`""` for root package, `"sub"` for subpackages)
     pkg_dirs: set[str] = set()
@@ -2415,12 +2551,13 @@ def extract_hollowed_package_candidates(
             if rel_parent != pkg_dir:
                 continue
             local_name = rel.rsplit("/", 1)[-1]
+            upgraded_content = _upgrade_deprecated_derive_debug(content)
             if _is_blackbox_test_mbt_path(local_name):
-                bb_test_files[local_name] = content
+                bb_test_files[local_name] = upgraded_content
             elif _is_test_mbt_path(local_name):
-                wb_test_files[local_name] = content
+                wb_test_files[local_name] = upgraded_content
             else:
-                impl_files[local_name] = content
+                impl_files[local_name] = upgraded_content
 
         if not impl_files:
             rejected_out.append(RejectedRlCandidate(cid, pkg_dir or ".", "no_impl_files"))
@@ -2431,6 +2568,8 @@ def extract_hollowed_package_candidates(
 
         # Determine effective `moon.mod` and `@<pkg_short_name>` when mounted at worker root
         orig_mod_name, pkg_short = extract_module_and_pkg_short_name(raw_mod, pkg_dir)
+        m_mod_src = re.search(r'(?m)^[ \t]*source[ \t]*=[ \t]*"([^"\r\n]+)"', raw_mod)
+        mod_source_dir = m_mod_src.group(1).strip().strip("/") if m_mod_src else ""
         if pkg_dir:
             owner = orig_mod_name.split("/", 1)[0] if "/" in orig_mod_name else "rlpkg"
             mounted_mod_name = f"{owner}/{pkg_short}"
@@ -2440,11 +2579,34 @@ def extract_hollowed_package_candidates(
                 raw_mod,
                 count=1,
             )
+            mounted_moon_mod = re.sub(
+                r'(?m)^[ \t]*source[ \t]*=[ \t]*"[^"\r\n]+"[ \t]*\n?',
+                "",
+                mounted_moon_mod,
+            )
             if mounted_mod_name not in mounted_moon_mod:
                 mounted_moon_mod = f'name = "{mounted_mod_name}"\nversion = "0.1.0"\n'
+            mounted_pkg_cfg_text = (
+                pkg_cfg_text.replace(f'"{orig_mod_name}/', f'"{mounted_mod_name}/')
+                if orig_mod_name
+                else pkg_cfg_text
+            )
         else:
             mounted_mod_name = orig_mod_name
             mounted_moon_mod = raw_mod
+            mounted_pkg_cfg_text = pkg_cfg_text
+
+        # Batch-warm `MbtCoreBridge` once per package to avoid N per-file subprocess spawns
+        if bridge is not None and impl_files:
+            warm_reqs: list[dict[str, Any]] = []
+            for idx_f, (lname, lsrc) in enumerate(sorted(impl_files.items())):
+                warm_reqs.append(
+                    {"id": f"a_{idx_f}", "op": "analyze_source", "filename": lname, "content": _normalize_lf(lsrc)}
+                )
+                warm_reqs.append(
+                    {"id": f"c_{idx_f}", "op": "anticheat", "filename": lname, "content": lsrc, "allow_abort": False}
+                )
+            bridge.execute_batch(warm_reqs, timeout_sec=60.0)
 
         # Analyze all implementation files in this package to gather exported symbols and valid targets
         exported_pkg_names: set[str] = set()
@@ -2461,13 +2623,27 @@ def extract_hollowed_package_candidates(
 
         # Upgrade and collect black-box `TopTest` blocks (preferring `*_test.mbt` over `*_wbtest.mbt`)
         chosen_test_sources = bb_test_files if bb_test_files else wb_test_files
-        qualified_test_blocks: list[tuple[str, str]] = []
-        for tname, tcontent in sorted(chosen_test_sources.items()):
-            q_src = qualify_blackbox_test_calls(
-                tcontent,
-                pkg_short_name=pkg_short,
-                exported_names=exported_pkg_names,
+        qualified_by_tname: list[tuple[str, str]] = [
+            (
+                tname,
+                qualify_blackbox_test_calls(
+                    tcontent,
+                    pkg_short_name=pkg_short,
+                    exported_names=exported_pkg_names,
+                ),
             )
+            for tname, tcontent in sorted(chosen_test_sources.items())
+        ]
+        if bridge is not None and qualified_by_tname:
+            bridge.execute_batch(
+                [
+                    {"id": f"t_{idx_t}", "op": "analyze_source", "filename": tname, "content": _normalize_lf(q_src)}
+                    for idx_t, (tname, q_src) in enumerate(qualified_by_tname)
+                ],
+                timeout_sec=60.0,
+            )
+        qualified_test_blocks: list[tuple[str, str]] = []
+        for tname, q_src in qualified_by_tname:
             qualified_test_blocks.extend(
                 extract_top_test_blocks(q_src, bridge=bridge, filename=tname)
             )
@@ -2540,7 +2716,7 @@ def extract_hollowed_package_candidates(
 
             try:
                 pub_tests, hid_tests, est_k = split_public_and_hidden_tests(
-                    [d for d, _ in blocks_for_target],
+                    blocks_for_target,
                     bridge=bridge,
                 )
             except ValueError as exc:
@@ -2552,7 +2728,7 @@ def extract_hollowed_package_candidates(
             # Assemble `scaffold_files` without duplicating `target_file`, `local_name`, or any test file
             scaffold: dict[str, str] = {
                 "moon.mod": mounted_moon_mod,
-                "moon.pkg": pkg_cfg_text,
+                "moon.pkg": mounted_pkg_cfg_text,
             }
             for other_name, other_src in sorted(impl_files.items()):
                 if other_name == local_name:
@@ -2564,21 +2740,72 @@ def extract_hollowed_package_candidates(
                 )
                 scaffold[safe_name] = other_src
 
-            # If root package has non-test, non-executable sibling subpackages, preserve them in scaffold
-            if not pkg_dir:
+            # Compute transitive closure of internal sibling subpackages actually imported by `pkg_dir`
+            needed_sibling_dirs: set[str] = set()
+            if orig_mod_name:
+                mod_imp_pat = re.compile(rf'"{re.escape(orig_mod_name)}/([^"\r\n]+)"')
+                pending_cfg_texts = [pkg_cfg_text]
+                while pending_cfg_texts:
+                    cur_cfg = pending_cfg_texts.pop()
+                    for rel_imp in mod_imp_pat.findall(cur_cfg):
+                        cand_dirs = [rel_imp.strip("/")]
+                        if mod_source_dir:
+                            cand_dirs.append(f"{mod_source_dir}/{rel_imp.strip('/')}")
+                        for cdir in cand_dirs:
+                            if cdir and cdir != pkg_dir and cdir in pkg_dirs and cdir not in needed_sibling_dirs:
+                                needed_sibling_dirs.add(cdir)
+                                sib_cfg = file_map.get(f"{cdir}/moon.pkg", "") or _migrate_moon_pkg_json_imports(
+                                    file_map.get(f"{cdir}/moon.pkg.json", "")
+                                )
+                                if sib_cfg:
+                                    pending_cfg_texts.append(sib_cfg)
+
+            # Preserve only transitively imported non-test, non-executable sibling subpackages in scaffold
+            if needed_sibling_dirs:
                 for rel, content in sorted(file_map.items()):
-                    if "/" not in rel or _is_test_mbt_path(rel) or rel.endswith(".mbti"):
+                    if "/" not in rel or _is_test_mbt_path(rel) or rel.endswith((".mbti", "_bench.mbt")):
                         continue
                     sub_dir = rel.rsplit("/", 1)[0]
-                    if sub_dir == "cmd" or sub_dir.startswith("cmd/"):
+                    if (
+                        sub_dir not in needed_sibling_dirs
+                        or sub_dir in ("cmd", "bench", "benches", "benchmarks")
+                        or sub_dir.startswith(("cmd/", "bench/", "benches/", "benchmarks/"))
+                    ):
                         continue
                     sub_pkg_txt = file_map.get(f"{sub_dir}/moon.pkg", "") + file_map.get(
                         f"{sub_dir}/moon.pkg.json", ""
                     )
                     if re.search(r'(?:is[-_]main\s*[:=]\s*true|kind\s*=\s*"executable")', sub_pkg_txt):
                         continue
-                    if rel.endswith((".mbt", "moon.pkg", "moon.pkg.json")):
-                        scaffold[rel] = content
+
+                    mounted_rel = rel
+                    if (
+                        pkg_dir
+                        and mod_source_dir
+                        and rel.startswith(f"{mod_source_dir}/")
+                        and f'"{orig_mod_name}/{sub_dir}"' not in pkg_cfg_text
+                    ):
+                        mounted_rel = rel[len(mod_source_dir) + 1 :]
+                        if "/" not in mounted_rel:
+                            continue
+
+                    if rel.endswith(".mbt"):
+                        scaffold[mounted_rel] = _upgrade_mbt_for_rc1(content)
+                    elif rel.endswith("moon.pkg"):
+                        scaffold[mounted_rel] = (
+                            content.replace(f'"{orig_mod_name}/', f'"{mounted_mod_name}/')
+                            if (pkg_dir and orig_mod_name)
+                            else content
+                        )
+                    elif rel.endswith("moon.pkg.json"):
+                        alt_pkg = f"{mounted_rel.rsplit('/', 1)[0]}/moon.pkg"
+                        if f"{sub_dir}/moon.pkg" not in file_map:
+                            mig_pkg = _migrate_moon_pkg_json_imports(content)
+                            scaffold[alt_pkg] = (
+                                mig_pkg.replace(f'"{orig_mod_name}/', f'"{mounted_mod_name}/')
+                                if (pkg_dir and orig_mod_name)
+                                else mig_pkg
+                            )
 
             combined_tests = pub_tests.rstrip() + "\n\n" + hid_tests.lstrip()
             specs_out.append(
@@ -2868,6 +3095,41 @@ def run_two_sided_oracle_probes(
 # ---------------------------------------------------------------------------
 
 
+def _prune_unused_imports_from_scaffold(
+    scaffold_files: Mapping[str, str],
+    stderr_text: str,
+) -> dict[str, str] | None:
+    """If `moon check --deny-warn` reported `[0029] Unused package '<pkg>'`, remove those
+    unused import lines from `moon.pkg` / `*/moon.pkg` and drop empty `import { }` blocks.
+    Returns a new dict if at least one `moon.pkg` changed, else `None`.
+    """
+    unused_pkgs = set(re.findall(r"Unused package '([^'\r\n]+)'", stderr_text))
+    if not unused_pkgs:
+        return None
+    updated = dict(scaffold_files)
+    changed = False
+    for key, val in list(updated.items()):
+        if not (key == "moon.pkg" or key.endswith("/moon.pkg")):
+            continue
+        new_lines: list[str] = []
+        file_changed = False
+        for ln in val.splitlines():
+            if any(f'"{upkg}"' in ln for upkg in unused_pkgs):
+                file_changed = True
+                continue
+            new_lines.append(ln)
+        if file_changed:
+            joined = "\n".join(new_lines) + ("\n" if new_lines else "")
+            joined = re.sub(
+                r"(?ms)^[ \t]*import[ \t]*\{[ \t\r\n]*\}(?:[ \t]*for[ \t]*\"[^\"]*\")?[ \t]*\n?",
+                "",
+                joined,
+            )
+            updated[key] = joined
+            changed = True
+    return updated if changed else None
+
+
 def _make_deterministic_task_id(candidate_id: str, source_rel_path: str, sha256_hex: str) -> str:
     clean_cid = re.sub(r"[^A-Za-z0-9_.:/-]+", "_", candidate_id.strip())
     clean_rel = re.sub(r"[^A-Za-z0-9_.:/-]+", "_", source_rel_path.strip())
@@ -2898,10 +3160,35 @@ def build_rlvr_tasks_for_candidate(
     rej_list: list[RejectedRlCandidate] = list(rejected)
     cid = validated["candidate_id"]
 
+    def _pkg_group_key(spec: HollowedPackageSpec) -> tuple[str, str, str]:
+        parent_rel = spec.source_rel_path.rsplit("/", 1)[0] if "/" in spec.source_rel_path else ""
+        return (spec.module_name, spec.pkg_short_name, parent_rel)
+
+    pkg_spec_counts: dict[tuple[str, str, str], int] = {}
+    for sp in hollowed_specs:
+        pk = _pkg_group_key(sp)
+        pkg_spec_counts[pk] = pkg_spec_counts.get(pk, 0) + 1
+
+    checked_pkg_impl_compile: set[tuple[str, str, str]] = set()
+    failed_pkg_impl_compile: dict[tuple[str, str, str], str] = {}
+
     for hspec in hollowed_specs:
         if max_tasks_per_candidate is not None and len(admitted) >= max_tasks_per_candidate:
             break
 
+        pk = _pkg_group_key(hspec)
+        if pk in failed_pkg_impl_compile:
+            rej_list.append(
+                RejectedRlCandidate(
+                    candidate_id=cid,
+                    source_rel_path=hspec.source_rel_path,
+                    reason="positive_probe_failed",
+                    details=failed_pkg_impl_compile[pk],
+                )
+            )
+            continue
+
+        active_scaffold = dict(hspec.scaffold_files)
         probe_tid = f"{cid}:{hspec.source_rel_path}"
         probe_report = run_two_sided_oracle_probes(
             pool,
@@ -2909,14 +3196,65 @@ def build_rlvr_tasks_for_candidate(
             reference_solution=hspec.reference_solution,
             public_tests=hspec.public_tests,
             hidden_tests=hspec.hidden_tests,
-            scaffold_files=hspec.scaffold_files,
+            scaffold_files=active_scaffold,
             expected_test_count=None,
             bridge=active_bridge,
         )
+        if (
+            not probe_report.passed
+            and probe_report.positive_result is not None
+            and not probe_report.positive_result.compile_passed
+            and probe_report.positive_result.stderr
+        ):
+            pruned_scaf = _prune_unused_imports_from_scaffold(
+                active_scaffold,
+                probe_report.positive_result.stderr,
+            )
+            if pruned_scaf is not None:
+                active_scaffold = pruned_scaf
+                probe_report = run_two_sided_oracle_probes(
+                    pool,
+                    task_id=f"{probe_tid}:pruned_imp",
+                    reference_solution=hspec.reference_solution,
+                    public_tests=hspec.public_tests,
+                    hidden_tests=hspec.hidden_tests,
+                    scaffold_files=active_scaffold,
+                    expected_test_count=None,
+                    bridge=active_bridge,
+                )
+
         if not probe_report.passed:
             stderr_detail = ""
             if probe_report.positive_result and probe_report.positive_result.stderr:
                 stderr_detail = probe_report.positive_result.stderr[:240]
+
+            # Fast-fail remaining sibling targets in a multi-file package if the unhollowed
+            # package implementation itself fails `moon check --deny-warn` (avoids N*compile_timeout).
+            if (
+                pkg_spec_counts.get(pk, 0) >= 2
+                and pk not in checked_pkg_impl_compile
+                and probe_report.positive_result is not None
+                and not probe_report.positive_result.compile_passed
+            ):
+                checked_pkg_impl_compile.add(pk)
+                clean_scaf = {
+                    k: v
+                    for k, v in active_scaffold.items()
+                    if k != DEFAULT_TARGET_FILE and not _is_test_mbt_path(k)
+                }
+                pkg_base_res = pool.verify_submission(
+                    task_id=f"{cid}:{pk[1]}:pkg_impl_baseline",
+                    impl_code=hspec.reference_solution,
+                    test_code='test "pkg_impl_baseline_noop" { () }\n',
+                    test_filename=RLVR_EVAL_TEST_FILENAME,
+                    scaffold_files=clean_scaf,
+                    expected_test_count=None,
+                    enforce_anticheat=False,
+                    deny_warn=True,
+                )
+                if not pkg_base_res.compile_passed:
+                    failed_pkg_impl_compile[pk] = (pkg_base_res.stderr or stderr_detail)[:240]
+
             rej_list.append(
                 RejectedRlCandidate(
                     candidate_id=cid,
@@ -2935,7 +3273,7 @@ def build_rlvr_tasks_for_candidate(
             public_tests=hspec.public_tests,
             hidden_tests=hspec.hidden_tests,
             reference_solution=hspec.reference_solution,
-            scaffold_files=hspec.scaffold_files,
+            scaffold_files=active_scaffold,
         )
 
         payload_bytes = (
@@ -2944,7 +3282,7 @@ def build_rlvr_tasks_for_candidate(
         ).encode("utf-8")
         digest = sha256_bytes(payload_bytes)
         record_id = _make_deterministic_task_id(cid, hspec.source_rel_path, digest)
-        scaffold_copy = dict(hspec.scaffold_files)
+        scaffold_copy = dict(active_scaffold)
 
         rec = RlvrTaskRecord(
             id=record_id,

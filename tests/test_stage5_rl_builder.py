@@ -875,3 +875,139 @@ def test_audit_regressions_private_fn_attributes_pkg_json_imports_and_moonc_fall
     assert "moonbitlang/core/strconv" in cands[0].scaffold_files["moon.pkg"]
     assert not any(k.startswith("cmd/") for k in cands[0].scaffold_files)
     assert "v1.0.0-rc1" in detect_moonc_version()
+
+
+def test_rc1_syntax_upgrade_sibling_subpkgs_and_multifile_broken_package_fast_fail_precheck() -> None:
+    """Real-world regression test from pilot run:
+    1. Trailing `} derive(...)` / `type ... derive(...)` is upgraded to prefix `#derive(...)`,
+       `derive(Show)` is upgraded to `Debug` without duplicates, and `Array::new()` -> `Array(capacity=0)`.
+    2. Sibling internal subpackages are preserved and module import prefixes rewritten when mounting `pkg_dir != ""`.
+    3. When a multi-file package fails `moon check --deny-warn` at the package level,
+       `build_rlvr_tasks_for_candidate` fast-fails sibling targets in 2 sandbox calls
+       instead of repeating N*compile_timeout across all N files.
+    """
+    from mbcorpus.builders.rl_builder import (
+        CandidateFileInput,
+        _prune_unused_imports_from_scaffold,
+        _upgrade_mbt_for_rc1,
+    )
+    from mbcorpus.toolchain.snippet_pool import SnippetEvalResult
+
+    # `using @pkg { ... }` headers in black-box tests must NOT have inner names rewritten to `@pkg.fn`
+    using_src = 'using @html_escape {\n  escape_text,\n}\ntest "t" {\n  assert_eq(escape_text("<"), "&lt;")\n}\n'
+    q_using = qualify_blackbox_test_calls(
+        using_src,
+        pkg_short_name="html_escape",
+        exported_names=["escape_text"],
+    )
+    assert "using @html_escape {\n  escape_text,\n}" in q_using
+    assert "@html_escape.escape_text(\"<\"" in q_using
+
+    pruned = _prune_unused_imports_from_scaffold(
+        {"moon.mod": 'name = "a/b"\n', "moon.pkg": 'import {\n  "moonbitlang/core/test",\n}\n'},
+        "Error: [0029] Unused package 'moonbitlang/core/test'\n",
+    )
+    assert pruned is not None and pruned["moon.pkg"] == ""
+
+    assert _upgrade_mbt_for_rc1("pub struct A {\n  x : Int\n} derive(Show, Eq)") == (
+        "#derive(Debug, Eq)\npub struct A {\n  x : Int\n}"
+    )
+    assert _upgrade_mbt_for_rc1("pub struct B {\n  x : Int\n} derive(Debug, Show, Eq)") == (
+        "#derive(Debug, Eq)\npub struct B {\n  x : Int\n}"
+    )
+    assert _upgrade_mbt_for_rc1("pub fn f() -> Array[Int] {\n  let xs = Array::new()\n  xs\n}") == (
+        "pub fn f() -> Array[Int] {\n  let xs = Array(capacity=0)\n  xs\n}"
+    )
+
+    # Sibling internal subpackage preserved when `pkg_dir == "analysis"` imports `"acme/tmm/core"`
+    subpkg_row = {
+        "candidate_id": "mc:acme/tmm@0.1.0",
+        "module_or_repo": "acme/tmm",
+        "version_or_sha": "0.1.0",
+        "repo_cluster_id": "cluster_tmm",
+        "assigned_cluster": "rl_exclusive_cluster",
+        "allowed_stages": ["rl"],
+        "rl_subsplit": "rl_train",
+        "license_status": "permissive",
+        "spdx_license": "Apache-2.0",
+        "stage_lock": "auto",
+        "quality_tier": "tier1_verified",
+    }
+    subpkg_files = (
+        CandidateFileInput("moon.mod", 'name = "acme/tmm"\nversion = "0.1.0"\n'),
+        CandidateFileInput("core/moon.pkg", ""),
+        CandidateFileInput("core/math.mbt", "/// Double.\npub fn dbl(x : Int) -> Int {\n  x * 2\n}\n"),
+        CandidateFileInput("analysis/moon.pkg", 'import {\n  "acme/tmm/core",\n}\n'),
+        CandidateFileInput("analysis/calc.mbt", "/// Quad.\npub fn quad(x : Int) -> Int {\n  @core.dbl(@core.dbl(x))\n}\n"),
+        CandidateFileInput(
+            "analysis/calc_test.mbt",
+            'test "c1" {\n  assert_eq(quad(2), 8)\n}\ntest "c2" {\n  assert_eq(quad(3), 12)\n}\n',
+        ),
+    )
+    sub_specs, _ = extract_hollowed_package_candidates(subpkg_row, subpkg_files, bridge=None)
+    analysis_specs = [s for s in sub_specs if s.source_rel_path == "analysis/calc.mbt"]
+    assert len(analysis_specs) == 1
+    assert '"acme/analysis/core"' in analysis_specs[0].scaffold_files["moon.pkg"]
+    assert "core/math.mbt" in analysis_specs[0].scaffold_files
+
+    class _CountingFailPool:
+        bridge = None
+
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def verify_submission(self, **_kwargs: object) -> SnippetEvalResult:
+            self.calls += 1
+            return SnippetEvalResult(
+                compile_passed=False,
+                tests_passed=False,
+                anticheat_passed=True,
+                timed_out=False,
+                output_truncated=False,
+                returncode=1,
+                expected_test_count=0,
+                executed_outline_count=0,
+                reward=0.0,
+                stderr="Error: [0020] unbound value in shared helper",
+            )
+
+    routed_row = {
+        "candidate_id": "mc:broken/twenty_files@0.1.0",
+        "module_or_repo": "broken/twenty_files",
+        "version_or_sha": "0.1.0",
+        "repo_cluster_id": "cluster_rl_broken20",
+        "assigned_cluster": "rl_exclusive_cluster",
+        "allowed_stages": ["rl"],
+        "rl_subsplit": "rl_train",
+        "license_status": "permissive",
+        "spdx_license": "Apache-2.0",
+        "stage_lock": "auto",
+        "quality_tier": "tier1_verified",
+    }
+    many_files = [
+        CandidateFileInput("moon.mod", 'name = "broken/twenty_files"\nversion = "0.1.0"\n'),
+        CandidateFileInput(
+            "suite_test.mbt",
+            'test "t1" { assert_eq(1, 1) }\ntest "t2" { assert_eq(2, 2) }\n',
+        ),
+    ]
+    for idx in range(15):
+        many_files.append(
+            CandidateFileInput(
+                f"part_{idx:02d}.mbt",
+                f"/// Part {idx}.\npub fn f_{idx}(x : Int) -> Int {{\n  x + {idx + 1}\n}}\n",
+            )
+        )
+
+    fake_pool = _CountingFailPool()
+    batch = build_rlvr_tasks_for_candidate(
+        routed_row,
+        many_files,
+        pool=fake_pool,  # type: ignore[arg-type]
+        bridge=None,
+    )
+    assert len(batch.tasks) == 0
+    assert len(batch.rejected) == 15
+    # 1st target positive probe + 1 package baseline check = 2 calls total (NOT 15+ calls!)
+    assert fake_pool.calls == 2
+

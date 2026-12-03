@@ -208,10 +208,17 @@ def _safe_version_segment(version: str) -> str:
 
 
 def _resolve_under_root(root: Path, rel: Path) -> Path:
+    if rel.is_absolute() or rel.drive:
+        raise ValueError(f"Blocked path traversal outside {root}: {rel}")
     root_resolved = root.resolve()
     target = (root_resolved / rel).resolve()
     if target == root_resolved or root_resolved not in target.parents:
-        raise ValueError(f"Blocked path traversal outside {root_resolved}: {rel}")
+        # Re-resolve `root` if a concurrent thread materialized `root` on Windows
+        # (`8.3` short path `RUNNER~1` -> `runneradmin`) between the two `.resolve()` calls.
+        root_resolved = root.resolve()
+        target = (root_resolved / rel).resolve()
+        if target == root_resolved or root_resolved not in target.parents:
+            raise ValueError(f"Blocked path traversal outside {root_resolved}: {rel}")
     return target
 
 
@@ -599,6 +606,7 @@ def link_or_copy_to_moon_cache(
     """Populate `<moon_home>/registry/cache/<author>/<mod>/<version>.zip` via `os.link` or cross-drive `shutil.copy2`."""
     src_resolved = src_zip.resolve()
     cache_root = resolve_moon_home(moon_home) / "registry" / "cache"
+    cache_root.mkdir(parents=True, exist_ok=True)
     rel_zip = _safe_module_relpath(module_name) / f"{_safe_version_segment(version)}.zip"
     cache_zip = _resolve_under_root(cache_root, rel_zip)
     cache_zip.parent.mkdir(parents=True, exist_ok=True)
@@ -644,7 +652,9 @@ def download_and_verify_archive(
     """Download a module zip via HTTP GET (`follow_redirects=True`), verify non-HTML + zip magic + SHA-256, and populate `~/.moon/registry/cache`."""
     expected_sha = entry.checksum.strip().lower()
     url = download_url_template.format(module_name=entry.name, version=entry.version)
-    zips_root = raw_dir.resolve() / "zips"
+    raw_zips_dir = raw_dir / "zips"
+    raw_zips_dir.mkdir(parents=True, exist_ok=True)
+    zips_root = raw_zips_dir.resolve()
     rel_zip = _safe_module_relpath(entry.name) / f"{_safe_version_segment(entry.version)}.zip"
     dest_zip = _resolve_under_root(zips_root, rel_zip)
 
