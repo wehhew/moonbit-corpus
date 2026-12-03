@@ -40,6 +40,7 @@ from mbcorpus.quality.dedup import (
 from mbcorpus.quality.heuristics import (
     HeuristicFilterConfig,
     ModuleHeuristicAudit,
+    _extract_snapshot_literals_in_test_body,
     _find_matching_brace,
     _skip_char_literal,
     _skip_string_literal,
@@ -191,6 +192,7 @@ class CptBuilderConfig:
     max_pack_tokens: int = 32768
     max_single_cluster_token_share: float = 0.08
     enforce_cap_min_clusters: int | None = None
+    enforce_cap_on_small_sample: bool = True
     tokenizer_json_path: Path | None = None
     heuristics: HeuristicFilterConfig = field(default_factory=HeuristicFilterConfig)
     dedup: DedupConfig = field(default_factory=DedupConfig)
@@ -644,6 +646,8 @@ def migrate_moon_pkg_json_text(json_text: str) -> str:
 
 
 def _copy_clean_module_tree(src_dir: Path, dst_dir: Path) -> None:
+    import os
+
     src_root = src_dir.resolve()
     dst_root = dst_dir.resolve()
     dst_root.mkdir(parents=True, exist_ok=True)
@@ -659,6 +663,31 @@ def _copy_clean_module_tree(src_dir: Path, dst_dir: Path) -> None:
             write_text_lf_nobom(target, read_text_bom_safe(fpath))
         else:
             shutil.copy2(fpath, target)
+
+    # Preserve pre-materialized `.mooncakes/` dependency sources for `moon check --frozen`
+    # while keeping `.mooncakes/` strictly excluded from `_collect_normalized_module_files`.
+    mc_src = src_root / ".mooncakes"
+    if mc_src.is_dir() and not mc_src.is_symlink():
+        mc_dst = dst_root / ".mooncakes"
+        skip_sub = {".git", ".hg", ".svn", "_build", "target", "node_modules", "__pycache__"}
+        for dirpath, dirnames, filenames in os.walk(mc_src, followlinks=False):
+            dirnames[:] = [d for d in dirnames if d not in skip_sub]
+            cur_p = Path(dirpath)
+            for fn in filenames:
+                fp = cur_p / fn
+                if fp.is_symlink():
+                    continue
+                rel_mc = fp.resolve().relative_to(mc_src.resolve())
+                out_mc = mc_dst / rel_mc
+                out_mc.parent.mkdir(parents=True, exist_ok=True)
+                raw_mc = fp.read_bytes()
+                if b"\x00" not in raw_mc[:4096] and (
+                    fp.suffix.lower() in (".mbt", ".mbti", ".json")
+                    or fp.name in ("moon.mod", "moon.pkg")
+                ):
+                    write_text_lf_nobom(out_mc, read_text_bom_safe(fp))
+                else:
+                    shutil.copy2(fp, out_mc)
 
 
 def _collect_normalized_module_files(mod_dir: Path) -> dict[str, str]:
@@ -768,6 +797,19 @@ def classify_and_normalize_module(
             static_dangers.extend(
                 inspect_config_security_python(rel_cfg, read_text_bom_safe(cfg_fp))
             )
+        mc_work = work_dir / ".mooncakes"
+        if mc_work.is_dir():
+            for mc_cfg_fp in mc_work.rglob("*"):
+                if mc_cfg_fp.is_file() and mc_cfg_fp.name in (
+                    "moon.mod",
+                    "moon.mod.json",
+                    "moon.pkg",
+                    "moon.pkg.json",
+                ):
+                    rel_mc_cfg = mc_cfg_fp.resolve().relative_to(work_dir.resolve()).as_posix()
+                    static_dangers.extend(
+                        inspect_config_security_python(rel_mc_cfg, read_text_bom_safe(mc_cfg_fp))
+                    )
 
         if static_dangers:
             return ModuleClassificationResult(
@@ -835,6 +877,12 @@ def classify_and_normalize_module(
             mod_json_path.unlink()
             upgraded_mod_json = True
 
+        if (work_dir / "moon.mod").is_file():
+            raw_root_mod = read_text_bom_safe(work_dir / "moon.mod")
+            sanitized_root_mod = SafeSyntaxMigrator.sanitize_moon_mod_text(raw_root_mod)
+            if sanitized_root_mod != raw_root_mod:
+                write_text_lf_nobom(work_dir / "moon.mod", sanitized_root_mod)
+
         upgraded_pkg_cnt = 0
         for pkg_json_fp in list(iter_project_files(work_dir, filenames=("moon.pkg.json",))):
             try:
@@ -850,6 +898,33 @@ def classify_and_normalize_module(
                 write_text_lf_nobom(target_pkg, converted_pkg)
             pkg_json_fp.unlink()
             upgraded_pkg_cnt += 1
+
+        # Also upgrade legacy `.json` manifests inside `.mooncakes/` so `moonc v1.0.0-rc1` can load deps
+        if (work_dir / ".mooncakes").is_dir():
+            for mc_fp in list((work_dir / ".mooncakes").rglob("moon.mod.json")):
+                if mc_fp.is_file():
+                    try:
+                        mc_mod_txt = SafeSyntaxMigrator.migrate_moon_mod_json_text(read_text_bom_safe(mc_fp))
+                        if not (mc_fp.parent / "moon.mod").is_file():
+                            write_text_lf_nobom(mc_fp.parent / "moon.mod", mc_mod_txt)
+                        mc_fp.unlink()
+                    except Exception:
+                        pass
+            for mc_fp in list((work_dir / ".mooncakes").rglob("moon.mod")):
+                if mc_fp.is_file():
+                    raw_m = read_text_bom_safe(mc_fp)
+                    san_m = SafeSyntaxMigrator.sanitize_moon_mod_text(raw_m)
+                    if san_m != raw_m:
+                        write_text_lf_nobom(mc_fp, san_m)
+            for mc_pkg_fp in list((work_dir / ".mooncakes").rglob("moon.pkg.json")):
+                if mc_pkg_fp.is_file():
+                    try:
+                        mc_pkg_txt = migrate_moon_pkg_json_text(read_text_bom_safe(mc_pkg_fp))
+                        if not (mc_pkg_fp.parent / "moon.pkg").is_file():
+                            write_text_lf_nobom(mc_pkg_fp.parent / "moon.pkg", mc_pkg_txt)
+                        mc_pkg_fp.unlink()
+                    except Exception:
+                        pass
 
         active_migrator = migrator
         if active_migrator is None and active_bridge is not None:
@@ -1690,21 +1765,33 @@ def pack_verified_module(
 def _validate_markdown_code_fences_zero_legacy(
     markdown_text: str,
     bridge: MbtCoreBridge | None = None,
+    *,
+    max_single_line_chars: int = 1000,
+    max_snapshot_literal_bytes: int = 1024,
 ) -> tuple[bool, str]:
-    """Verify 0 `legacy_bang_call` (`f!(...)`) across all checked MoonBit fences in a
-    Markdown or `.mbt.md` document.
+    """Verify 0 `legacy_bang_call` (`f!(...)`), 0 unindented `#deprecated` blocks,
+    0 oversized code lines, and 0 oversized snapshot literals across MoonBit fences.
     """
     fences = extract_moonbit_fences(markdown_text)
     if not fences:
         return True, ""
 
+    unindented_dep_re = re.compile(r"^(?:#deprecated\b|@alert[ \t]+deprecated\b)")
     batch_reqs: list[dict[str, Any]] = []
     for idx, (_start_ln, info_str, code) in enumerate(fences):
+        for ln in code.splitlines():
+            if len(ln) > max_single_line_chars:
+                return False, f"oversized_fence_code_line:{idx}"
         info_tokens = {t.lower() for t in info_str.split()[1:]}
         if "nocheck" in info_tokens or "no-check" in info_tokens:
             continue
         if count_legacy_bang_calls(code) > 0:
             return False, f"legacy_bang_call_in_fence:{idx}"
+        if any(unindented_dep_re.match(ln) for ln in code.splitlines()):
+            return False, f"unindented_deprecated_attr_in_fence:{idx}"
+        snap_sizes = _extract_snapshot_literals_in_test_body(code)
+        if any(sz > max_snapshot_literal_bytes for sz in snap_sizes):
+            return False, f"oversized_snapshot_literal_in_fence:{idx}"
         if bridge is not None and code.strip():
             batch_reqs.append(
                 {
@@ -1757,7 +1844,12 @@ def build_markdown_cpt_record(
     if len(non_empty_lines) < 3:
         return target_cfg, None, "trivial_or_empty_markdown"
 
-    fences_ok, fence_err = _validate_markdown_code_fences_zero_legacy(norm_md, bridge=bridge)
+    fences_ok, fence_err = _validate_markdown_code_fences_zero_legacy(
+        norm_md,
+        bridge=bridge,
+        max_single_line_chars=cfg.heuristics.max_single_line_chars,
+        max_snapshot_literal_bytes=cfg.heuristics.max_snapshot_literal_bytes,
+    )
     if not fences_ok:
         return target_cfg, None, fence_err
 
@@ -2002,9 +2094,84 @@ def enforce_cluster_token_cap(
     skipped_reason = ""
     ratio_factor = max_single_cluster_token_share / (1.0 - max_single_cluster_token_share)
 
-    # Iterative water-filling loop: shrinking the largest cluster lowers `total_tokens`,
-    # which may push a secondary large cluster above `max_share` on the next pass.
-    for _ in range(len(by_cluster) * 4 + 8):
+    def _compute_exact_waterfill_cap(totals_map: Mapping[str, int]) -> int | None:
+        """Closed-form $O(M \\log M)$ water-filling cap solving $C^* (1 - k \\alpha) \\le \\alpha S_{\\text{uncapped}}$."""
+        vals = sorted(v for v in totals_map.values() if v > 0)
+        m = len(vals)
+        if m == 0:
+            return None
+        tot_sum = sum(vals)
+        if tot_sum <= 0 or (vals[-1] / tot_sum) <= max_single_cluster_token_share + 1e-12:
+            return None
+        for k in range(1, m):
+            denom = 1.0 - k * max_single_cluster_token_share
+            if denom <= 1e-12:
+                continue
+            s_uncapped = sum(vals[: m - k])
+            if s_uncapped <= 0:
+                continue
+            cand = math.floor((max_single_cluster_token_share * s_uncapped) / denom)
+            lower_b = vals[m - k - 1]
+            upper_b = vals[m - k]
+            if lower_b <= cand < upper_b and cand >= 1:
+                return cand
+        # When >= ceil(1 / alpha) clusters exist and k >= 1/alpha (e.g. 1 tiny + 13 large clusters),
+        # capping all clusters to `vals[0]` guarantees every cluster share <= 1/m <= alpha.
+        if m >= min_clusters and vals[0] >= 1:
+            return vals[0]
+        return None
+
+    def _trim_cluster_to_cap(
+        cur_recs: list[CptCorpusRecord],
+        cap_tok: int,
+    ) -> tuple[list[CptCorpusRecord], list[str], bool]:
+        retained_loc: list[CptCorpusRecord] = []
+        acc_t = 0
+        dropped_loc: list[str] = []
+        for r in cur_recs:
+            if acc_t + r.token_count <= cap_tok:
+                retained_loc.append(r)
+                acc_t += r.token_count
+            else:
+                dropped_loc.append(r.id)
+        if not retained_loc and cur_recs:
+            trimmed_r = _trim_single_record_to_token_budget(
+                cur_recs[0],
+                cap_tok,
+                tokenizer=tokenizer,
+            )
+            if trimmed_r is not None:
+                return [trimmed_r], [r.id for r in cur_recs[1:]], True
+            return [], [r.id for r in cur_recs], False
+        return retained_loc, dropped_loc, True
+
+    # Phase 1: Simultaneous analytical water-filling jump so heavy-tailed cluster sets
+    # (e.g. 3 tiny 400-token clusters + 11 mega-clusters) jump straight to the exact fixed point.
+    initial_totals = {
+        cid: sum(r.token_count for r in recs) for cid, recs in by_cluster.items() if recs
+    }
+    wf_cap = _compute_exact_waterfill_cap(initial_totals)
+    if wf_cap is not None and wf_cap >= 1:
+        for cid in sorted(initial_totals.keys()):
+            if initial_totals[cid] > wf_cap:
+                cur_recs = by_cluster[cid]
+                retained, local_dropped, ok_trim = _trim_cluster_to_cap(cur_recs, wf_cap)
+                if not ok_trim:
+                    cur_active = sum(
+                        1 for k, v in by_cluster.items() if k != cid and sum(x.token_count for x in v) > 0
+                    )
+                    if cur_active < min_clusters:
+                        continue
+                if len(retained) != len(cur_recs) or (
+                    retained and retained[0].token_count != cur_recs[0].token_count
+                ):
+                    by_cluster[cid] = retained
+                    dropped_ids.extend(local_dropped)
+                    cap_applied = True
+
+    # Phase 2: Discrete quantization refinement loop (handles block-boundary rounding below `wf_cap`).
+    max_iters = max(256, len(by_cluster) * 32)
+    for _ in range(max_iters):
         cluster_totals = {
             cid: sum(r.token_count for r in recs)
             for cid, recs in by_cluster.items()
@@ -2014,7 +2181,6 @@ def enforce_cluster_token_cap(
         if cur_total <= 0:
             break
 
-        # Find cluster with strictly largest excess over `max_single_cluster_token_share`
         offenders = [
             (tot / cur_total, tot, cid)
             for cid, tot in cluster_totals.items()
@@ -2023,48 +2189,27 @@ def enforce_cluster_token_cap(
         if not offenders:
             break
 
-        # Sort highest share first, deterministic lexical tie-break on cluster ID
         offenders.sort(key=lambda item: (-item[0], -item[1], item[2]))
         _share, c_tot, c_id = offenders[0]
         other_tokens = cur_total - c_tot
         if other_tokens <= 0:
             break
 
-        target_cap = math.floor(ratio_factor * other_tokens)
+        step_wf = _compute_exact_waterfill_cap(cluster_totals)
+        coord_cap = math.floor(ratio_factor * other_tokens)
+        target_cap = min(coord_cap, step_wf) if (step_wf is not None and step_wf >= 1) else coord_cap
         if target_cap <= 0:
             break
 
         cur_recs = by_cluster[c_id]
-        retained: list[CptCorpusRecord] = []
-        acc_tok = 0
-        local_dropped: list[str] = []
-
-        for r in cur_recs:
-            if acc_tok + r.token_count <= target_cap:
-                retained.append(r)
-                acc_tok += r.token_count
-            else:
-                local_dropped.append(r.id)
-
-        # If even the single top-priority pack exceeded `target_cap`, try trimming at a
-        # file / `///|` boundary so the cluster retains representation <= `target_cap`.
-        if not retained and cur_recs:
-            trimmed = _trim_single_record_to_token_budget(
-                cur_recs[0],
-                target_cap,
-                tokenizer=tokenizer,
+        retained, local_dropped, ok_trim = _trim_cluster_to_cap(cur_recs, target_cap)
+        if not ok_trim:
+            remaining_active = sum(
+                1 for k, v in cluster_totals.items() if k != c_id and v > 0
             )
-            if trimmed is not None:
-                retained = [trimmed]
-                local_dropped = [r.id for r in cur_recs[1:]]
-            else:
-                # Only drop the entire cluster if enough other clusters remain to satisfy cap
-                remaining_active = sum(
-                    1 for k, v in cluster_totals.items() if k != c_id and v > 0
-                )
-                if remaining_active < min_clusters:
-                    skipped_reason = "untrimmable_single_record_at_min_clusters"
-                    break
+            if remaining_active < min_clusters:
+                skipped_reason = "untrimmable_single_record_at_min_clusters"
+                break
 
         if len(retained) == len(cur_recs) and (
             not retained or retained[0].token_count == cur_recs[0].token_count
@@ -2349,10 +2494,13 @@ class CptCorpusBuilder:
                     "Refusing to write empty cpt_permissive Parquet after all candidate records "
                     "were dropped during deduplication/cap enforcement"
                 )
-            verified_shares = assert_cluster_token_cap(
-                cap_summary.kept,
-                self.config.max_single_cluster_token_share,
-            )
+            if self.config.enforce_cap_on_small_sample or not cap_summary.skipped_reason:
+                verified_shares = assert_cluster_token_cap(
+                    cap_summary.kept,
+                    self.config.max_single_cluster_token_share,
+                )
+            else:
+                verified_shares = dict(cap_summary.cluster_shares_after)
             root = Path(parquet_root_dir).resolve()
             write_cpt_parquet(
                 cap_summary.kept,

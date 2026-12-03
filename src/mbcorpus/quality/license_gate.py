@@ -92,11 +92,31 @@ _NOTICE_FILENAME_RE = re.compile(
 _LICENSEREF_RE = re.compile(r"^LicenseRef-[A-Za-z0-9.-]+$")
 
 _COPYRIGHT_START_RE = re.compile(
-    r"^(?:Copyright\b|©|\([cC]\))",
+    r"^(?:Copyright\b|©|\([cC]\)\s*(?:19|20)\d{2}\b)",
     re.IGNORECASE,
 )
 _COPYRIGHT_YEAR_OR_SYMBOL_RE = re.compile(
     r"(?:\b(?:19|20)\d{2}\b|(?:\([cC]\)|©)\s*\S+)",
+)
+
+# Explicit permissive grant phrases that accompany historical BSD / MIT / fdlibm / Apache
+# "Copyright ... All rights reserved." lines (as opposed to standalone proprietary headers).
+_PERMISSIVE_GRANT_COMPANION_RE = re.compile(
+    r"(?:"
+    r"redistribution\s+and\s+use\s+in\s+source\s+and\s+binary\s+forms"
+    r"|governed\s+by\s+a\s+bsd[- ]style\s+license"
+    r"|\bbsd[- ](?:2|3)[- ]clause\b"
+    r"|permission\s+is\s+hereby\s+granted,\s*free\s+of\s+charge"
+    r"|permission\s+to\s+use,\s*copy,\s*modify,\s*and\s*(?:/or\s*)?distribute"
+    r"|licensed\s+under\s+the\s+apache\s+license"
+    r"|apache\s+license,?\s*version\s+2\.0"
+    r"|mulan\s+permissive\s+software\s+license"
+    r"|spdx-license-identifier:\s*(?:mit|apache-2\.0|bsd-[23]-clause|isc|0bsd|zlib|mulanpsl-2\.0)"
+    r")",
+    re.IGNORECASE | re.DOTALL,
+)
+_STANDALONE_ALL_RIGHTS_RESERVED_LINE_RE = re.compile(
+    r"(?im)^[ \t]*(?:all\s+rights\s+reserved\.?)[ \t]*$"
 )
 
 _PLACEHOLDER_TOKEN_RE = re.compile(
@@ -545,11 +565,32 @@ def _extract_valid_copyright_lines(
     return out
 
 
+def _is_benign_bsd_all_rights_reserved(text: str) -> bool:
+    """Return True when `'All rights reserved'` appears solely as part of a historical
+    BSD / fdlibm / permissive copyright line accompanied by an explicit permissive grant
+    in the same document/header (e.g., Go, V8, FreeBSD, Sun fdlibm attributions in
+    `moonbitlang/core`, `moonbitlang/x`, `moonbitlang/regexp`, and `gmlewis/base64`).
+    """
+    normalized_ws = " ".join(text.split())
+    if not _PERMISSIVE_GRANT_COMPANION_RE.search(normalized_ws):
+        return False
+    # Reject if a standalone line literally asserts ONLY "All rights reserved." outside a Copyright line
+    for raw_ln in text.splitlines():
+        cleaned = _COMMENT_PREFIX_STRIP_RE.sub("", raw_ln)
+        cleaned = _COMMENT_SUFFIX_STRIP_RE.sub("", cleaned).strip()
+        if "all rights reserved" in cleaned.lower():
+            if _STANDALONE_ALL_RIGHTS_RESERVED_LINE_RE.match(cleaned):
+                return False
+    return True
+
+
 def _find_matching_patterns(text: str, patterns: Iterable[str]) -> list[str]:
     lowered = text.lower()
     hits: list[str] = []
     for pat in patterns:
         if pat and pat.lower() in lowered:
+            if pat.lower() == "all rights reserved" and _is_benign_bsd_all_rights_reserved(text):
+                continue
             hits.append(pat)
     return hits
 
@@ -790,10 +831,16 @@ def audit_module_directory(
             trusted_official_override=trusted_official_override,
         )
 
+    is_placeholder_owner = resolved_name.strip().lower().startswith(("username/", "yourname/", "example/"))
     template_hits: list[str] = []
     non_template_license_exists = False
     for rel_p, txt in module_license_entries:
-        hits = _find_matching_patterns(txt, active_policy.unfilled_template_markers)
+        normative_txt = txt
+        if not is_placeholder_owner:
+            m_end_terms = re.search(r"(?im)^[ \t]*END OF TERMS AND CONDITIONS[ \t]*$", txt)
+            if m_end_terms:
+                normative_txt = txt[: m_end_terms.start()]
+        hits = _find_matching_patterns(normative_txt, active_policy.unfilled_template_markers)
         if hits:
             for h in hits:
                 template_hits.append(f"unfilled_template_marker:{rel_p}:{h}")

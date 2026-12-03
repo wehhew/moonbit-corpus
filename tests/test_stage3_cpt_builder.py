@@ -1295,3 +1295,108 @@ def test_grok_review_regressions_strict_parquet_cap_and_nonempty_spdx(tmp_path: 
     assert max(shares.values()) <= 0.08 + 1e-9
     assert (ok_out / "cpt_permissive" / "train-00000-of-00001.parquet").is_file()
     assert (ok_out / "cpt_manifest.json").is_file()
+
+
+def test_heavy_tail_14_cluster_waterfill_convergence_and_legacy_mod_options() -> None:
+    """Real-world regression test from pilot run:
+    1. 14 active clusters with 3 tiny micro-packages (~400 tokens) + 11 huge multi-pack repos
+       (~100,000 tokens each) must converge to <= 8% via analytical water-filling instead of
+       stopping at ~9.16% after 64 coordinate steps.
+    2. `SafeSyntaxMigrator` preserves `source = "src"`, maps `preferred-target` -> `preferred_target`,
+       and strips obsolete `exclude` inside `moon.mod` `options(...)`.
+    """
+    from mbcorpus.toolchain.migrator import SafeSyntaxMigrator
+
+    mod_converted = SafeSyntaxMigrator.migrate_moon_mod_json_text(
+        '{"name": "org/pkg", "version": "0.1.0", "source": "src", "preferred-target": "wasm-gc"}'
+    )
+    assert 'source = "src"' in mod_converted
+    assert 'preferred_target = "wasm-gc"' in mod_converted
+
+    sanitized_mod = SafeSyntaxMigrator.sanitize_moon_mod_text(
+        'name = "hjn/range"\nversion = "0.1.0"\noptions(\n  exclude: [ "_build/**" ],\n)\n'
+    )
+    assert "exclude" not in sanitized_mod
+    assert "options(" not in sanitized_mod
+
+    heavy_recs: list[CptCorpusRecord] = []
+    # 3 tiny clusters (387, 1103, 1127 tokens)
+    for idx, tok_n in enumerate((387, 1103, 1127)):
+        heavy_recs.append(
+            CptCorpusRecord(
+                id=f"micro_{idx}",
+                repo_cluster_id=f"cluster_micro_{idx}",
+                assigned_stage="cpt",
+                source_repo=f"org/micro_{idx}",
+                source_version_or_sha="0.1.0",
+                spdx_license="MIT",
+                moonc_version="v1.0.0-rc1+3c0520448",
+                quality_tier="tier1_verified",
+                sha256=f"{idx + 500:064x}",
+                text=f"pub fn micro_{idx}() -> Int {{ {idx} }}\n",
+                doc_type="module_pack",
+                fim_spans=(),
+                token_count=tok_n,
+            )
+        )
+    # 11 large multi-pack clusters (~96,000 tokens each across 120 packs of 800 tokens)
+    for c_idx in range(11):
+        for p_idx in range(120):
+            seq = c_idx * 200 + p_idx + 1000
+            heavy_recs.append(
+                CptCorpusRecord(
+                    id=f"big_{c_idx:02d}_{p_idx:03d}",
+                    repo_cluster_id=f"cluster_big_{c_idx:02d}",
+                    assigned_stage="cpt",
+                    source_repo=f"org/big_{c_idx:02d}",
+                    source_version_or_sha="0.1.0",
+                    spdx_license="Apache-2.0",
+                    moonc_version="v1.0.0-rc1+3c0520448",
+                    quality_tier="tier1_verified",
+                    sha256=f"{seq:064x}",
+                    text=f"pub fn big_{c_idx}_{p_idx}() -> Int {{ {seq} }}\n",
+                    doc_type="module_pack",
+                    fim_spans=(),
+                    token_count=800,
+                )
+            )
+
+    cap_res = enforce_cluster_token_cap(heavy_recs, max_single_cluster_token_share=0.08)
+    assert cap_res.cap_applied is True
+    assert len(cap_res.cluster_shares_after) == 14
+    assert max(cap_res.cluster_shares_after.values()) <= 0.08 + 1e-9
+
+    # 3) Markdown doc fence containing unindented `#deprecated` is rejected at Stage 3
+    from mbcorpus.builders.cpt_builder import _validate_markdown_code_fences_zero_legacy
+
+    ok_dep, reason_dep = _validate_markdown_code_fences_zero_legacy(
+        "# Deprecated Attr\n\n```moonbit\n#deprecated(\"use new_fn\")\npub fn old_fn() -> Int { 1 }\n```\n",
+        bridge=None,
+    )
+    assert ok_dep is False
+    assert "unindented_deprecated_attr_in_fence" in reason_dep
+
+    # 4) `MbtCoreBridge` chunks large batches and caches repeated requests without re-spawning subprocesses
+    from mbcorpus.mbt_bridge import MbtCoreBridge
+
+    b_mock = MbtCoreBridge(cache_capacity=128)
+    chunk_sizes: list[int] = []
+
+    def _fake_uncached(reqs: list[dict], timeout_sec: float = 30.0) -> list[dict]:  # type: ignore[override]
+        chunk_sizes.append(len(reqs))
+        return [{"id": r["id"], "ok": True, "result": {"n": len(str(r.get("content") or ""))}} for r in reqs]
+
+    b_mock._execute_uncached_batch = _fake_uncached  # type: ignore[method-assign]
+    first_out = b_mock.execute_batch(
+        [{"id": str(i), "op": "analyze_source", "filename": f"f{i}.mbt", "content": f"let x = {i}\n"} for i in range(5)]
+    )
+    assert len(first_out) == 5
+    assert chunk_sizes == [5]
+    # Second identical batch hits in-memory LRU cache -> 0 new uncached calls!
+    second_out = b_mock.execute_batch(
+        [{"id": f"dup_{i}", "op": "analyze_source", "filename": f"f{i}.mbt", "content": f"let x = {i}\n"} for i in range(5)]
+    )
+    assert [r["id"] for r in second_out] == [f"dup_{i}" for i in range(5)]
+    assert chunk_sizes == [5]
+
+

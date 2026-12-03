@@ -860,3 +860,132 @@ def test_verify_cluster_isolation_catches_tampered_overlap_rejected_license_and_
                 schema=CLUSTER_ROUTING_ARROW_SCHEMA,
             )
         )
+
+
+def test_utf16_surrogates_and_low_entropy_array_literals_do_not_crash_or_false_positive() -> None:
+    """Real-world regression test from pilot run:
+    1. UTF-16 lone surrogates (`\\udc00`, `\\u{d800}`) in `moonbitlang/core` string tests must
+       never raise `UnicodeEncodeError` in `_canonicalize_window` or `_collect_literal_atoms`.
+    2. Low-entropy `[0, 0, 0, 0, 0, 0, 0, 0]`, `[1, 2, 3, 4, 5, 6, 7, 8]`, `("abcd", "abcd")`,
+       and trivial 2-assertion `(0, 0)` + `(1, 1)` in holdout tests must NOT poison stdlib repos.
+    """
+    low_entropy_holdouts = [
+        HoldoutBenchmarkTask(
+            benchmark="mbpp",
+            task_id="mbpp/zeros_and_seq",
+            original_id="mbpp_zeros",
+            raw_prompt="/// Check array helper.\nfn arr_helper(xs: Array[Int]) -> Array[Int] {\n",
+            raw_tests=(
+                "test {\n"
+                "  assert_eq(arr_helper([0, 0, 0, 0, 0, 0, 0, 0]), [1, 2, 3, 4, 5, 6, 7, 8])\n"
+                '  assert_eq("abcd", "abcd")\n'
+                "}\n"
+            ),
+            adapted_1_0_tests=(
+                "test {\n"
+                "  assert_eq(arr_helper([0, 0, 0, 0, 0, 0, 0, 0]), [1, 2, 3, 4, 5, 6, 7, 8])\n"
+                '  assert_eq("abcd", "abcd")\n'
+                "}\n"
+            ),
+            expected_test_count=1,
+        ),
+        HoldoutBenchmarkTask(
+            benchmark="mbpp",
+            task_id="mbpp/tiny_two_assert",
+            original_id="mbpp_tiny",
+            raw_prompt="/// Identity on bits.\nfn bit_id(x: Int) -> Int {\n",
+            raw_tests="test {\n  assert_eq(bit_id(0), 0)\n  assert_eq(bit_id(1), 1)\n}\n",
+            adapted_1_0_tests="test {\n  assert_eq(bit_id(0), 0)\n  assert_eq(bit_id(1), 1)\n}\n",
+            expected_test_count=1,
+        ),
+    ]
+    index = HoldoutDecontamIndex.build(low_entropy_holdouts, run_moon_fmt=False)
+
+    surrogate_and_stdlib_src = (
+        'test "utf16 lone surrogates and arrays" {\n'
+        '  let lone_low = "\\udc00\\udc00_padding_longer_than_twenty_four_chars"\n'
+        '  let lone_high = "\\u{d800}"\n'
+        '  let paired = "\\ud83d\\ude00"\n'
+        "  let zeros = [0, 0, 0, 0, 0, 0, 0, 0]\n"
+        "  let seq = [1, 2, 3, 4, 5, 6, 7, 8]\n"
+        "  let six = [1, 2, 3, 4, 5, 6]\n"
+        "  assert_eq(six, [1, 2, 3, 4, 5, 6])\n"
+        '  assert_eq("abcd", "abcd")\n'
+        "  assert_eq(zeros[0], 0)\n"
+        "  assert_eq(seq[0], 1)\n"
+        "  ignore((lone_low, lone_high, paired))\n"
+        "}\n"
+    )
+    assert index.audit_code_text(surrogate_and_stdlib_src, rel_path="string/surrogate_test.mbt") == []
+
+    # Direct raw Python lone surrogate string (>128 chars) must also never crash
+    raw_surrogate = 'test {\n  let s = "' + ("\udc00" + "x" * 140) + '"\n  assert_eq(s.length(), 141)\n}\n'
+    assert index.audit_code_text(raw_surrogate, rel_path="string/raw_surr.mbt") == []
+
+
+def test_router_excludes_external_deps_native_targets_and_c_ffi_from_rl_exclusive_cluster() -> None:
+    """External mooncakes deps, native-only targets, and C FFI modules cannot execute inside
+    zero-privilege `--frozen --target wasm` `SnippetSandboxPool` and must route to `cpt_cluster`,
+    while commented-out `// import { ... }` in `moon new` template `moon.mod` remains RL-eligible.
+    """
+    ext_dep_cand = RoutableCandidate(
+        candidate_id="mc:acme/with_ext_dep@0.1.0",
+        module_or_repo="acme/with_ext_dep",
+        repo_url="https://github.com/acme/with_ext_dep",
+        files=(
+            CandidateFileInput(
+                "moon.mod",
+                'name = "acme/with_ext_dep"\nversion = "0.1.0"\nimport {\n  "moonbitlang/x@0.4.6",\n}\n',
+            ),
+            *_make_distinct_module_files(961, num_test_blocks=6),
+        ),
+    )
+    native_cand = RoutableCandidate(
+        candidate_id="mc:acme/native_only@0.1.0",
+        module_or_repo="acme/native_only",
+        repo_url="https://github.com/acme/native_only",
+        files=(
+            CandidateFileInput(
+                "moon.mod",
+                'name = "acme/native_only"\nversion = "0.1.0"\npreferred_target = "native"\n',
+            ),
+            *_make_distinct_module_files(962, num_test_blocks=6),
+        ),
+    )
+    c_ffi_cand = RoutableCandidate(
+        candidate_id="mc:acme/c_ffi@0.1.0",
+        module_or_repo="acme/c_ffi",
+        repo_url="https://github.com/acme/c_ffi",
+        files=(
+            CandidateFileInput("ffi.mbt", 'extern "C" fn c_abs(x : Int) -> Int = "abs"\n'),
+            *_make_distinct_module_files(963, num_test_blocks=6),
+        ),
+    )
+    pure_wasm_a = RoutableCandidate(
+        candidate_id="mc:acme/pure_wasm_a@0.1.0",
+        module_or_repo="acme/pure_wasm_a",
+        repo_url="https://github.com/acme/pure_wasm_a",
+        files=(
+            CandidateFileInput(
+                "moon.mod",
+                '// import {\n//   "moonbitlang/x@0.4.6",\n// }\nname = "acme/pure_wasm_a"\nversion = "0.1.0"\npreferred_target = "wasm-gc"\n',
+            ),
+            *_make_distinct_module_files(964, num_test_blocks=6),
+        ),
+    )
+    pure_wasm_b = RoutableCandidate(
+        candidate_id="mc:acme/pure_wasm_b@0.1.0",
+        module_or_repo="acme/pure_wasm_b",
+        repo_url="https://github.com/acme/pure_wasm_b",
+        files=_make_distinct_module_files(965, num_test_blocks=6),
+    )
+
+    res = route_candidates([ext_dep_cand, native_cand, c_ffi_cand, pure_wasm_a, pure_wasm_b])
+    by_id = {r.candidate_id: r for r in res.records}
+    for non_wasm_id in ("mc:acme/with_ext_dep@0.1.0", "mc:acme/native_only@0.1.0", "mc:acme/c_ffi@0.1.0"):
+        assert by_id[non_wasm_id].assigned_cluster == "cpt_cluster"
+        assert by_id[non_wasm_id].routing_reason == "non_wasm_or_external_deps_for_rl"
+    assert res.eligible_rl_cluster_count == 2
+    assert len(res.rl_cluster_ids) >= 1
+
+

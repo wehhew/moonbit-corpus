@@ -853,6 +853,9 @@ class ProxyTrainingConfig:
     per_device_train_batch_size: int = 2
     gradient_accumulation_steps: int = 4
     bf16: bool = True
+    fp16: bool = True
+    gradient_checkpointing: bool = False
+    max_eval_tasks: int | None = None
     max_seq_length: int = 2048
     max_new_tokens: int = 512
     fim_rate: float = 0.5
@@ -1177,6 +1180,70 @@ class HfPeftTrlProxyRunner:
             "labels": labels,
         }
 
+    @staticmethod
+    def _resolve_cuda_amp_and_dtype(
+        config: ProxyTrainingConfig,
+        torch_mod: Any,
+    ) -> tuple[bool, bool, Any]:
+        """Select `(use_bf16, use_fp16, torch_dtype)` across L4/A100 (`bf16`), Colab T4 (`fp16`), and CPU."""
+        has_cuda = bool(torch_mod.cuda.is_available())
+        supports_bf16 = bool(has_cuda and torch_mod.cuda.is_bf16_supported())
+        use_bf16 = bool(config.bf16 and supports_bf16)
+        use_fp16 = bool(has_cuda and not use_bf16 and config.fp16)
+        if use_bf16:
+            dtype = torch_mod.bfloat16
+        elif use_fp16:
+            dtype = torch_mod.float16
+        else:
+            dtype = torch_mod.float32
+        return use_bf16, use_fp16, dtype
+
+    @staticmethod
+    def _upcast_trainable_params_for_fp16(model: Any, torch_mod: Any) -> int:
+        """Cast trainable LoRA adapter weights to `float32` so PyTorch `GradScaler` (`fp16=True`)
+        on Turing GPUs (Google Colab T4) never fails with `'Attempting to unscale FP16 gradients'`.
+        """
+        upcast_count = 0
+        for param in model.parameters():
+            if getattr(param, "requires_grad", False) and getattr(param, "dtype", None) == torch_mod.float16:
+                param.data = param.data.to(torch_mod.float32)
+                upcast_count += 1
+        return upcast_count
+
+    @staticmethod
+    def _stratified_subsample_holdouts(
+        tasks: Sequence[HoldoutBenchmarkTask],
+        max_eval_tasks: int | None,
+        seed: int = 42,
+    ) -> list[HoldoutBenchmarkTask]:
+        if max_eval_tasks is None or max_eval_tasks <= 0 or len(tasks) <= max_eval_tasks:
+            return list(tasks)
+        by_bench: dict[str, list[HoldoutBenchmarkTask]] = {}
+        for t in tasks:
+            by_bench.setdefault(t.benchmark, []).append(t)
+        rng = random.Random(seed)
+        selected: list[HoldoutBenchmarkTask] = []
+        bench_names = sorted(by_bench.keys())
+        total = len(tasks)
+        quotas: dict[str, int] = {}
+        allocated = 0
+        for b in bench_names:
+            q = max(1, min(len(by_bench[b]), round(max_eval_tasks * (len(by_bench[b]) / total))))
+            quotas[b] = q
+            allocated += q
+        while allocated > max_eval_tasks:
+            largest_b = max(bench_names, key=lambda b: quotas[b])
+            if quotas[largest_b] <= 1:
+                break
+            quotas[largest_b] -= 1
+            allocated -= 1
+        for b in bench_names:
+            pool_b = list(by_bench[b])
+            rng.shuffle(pool_b)
+            picked = sorted(pool_b[: quotas[b]], key=lambda t: t.task_id)
+            selected.extend(picked)
+        return selected
+
     def run(
         self,
         staging_dir: Path,
@@ -1223,17 +1290,15 @@ class HfPeftTrlProxyRunner:
                 Path(__file__).resolve().parents[3] / "configs" / "holdout_benchmarks.yaml"
             )
             active_tasks = download_and_load_hf_benchmarks(cfg_path)
+        active_tasks = self._stratified_subsample_holdouts(
+            active_tasks, self.config.max_eval_tasks, seed=self.config.seed
+        )
 
         out_root = Path(output_dir).resolve()
         ckpt_root = out_root / "checkpoints"
         ckpt_root.mkdir(parents=True, exist_ok=True)
 
-        use_bf16 = bool(
-            self.config.bf16
-            and torch.cuda.is_available()
-            and torch.cuda.is_bf16_supported()
-        )
-        torch_dtype = torch.bfloat16 if use_bf16 else torch.float32
+        use_bf16, use_fp16, torch_dtype = self._resolve_cuda_amp_and_dtype(self.config, torch)
 
         tokenizer = transformers.AutoTokenizer.from_pretrained(
             self.config.base_model, trust_remote_code=True
@@ -1292,6 +1357,13 @@ class HfPeftTrlProxyRunner:
                 ],
             )
             model = peft.get_peft_model(model, lora_cfg)
+            if use_fp16:
+                self._upcast_trainable_params_for_fp16(model, torch)
+            if self.config.gradient_checkpointing:
+                if hasattr(model, "gradient_checkpointing_enable"):
+                    model.gradient_checkpointing_enable()
+                if hasattr(model, "enable_input_require_grads"):
+                    model.enable_input_require_grads()
 
             def _tok_cpt(batch: Mapping[str, Sequence[str]]) -> dict[str, Any]:
                 enc = tokenizer(
@@ -1312,6 +1384,8 @@ class HfPeftTrlProxyRunner:
                 gradient_accumulation_steps=self.config.gradient_accumulation_steps,
                 learning_rate=self.config.learning_rate,
                 bf16=use_bf16,
+                fp16=use_fp16,
+                gradient_checkpointing=self.config.gradient_checkpointing,
                 logging_steps=10,
                 save_strategy="no",
                 report_to=[],
@@ -1357,6 +1431,8 @@ class HfPeftTrlProxyRunner:
                 gradient_accumulation_steps=self.config.gradient_accumulation_steps,
                 learning_rate=self.config.learning_rate * 0.5,
                 bf16=use_bf16,
+                fp16=use_fp16,
+                gradient_checkpointing=self.config.gradient_checkpointing,
                 logging_steps=10,
                 save_strategy="no",
                 report_to=[],
@@ -1432,6 +1508,8 @@ class HfPeftTrlProxyRunner:
                     num_generations=self.config.grpo_num_generations,
                     max_completion_length=self.config.max_new_tokens,
                     bf16=use_bf16,
+                    fp16=use_fp16,
+                    gradient_checkpointing=self.config.gradient_checkpointing,
                     logging_steps=5,
                     save_strategy="no",
                     report_to=[],
@@ -1445,6 +1523,8 @@ class HfPeftTrlProxyRunner:
                     processing_class=tokenizer,
                     peft_config=rl_lora_cfg,
                 )
+                if use_fp16:
+                    self._upcast_trainable_params_for_fp16(grpo_trainer.model, torch)
                 grpo_trainer.train()
                 model = grpo_trainer.model
                 rl_ckpt_dir = ckpt_root / "plus_rlvr"

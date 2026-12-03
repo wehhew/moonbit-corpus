@@ -653,3 +653,121 @@ def test_third_party_notices_and_audit_report_generation(tmp_path: Path) -> None
         "omega/gpl_secret",
         "zeta/mit_lib",
     ]
+
+
+def test_bsd_all_rights_reserved_attribution_and_apache_clause_4c_not_misclassified(
+    tmp_path: Path,
+) -> None:
+    """Real-world regression test from pilot run:
+    1. BSD-3-Clause / Go / V8 / fdlibm 'Copyright ... All rights reserved.' accompanied by
+       permissive grant text in NOTICE or `.mbt` headers must NOT trigger `rejected_contradiction`
+       (nor cascade `quarantined_copyleft_dep` onto downstream dependents).
+    2. Apache-2.0 Section 4(c) '(c) You must retain, in the Source form of any Derivative Works'
+       must NOT be extracted as a copyright holder line or bypass unfilled-template detection.
+    3. `MulanPSL-2.0` is recognized as permissive.
+    """
+    full_apache_with_4c_unfilled = (
+        APACHE2_TEMPLATE_TAIL
+        + "\n   4. Redistribution.\n"
+        + "      (c) You must retain, in the Source form of any Derivative Works\n"
+        + "          that You distribute, all copyright, patent, trademark, and\n"
+        + "          attribution notices from the Source form of the Work.\n"
+    )
+    unfilled_4c_dir = _make_module(
+        tmp_path,
+        "unfilled_apache_4c",
+        name="demo/unfilled_4c",
+        spdx="Apache-2.0",
+        license_files={"LICENSE": full_apache_with_4c_unfilled},
+    )
+    unfilled_4c_audit = audit_module_directory(unfilled_4c_dir)
+    assert unfilled_4c_audit.status == "quarantined_unfilled_template"
+    assert unfilled_4c_audit.copyright_lines == []
+
+    # Official-style `moonbitlang/x` & `moonbitlang/core` BSD attributions in NOTICE + `.mbt` headers
+    x_dir = _make_module(
+        tmp_path,
+        "moonbitlang_x",
+        name="moonbitlang/x",
+        spdx="Apache-2.0",
+        license_files={
+            "LICENSE": "Apache License, Version 2.0\nCopyright 2025 International Digital Economy Academy\n"
+        },
+        notice_files={
+            "NOTICE": (
+                "Copyright 2016, the V8 project authors. All rights reserved.\n"
+                "Redistribution and use in source and binary forms, with or without\n"
+                "modification, are permitted provided that the following conditions are met:\n"
+            )
+        },
+        mbt_files={
+            "bcrypt/bcrypt_go_test.mbt": (
+                "// Copyright 2025 International Digital Economy Academy\n"
+                "// Licensed under the Apache License, Version 2.0\n"
+                "// Copyright 2011 The Go Authors. All rights reserved.\n"
+                "// Use of this source code is governed by a BSD-style license.\n"
+                "pub fn check_hash() -> Int { 1 }\n"
+            ),
+            "math/algebraic.mbt": (
+                "// Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.\n"
+                "// Permission to use, copy, modify, and distribute this software is freely granted.\n"
+                "pub fn cbrt_approx(x : Double) -> Double { x }\n"
+            ),
+        },
+    )
+    downstream_dir = _make_module(
+        tmp_path,
+        "downstream_app",
+        name="community/app",
+        spdx="Apache-2.0",
+        deps=["moonbitlang/x"],
+        license_files={"LICENSE": MIT_LICENSE_TEXT},
+    )
+    mulan_dir = _make_module(
+        tmp_path,
+        "mulan_pkg",
+        name="rabbyte/suffix-array",
+        spdx="MulanPSL-2.0",
+        license_files={
+            "LICENSE": "Mulan Permissive Software License, Version 2\nCopyright (c) 2025 rabbyte\n"
+        },
+    )
+
+    raw_map = {
+        "moonbitlang/x": audit_module_directory(x_dir),
+        "community/app": audit_module_directory(downstream_dir),
+        "rabbyte/suffix-array": audit_module_directory(mulan_dir),
+    }
+    propagated = propagate_dependency_licenses(raw_map)
+    assert propagated["moonbitlang/x"].status == "permissive"
+    assert propagated["community/app"].status == "permissive"
+    assert propagated["rabbyte/suffix-array"].status == "permissive"
+
+    # Full verbatim Apache-2.0 LICENSE (with `END OF TERMS AND CONDITIONS` before `APPENDIX`)
+    # on a real author namespace is accepted, whereas `username/*` moon-new scaffold is quarantined.
+    verbatim_apache2 = (
+        "Apache License\nVersion 2.0, January 2004\n"
+        "1. Definitions.\n   ...\n"
+        "   END OF TERMS AND CONDITIONS\n\n"
+        "   APPENDIX: How to apply the Apache License to your work.\n"
+        "   Copyright [yyyy] [name of copyright owner]\n"
+    )
+    real_apache_mod = _make_module(
+        tmp_path,
+        "real_apache_verbatim",
+        name="CAIMEOX/functor",
+        spdx="Apache-2.0",
+        repository="https://github.com/CAIMEOX/functor",
+        license_files={"LICENSE": verbatim_apache2},
+    )
+    assert audit_module_directory(real_apache_mod).status == "permissive"
+
+    scaffold_apache_mod = _make_module(
+        tmp_path,
+        "scaffold_apache_verbatim",
+        name="username/hello",
+        spdx="Apache-2.0",
+        license_files={"LICENSE": verbatim_apache2},
+    )
+    assert audit_module_directory(scaffold_apache_mod).status == "quarantined_unfilled_template"
+

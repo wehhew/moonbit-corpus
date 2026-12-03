@@ -434,6 +434,84 @@ def _compute_candidate_minhash(
     return mh
 
 
+_NON_WASM_TARGETS: frozenset[str] = frozenset({"native", "c", "llvm", "js"})
+_EXTERN_C_FFI_RE = re.compile(r'\bextern\s+"(?:C|c)"')
+_MOD_IMPORT_BLOCK_RE = re.compile(r"\bimport\s*\{([^}]*)\}", re.DOTALL)
+_MOD_PREF_TARGET_RE = re.compile(
+    r'(?m)^[ \t]*preferred[-_]target[ \t]*=[ \t]*"([^"\r\n]+)"'
+)
+_MOD_SUPP_TARGETS_RE = re.compile(
+    r'(?m)^[ \t]*supported[-_]targets[ \t]*=[ \t]*"([^"\r\n]+)"'
+)
+
+
+def _is_wasm_self_contained_for_rl(files: Sequence[CandidateFileInput]) -> bool:
+    """Return True iff `files` can compile and execute inside the zero-privilege
+    `--frozen --target wasm` `SnippetSandboxPool` without external `.mooncakes`
+    dependencies, native/JS-only target locks, or C FFI bindings.
+    """
+    if not files:
+        return True
+
+    for f in files:
+        fname = f.rel_path.replace("\\", "/").rsplit("/", 1)[-1]
+        if fname == "moon.mod":
+            scrubbed = re.sub(r"(?m)//[^\n]*", "", f.content)
+            for m_imp in _MOD_IMPORT_BLOCK_RE.finditer(scrubbed):
+                for pkg_str in re.findall(r'"([^"\r\n]+)"', m_imp.group(1)):
+                    clean_pkg = pkg_str.strip()
+                    if clean_pkg and not clean_pkg.startswith("moonbitlang/core"):
+                        return False
+            m_sup = _MOD_SUPP_TARGETS_RE.search(scrubbed)
+            if m_sup:
+                sup_val = m_sup.group(1).lower()
+                if not re.search(r"\bwasm(?![-_]gc)\b", sup_val):
+                    return False
+            m_pref = _MOD_PREF_TARGET_RE.search(scrubbed)
+            if m_pref and m_pref.group(1).strip().lower() in _NON_WASM_TARGETS:
+                return False
+
+        elif fname == "moon.mod.json":
+            try:
+                obj = json.loads(f.content)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(obj, Mapping):
+                continue
+            deps = obj.get("deps")
+            if isinstance(deps, Mapping):
+                for dep_key in deps:
+                    if str(dep_key).strip() and not str(dep_key).strip().startswith("moonbitlang/core"):
+                        return False
+            opts = obj.get("options") if isinstance(obj.get("options"), Mapping) else {}
+            sup_j = str(
+                obj.get("supported-targets")
+                or obj.get("supported_targets")
+                or opts.get("supported-targets")
+                or opts.get("supported_targets")
+                or ""
+            ).lower()
+            if sup_j and not re.search(r"\bwasm(?![-_]gc)\b", sup_j):
+                return False
+            pref_j = str(
+                obj.get("preferred-target")
+                or obj.get("preferred_target")
+                or opts.get("preferred-target")
+                or opts.get("preferred_target")
+                or ""
+            ).strip().lower()
+            if pref_j in _NON_WASM_TARGETS:
+                return False
+
+    for f in files:
+        low_rel = f.rel_path.replace("\\", "/").lower()
+        if low_rel.endswith(".mbt") and not low_rel.endswith(("_test.mbt", "_wbtest.mbt", "_bench.mbt")):
+            if _EXTERN_C_FFI_RE.search(f.content):
+                return False
+
+    return True
+
+
 def _resolve_candidate_stage_lock(
     cand: RoutableCandidate,
     norm_url: str,
@@ -853,6 +931,9 @@ def route_candidates(
             continue
         if total_test_blocks < cfg.min_test_blocks_for_rl:
             cluster_ineligible_reason[cid] = "insufficient_tests_for_rl"
+            continue
+        if not any(_is_wasm_self_contained_for_rl(clean_cands[i].files) for i in idxs):
+            cluster_ineligible_reason[cid] = "non_wasm_or_external_deps_for_rl"
             continue
 
         if total_test_blocks < 5:

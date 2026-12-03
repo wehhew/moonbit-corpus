@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
+import copy
+import hashlib
 import shutil
 import tempfile
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -28,11 +32,24 @@ def find_moon_binaries() -> tuple[Path, Path]:
 class MbtCoreBridge:
     """Compiles `mbt_core` once to Wasm and executes batch JSONL requests via `moonrun`."""
 
-    def __init__(self, repo_root: Path | None = None) -> None:
+    def __init__(self, repo_root: Path | None = None, *, cache_capacity: int = 4096) -> None:
         self.repo_root = (repo_root or Path(__file__).resolve().parents[2]).resolve()
         self.mbt_core_dir = self.repo_root / "mbt_core"
         self.moon_bin, self.moonrun_bin = find_moon_binaries()
         self._wasm_path: Path | None = None
+        self._cache_capacity = max(0, cache_capacity)
+        self._cache_lock = threading.Lock()
+        self._cache: OrderedDict[tuple[str, str, str, bool, int], dict[str, Any]] = OrderedDict()
+
+    @staticmethod
+    def _make_cache_key(req: dict[str, Any]) -> tuple[str, str, str, bool, int]:
+        op = str(req.get("op") or "")
+        fname = str(req.get("filename") or "")
+        content = str(req.get("content") or "")
+        digest = hashlib.sha256(content.encode("utf-8", errors="surrogatepass")).hexdigest()
+        allow_abort = bool(req.get("allow_abort", False))
+        seed = int(req.get("seed", 0))
+        return (op, fname, digest, allow_abort, seed)
 
     def ensure_built(self) -> Path:
         if self._wasm_path and self._wasm_path.exists():
@@ -63,21 +80,91 @@ class MbtCoreBridge:
     def execute_batch(self, requests: list[dict[str, Any]], timeout_sec: float = 30.0) -> list[dict[str, Any]]:
         if not requests:
             return []
+
+        if self._cache_capacity <= 0:
+            return self._execute_uncached_batch(requests, timeout_sec=timeout_sec)
+
+        results: list[dict[str, Any] | None] = [None] * len(requests)
+        miss_indices: list[int] = []
+        miss_reqs: list[dict[str, Any]] = []
+        miss_keys: list[tuple[str, str, str, bool, int]] = []
+
+        with self._cache_lock:
+            for idx, req in enumerate(requests):
+                ck = self._make_cache_key(req)
+                cached = self._cache.get(ck)
+                if cached is not None:
+                    self._cache.move_to_end(ck)
+                    hit = copy.deepcopy(cached)
+                    if "id" in req:
+                        hit["id"] = req["id"]
+                    results[idx] = hit
+                else:
+                    miss_indices.append(idx)
+                    miss_reqs.append(req)
+                    miss_keys.append(ck)
+
+        if miss_reqs:
+            computed = self._execute_uncached_batch(miss_reqs, timeout_sec=timeout_sec)
+            with self._cache_lock:
+                for orig_idx, ck, resp in zip(miss_indices, miss_keys, computed):
+                    results[orig_idx] = resp
+                    if resp.get("ok"):
+                        self._cache[ck] = copy.deepcopy(resp)
+                        self._cache.move_to_end(ck)
+                        while len(self._cache) > self._cache_capacity:
+                            self._cache.popitem(last=False)
+
+        return [r for r in results if r is not None]
+
+    def _execute_uncached_batch(
+        self,
+        requests: list[dict[str, Any]],
+        timeout_sec: float = 30.0,
+        *,
+        max_chunk_items: int = 48,
+        max_chunk_chars: int = 512_000,
+    ) -> list[dict[str, Any]]:
+        if not requests:
+            return []
         wasm_bin = self.ensure_built()
+        chunk_timeout = max(timeout_sec, 45.0)
+        all_out: list[dict[str, Any]] = []
+
+        chunks: list[list[dict[str, Any]]] = []
+        cur_chunk: list[dict[str, Any]] = []
+        cur_chars = 0
+        for req in requests:
+            c_len = len(str(req.get("content") or ""))
+            if cur_chunk and (
+                len(cur_chunk) >= max_chunk_items or cur_chars + c_len > max_chunk_chars
+            ):
+                chunks.append(cur_chunk)
+                cur_chunk = []
+                cur_chars = 0
+            cur_chunk.append(req)
+            cur_chars += c_len
+        if cur_chunk:
+            chunks.append(cur_chunk)
+
         with tempfile.TemporaryDirectory(prefix="mbt_bridge_") as tmpdir:
             tmp = Path(tmpdir)
-            in_jsonl = tmp / "req.jsonl"
-            out_jsonl = tmp / "resp.jsonl"
-            write_jsonl(in_jsonl, requests)
-            res = run_bounded_subprocess(
-                [str(self.moonrun_bin), str(wasm_bin), str(in_jsonl), str(out_jsonl)],
-                timeout_sec=timeout_sec,
-            )
-            if res.returncode != 0 or not out_jsonl.exists():
-                raise RuntimeError(
-                    f"mbt_core execution failed (rc={res.returncode}):\n{res.stdout}\n{res.stderr}"
+            for c_idx, chunk in enumerate(chunks):
+                in_jsonl = tmp / f"req_{c_idx}.jsonl"
+                out_jsonl = tmp / f"resp_{c_idx}.jsonl"
+                write_jsonl(in_jsonl, chunk)
+                res = run_bounded_subprocess(
+                    [str(self.moonrun_bin), str(wasm_bin), str(in_jsonl), str(out_jsonl)],
+                    timeout_sec=chunk_timeout,
                 )
-            return read_jsonl(out_jsonl)
+                if res.returncode != 0 or not out_jsonl.exists():
+                    raise RuntimeError(
+                        f"mbt_core execution failed (rc={res.returncode}):\n{res.stdout}\n{res.stderr}"
+                    )
+                all_out.extend(read_jsonl(out_jsonl))
+                in_jsonl.unlink(missing_ok=True)
+                out_jsonl.unlink(missing_ok=True)
+        return all_out
 
     def inspect_mod(self, filename: str, content: str) -> dict[str, Any]:
         resp = self.execute_batch([{"id": "0", "op": "inspect_mod", "filename": filename, "content": content}])[0]

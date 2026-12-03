@@ -12,6 +12,7 @@ permissive_spdx:
   - "MIT-0"
   - "Zlib"
   - "BSL-1.0"
+  - "MulanPSL-2.0"
   - "Apache-2.0 WITH LLVM-exception"
 
 share_alike_spdx:

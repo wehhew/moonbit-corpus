@@ -302,7 +302,12 @@ _COMMON_PLACEHOLDER_STRINGS_LOWER: frozenset[str] = frozenset(
         "ba",
         "abc",
         "cba",
+        "abcd",
+        "dcba",
+        "abcde",
+        "abcdef",
         "aaa",
+        "aaaa",
         "aba",
         "xyz",
         "foo",
@@ -318,6 +323,7 @@ _COMMON_PLACEHOLDER_STRINGS_LOWER: frozenset[str] = frozenset(
         "123",
         "1234",
         "12345",
+        "123456",
         "0",
         "1",
         "-1",
@@ -743,11 +749,27 @@ def _decode_escaped_segment(text: str, start_idx: int, *, stop_on_quote: bool) -
                             if all(ch in "0123456789abcdefABCDEF" for ch in hex_str):
                                 cp = int(hex_str, 16)
                                 if 0 <= cp <= 0x10FFFF:
-                                    buf.append(chr(cp))
+                                    if 0xD800 <= cp <= 0xDFFF:
+                                        buf.append(f"\\u{{{cp:04x}}}")
+                                    else:
+                                        buf.append(chr(cp))
                                     i = rb + 1
                                     continue
                     elif i + 5 < n and all(ch in "0123456789abcdefABCDEF" for ch in text[i + 2 : i + 6]):
-                        buf.append(chr(int(text[i + 2 : i + 6], 16)))
+                        cp4 = int(text[i + 2 : i + 6], 16)
+                        if 0xD800 <= cp4 <= 0xDBFF and i + 11 < n and text[i + 6 : i + 8] == "\\u":
+                            low_hex = text[i + 8 : i + 12]
+                            if all(ch in "0123456789abcdefABCDEF" for ch in low_hex):
+                                low_cp = int(low_hex, 16)
+                                if 0xDC00 <= low_cp <= 0xDFFF:
+                                    scalar = 0x10000 + ((cp4 - 0xD800) << 10) + (low_cp - 0xDC00)
+                                    buf.append(chr(scalar))
+                                    i += 12
+                                    continue
+                        if 0xD800 <= cp4 <= 0xDFFF:
+                            buf.append(f"\\u{{{cp4:04x}}}")
+                        else:
+                            buf.append(chr(cp4))
                         i += 6
                         continue
                 buf.append(f"\\{esc}")
@@ -1106,8 +1128,9 @@ _ALGO_FLOW_KEYWORDS: frozenset[str] = frozenset(
 
 def _is_informative_window(window: Sequence[LexToken]) -> bool:
     """Filter out zero-specificity windows such as bare generic function signatures
-    (`pub fn f(a : Int, b : Int) -> Int {`) or a single punctuation-heavy low-entropy
-    assertion (`assert_eq(f([1, 2, 3]), false)`) that belongs to Layer 3 suite matching.
+    (`pub fn f(a : Int, b : Int) -> Int {`), pure small-integer array literals
+    (`[0, 0, 0, 0, 0, 0, 0, 0]` / `[1, 2, 3, 4, 5, 6, 7, 8]`), or low-entropy
+    assertion boilerplate (`assert_eq(f(""), false)`) that belongs to Layer 3 suite matching.
     """
     non_punct = sum(1 for tok in window if tok.kind != "PUNCT")
     if non_punct < 7:
@@ -1117,8 +1140,39 @@ def _is_informative_window(window: Sequence[LexToken]) -> bool:
     assert_count = sum(
         1 for tok in window if tok.kind == "LIDENT" and tok.value in _ASSERT_MACROS
     )
-    if assert_count > 0 and not has_algo_flow:
-        if assert_count < 2 and not is_high_specificity_io_tuple(_collect_literal_atoms(window)):
+
+    # Pure literal tables / constant arrays with < 2 identifier/keyword/operator tokens
+    # (e.g. `[0, 0, 0, 0, 0, 0, 0, 0]` or `[1, 2, 3, 4, 5, 6, 7, 8]`) are NOT algorithmic k-grams
+    # unless they embed a high-entropy constant (`|n| >= 1000` non-round int or long string).
+    structural_tokens = sum(
+        1 for tok in window if tok.kind in ("LIDENT", "UIDENT", "KW", "OP")
+    )
+    if not has_algo_flow and structural_tokens < 2:
+        has_rare_constant = False
+        for tok in window:
+            if tok.kind == "STR" and len(tok.value.strip()) >= 12:
+                has_rare_constant = True
+                break
+            if tok.kind == "INT":
+                try:
+                    iv = abs(int(tok.value))
+                    if iv >= 1000 and iv not in _ROUND_COMMON_INTS:
+                        has_rare_constant = True
+                        break
+                except ValueError:
+                    pass
+        if not has_rare_constant:
+            return False
+
+    # Assertion-dominated windows without real branching/looping control flow (`if`/`while`/`for`/`match`)
+    # must carry high-specificity literals; otherwise Layer 3 `test_io_fingerprint` suite matching handles them.
+    has_branch_or_loop = any(
+        tok.kind == "KW"
+        and tok.value in ("if", "else", "match", "is", "guard", "for", "in", "while", "loop", "return")
+        for tok in window
+    )
+    if assert_count > 0 and not has_branch_or_loop:
+        if not is_high_specificity_io_tuple(_collect_literal_atoms(window)):
             return False
 
     for tok in window:
@@ -1158,8 +1212,13 @@ def _canonicalize_window(window: Sequence[LexToken]) -> str:
         elif tok.kind == "FLOAT":
             parts.append(f"F:{tok.value}")
         elif tok.kind == "STR":
-            s_hash = hashlib.sha256(tok.value.encode("utf-8")).hexdigest()[:12]
-            parts.append(f"S:{s_hash}" if len(tok.value) > 24 else f"S:{tok.value}")
+            if len(tok.value) > 24:
+                s_hash = hashlib.sha256(
+                    tok.value.encode("utf-8", errors="surrogatepass")
+                ).hexdigest()[:12]
+                parts.append(f"S:{s_hash}")
+            else:
+                parts.append(f"S:{tok.value}")
         elif tok.kind == "CHAR":
             parts.append(f"C:{tok.value}")
         elif tok.kind == "BOOL":
@@ -1246,7 +1305,9 @@ def _collect_literal_atoms(tokens: Sequence[LexToken]) -> list[str]:
             if len(tok.value) <= 128:
                 atoms.append(f"S:{tok.value}")
             else:
-                digest = hashlib.sha256(tok.value.encode("utf-8")).hexdigest()[:16]
+                digest = hashlib.sha256(
+                    tok.value.encode("utf-8", errors="surrogatepass")
+                ).hexdigest()[:16]
                 atoms.append(f"SH:{digest}")
     return atoms
 
@@ -1661,21 +1722,43 @@ def is_high_specificity_io_tuple(io_tuple: Sequence[str]) -> bool:
                     return True
                 distinctive_atoms += 1
 
-    # e.g. `("1234", "cege")` (non-placeholder 4+ char output paired with another literal)
-    if non_placeholder_strings >= 1 and (non_placeholder_strings >= 2 or len(io_tuple) >= 2):
-        # Require either >=2 non-placeholder strings OR 1 non-placeholder 4+ char string paired with
-        # another string or medium int (so `("cege", 4)` doesn't hit on trivial length, while `("1234", "cege")` does)
-        has_second_string_or_med_int = (
-            sum(1 for a in io_tuple if a.startswith("S:") and a[2:].strip().lower() not in _TRIVIAL_STRINGS_LOWER) >= 2
-            or medium_ints >= 1
+    # e.g. `("1234", "cege")` (non-placeholder 4+ char output paired with another distinct literal)
+    if non_placeholder_strings >= 1 and len(io_tuple) >= 2:
+        distinct_non_trivial_strings = {
+            a[2:].strip().lower()
+            for a in io_tuple
+            if a.startswith("S:") and a[2:].strip().lower() not in _TRIVIAL_STRINGS_LOWER
+        }
+        has_second_distinct_string_or_med_int = (
+            len(distinct_non_trivial_strings) >= 2 or medium_ints >= 1
         )
-        if has_second_string_or_med_int:
+        if has_second_distinct_string_or_med_int:
             return True
 
-    if len(io_tuple) >= 8 and (medium_ints >= 1 or len(set(io_tuple)) >= 6):
+    if len(io_tuple) >= 8 and (medium_ints >= 1 or (distinctive_atoms >= 1 and len(set(io_tuple)) >= 6)):
         return True
 
     return len(io_tuple) >= 4 and distinctive_atoms >= 3
+
+
+def _tuple_has_suite_signal(io_tuple: Sequence[str]) -> bool:
+    """Return True when an assertion tuple has enough signal beyond ultra-common `{0, 1, -1, 2, bool, placeholder}`
+    to anchor a tiny 2-assertion `suite_match(2/2)` or `suite_match(2/3)` without birthday-paradox collisions.
+    """
+    for atom in io_tuple:
+        if atom.startswith(("SH:", "F:", "C:")):
+            return True
+        if atom.startswith("S:"):
+            s_low = atom[2:].strip().lower()
+            if s_low not in _COMMON_PLACEHOLDER_STRINGS_LOWER:
+                return True
+        elif atom.startswith("I:"):
+            try:
+                if abs(int(atom[2:])) >= 3:
+                    return True
+            except ValueError:
+                pass
+    return False
 
 
 def _close_unbalanced_braces_for_fmt(snippet: str) -> tuple[str, bool]:
@@ -2103,11 +2186,18 @@ class HoldoutDecontamIndex:
                 suite_groups = self.task_io_suites.get(tid, ())
                 suite_len = len(suite_groups)
                 if suite_len >= 2:
-                    matched_groups = sum(
-                        1 for alias_group in suite_groups if bool(alias_group & candidate_io_tuples)
-                    )
+                    matched_groups = 0
+                    signal_groups = 0
+                    for alias_group in suite_groups:
+                        overlap = alias_group & candidate_io_tuples
+                        if overlap:
+                            matched_groups += 1
+                            if any(_tuple_has_suite_signal(t) for t in overlap):
+                                signal_groups += 1
                     required = min(suite_len, max(2, math.ceil(0.6 * suite_len)))
-                    if matched_groups >= required:
+                    # Prevent birthday-paradox `suite_match(2/2)` / `suite_match(2/3)` false positives
+                    # when a large module happens to contain two trivial `(0, 0)` / `(1, true)` checks.
+                    if matched_groups >= required and (matched_groups >= 3 or signal_groups >= 1):
                         io_matched_tasks.add(tid)
                         if not sample_io:
                             sample_io = f"suite_match({matched_groups}/{suite_len})"

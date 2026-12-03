@@ -81,6 +81,22 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Disable bf16 mixed precision even on bf16-capable CUDA GPUs",
     )
+    parser.add_argument(
+        "--no-fp16",
+        action="store_true",
+        help="Disable fp16 fallback on non-bf16 CUDA GPUs (such as Google Colab T4)",
+    )
+    parser.add_argument(
+        "--gradient-checkpointing",
+        action="store_true",
+        help="Enable activation gradient checkpointing for 16 GB GPUs (e.g. Colab T4)",
+    )
+    parser.add_argument(
+        "--max-eval-tasks",
+        type=int,
+        default=None,
+        help="Optional stratified holdout task cap for fast pilot smoke runs on Colab",
+    )
     parser.add_argument("--seed", type=int, default=42, help="Deterministic random seed")
     parser.add_argument(
         "--demo-sandbox",
@@ -121,6 +137,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             rlvr_max_steps=args.rlvr_max_steps,
             learning_rate=args.learning_rate,
             bf16=not args.no_bf16,
+            fp16=not args.no_fp16,
+            gradient_checkpointing=bool(args.gradient_checkpointing),
+            max_eval_tasks=args.max_eval_tasks,
             max_seq_length=args.max_seq_length,
             fim_rate=args.fim_rate,
             replay_ratio=args.replay_ratio,

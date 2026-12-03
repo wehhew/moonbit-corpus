@@ -644,7 +644,9 @@ def download_and_verify_archive(
     """Download a module zip via HTTP GET (`follow_redirects=True`), verify non-HTML + zip magic + SHA-256, and populate `~/.moon/registry/cache`."""
     expected_sha = entry.checksum.strip().lower()
     url = download_url_template.format(module_name=entry.name, version=entry.version)
-    zips_root = raw_dir.resolve() / "zips"
+    raw_zips_dir = raw_dir / "zips"
+    raw_zips_dir.mkdir(parents=True, exist_ok=True)
+    zips_root = raw_zips_dir.resolve()
     rel_zip = _safe_module_relpath(entry.name) / f"{_safe_version_segment(entry.version)}.zip"
     dest_zip = _resolve_under_root(zips_root, rel_zip)
 

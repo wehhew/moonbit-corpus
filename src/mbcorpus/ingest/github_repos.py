@@ -130,6 +130,24 @@ class SyncedRepoRecord:
         return asdict(self)
 
 
+def _system_proxy_git_flags() -> list[str]:
+    """Inherit OS system HTTP(S) proxy on Windows/macOS when `HTTP_PROXY`/`HTTPS_PROXY` are unset."""
+    import os
+    import urllib.request
+
+    if any(os.environ.get(k) for k in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY")):
+        return []
+    proxies = urllib.request.getproxies()
+    http_p = (proxies.get("http") or "").strip()
+    https_p = (proxies.get("https") or http_p).strip()
+    flags: list[str] = []
+    if http_p:
+        flags.extend(["-c", f"http.proxy={http_p}"])
+    if https_p:
+        flags.extend(["-c", f"https.proxy={https_p}"])
+    return flags
+
+
 def _run_git(
     repo_dir: Path | None,
     git_args: Sequence[str],
@@ -138,6 +156,8 @@ def _run_git(
     memory_limit_mb: int = 2048,
 ) -> SubprocessResult:
     cmd = ["git"]
+    if git_args and git_args[0] in ("clone", "fetch", "pull", "ls-remote"):
+        cmd.extend(_system_proxy_git_flags())
     if repo_dir is not None:
         cmd.extend(["-C", str(repo_dir)])
     cmd.extend(git_args)
@@ -343,16 +363,21 @@ def clone_or_update_repo(
         return get_head_sha(dest_resolved)
 
     dest_resolved.parent.mkdir(parents=True, exist_ok=True)
+    is_remote_http_or_ssh = url.strip().lower().startswith(("http://", "https://", "git://", "ssh://"))
     clone_args = [
         "clone",
         "-c",
         "core.symlinks=false",
         "-c",
         "core.autocrlf=false",
-        "--no-single-branch" if require_full_clone else "--single-branch",
-        url,
-        str(dest_resolved),
     ]
+    if require_full_clone:
+        clone_args.append("--no-single-branch")
+    else:
+        clone_args.append("--single-branch")
+        if is_remote_http_or_ssh:
+            clone_args.extend(["--depth", "1"])
+    clone_args.extend([url, str(dest_resolved)])
     clone_res = _run_git(None, clone_args, timeout_sec=timeout_sec)
     if clone_res.returncode != 0:
         raise RuntimeError(
