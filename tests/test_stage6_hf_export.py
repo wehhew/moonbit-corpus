@@ -1401,6 +1401,7 @@ def test_utf8_no_bom_and_lf_line_endings_on_all_stage6_files(tmp_path: Path) -> 
         WORKTREE_ROOT / "uv.lock",
         WORKTREE_ROOT / "src" / "mbcorpus" / "quality" / "audit_report.py",
         WORKTREE_ROOT / "src" / "mbcorpus" / "export" / "hf_exporter.py",
+        WORKTREE_ROOT / "src" / "mbcorpus" / "export" / "hf_packager.py",
         WORKTREE_ROOT / "tests" / "test_stage6_hf_export.py",
     ]
     for fpath in repo_files:
@@ -1501,14 +1502,60 @@ def test_audit_regressions_rust_translation_fence_foo_internal_and_tamper_harden
     assert staged.quality_report.ready_for_public_release is True
     assert staged.to_dict()["ok"] is True
 
-    # 2. `audit_corpus_directory` & `export_and_publish_hf_dataset(..., dry_run=True)` without repo_id
+    # 2. `audit_corpus_directory` (BOTH without and WITH `proxy_report_path=`) &
+    #    `export_and_publish_hf_dataset(..., dry_run=True, proxy_report_path=...)` + `hf_packager` alias!
+    import mbcorpus.export.hf_packager as hf_packager
+
+    assert hf_packager.stage_huggingface_dataset is stage_huggingface_dataset
+    assert hf_packager.export_and_publish_hf_dataset is export_and_publish_hf_dataset
+
     out_audit_dir = tmp_path / "cli_audit_out"
     dir_rep = audit_corpus_directory(staging_dir, out_audit_dir, seed=20261202)
     assert dir_rep.passed_static_gates is True
+    assert dir_rep.layer5_proxy_validation["status"] == "pending_gpu_ablation"
     assert (out_audit_dir / "quality_report.json").is_file()
     assert (out_audit_dir / "spot_check_samples.md").is_file()
 
-    dry_res = export_and_publish_hf_dataset(staging_dir=staging_dir, dry_run=True)
+    # Exercise `proxy_report_path` with UTF-8 BOM + `passed` key AND with `passed_all_gates: False`!
+    proxy_pass_json = tmp_path / "proxy_pass.json"
+    proxy_pass_json.write_bytes(
+        b"\xef\xbb\xbf" + json.dumps({"passed": True, "net_pass_at_1_gain": 0.35}).encode("utf-8")
+    )
+    out_audit_l5_pass = tmp_path / "cli_audit_l5_pass"
+    dir_rep_l5_pass = audit_corpus_directory(
+        staging_dir,
+        out_audit_l5_pass,
+        seed=20261202,
+        proxy_report_path=proxy_pass_json,
+    )
+    assert dir_rep_l5_pass.passed_static_gates is True
+    assert dir_rep_l5_pass.layer5_proxy_validation["status"] == "passed"
+    assert dir_rep_l5_pass.layer5_proxy_validation["passed_all_gates"] is True
+    assert dir_rep_l5_pass.ready_for_public_release is True
+    persisted_l5 = json.loads(read_text_bom_safe(out_audit_l5_pass / "quality_report.json"))
+    assert persisted_l5["layer5_proxy_validation"]["status"] == "passed"
+    assert persisted_l5["ready_for_public_release"] is True
+
+    proxy_fail_json = tmp_path / "proxy_fail.json"
+    write_text_lf_nobom(
+        proxy_fail_json,
+        json.dumps({"passed_all_gates": False, "failure_reasons": ["val_ppl regressed"]}) + "\n",
+    )
+    dir_rep_l5_fail = audit_corpus_directory(
+        staging_dir,
+        tmp_path / "cli_audit_l5_fail",
+        seed=20261202,
+        proxy_report_path=proxy_fail_json,
+    )
+    assert dir_rep_l5_fail.layer5_proxy_validation["status"] == "failed"
+    assert dir_rep_l5_fail.layer5_proxy_validation["passed_all_gates"] is False
+    assert dir_rep_l5_fail.ready_for_public_release is False
+
+    dry_res = export_and_publish_hf_dataset(
+        staging_dir=staging_dir,
+        dry_run=True,
+        proxy_report_path=proxy_pass_json,
+    )
     assert dry_res["ok"] is True
     assert dry_res["uploaded"] is False
 

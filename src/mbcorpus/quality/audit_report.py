@@ -52,7 +52,7 @@ from mbcorpus.builders.sft_builder import (
     signature_preserves_parameter_names,
 )
 from mbcorpus.ingest.docs_builder import extract_moonbit_fences
-from mbcorpus.io_utils import write_text_lf_nobom
+from mbcorpus.io_utils import read_text_bom_safe, write_text_lf_nobom
 from mbcorpus.quality.decontaminate import HoldoutDecontamIndex
 from mbcorpus.quality.heuristics import (
     _extract_snapshot_literals_in_test_body,
