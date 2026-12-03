@@ -7,6 +7,7 @@ from ctypes import wintypes
 from dataclasses import dataclass
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import threading
@@ -218,6 +219,7 @@ def run_bounded_subprocess(
     out_trunc = [False]
     err_trunc = [False]
 
+    proc: subprocess.Popen[bytes] | None = None
     try:
         try:
             proc = subprocess.Popen(
@@ -260,6 +262,11 @@ def run_bounded_subprocess(
                         creationflags=subprocess.CREATE_NO_WINDOW,
                     )
                 except Exception:
+                    pass
+            else:
+                try:
+                    os.killpg(proc.pid, getattr(signal, "SIGKILL", 9))
+                except (ProcessLookupError, PermissionError, OSError, AttributeError):
                     pass
             try:
                 proc.kill()
@@ -304,5 +311,10 @@ def run_bounded_subprocess(
             elapsed_sec=elapsed,
         )
     finally:
+        if sys.platform != "win32" and proc is not None:
+            try:
+                os.killpg(proc.pid, getattr(signal, "SIGKILL", 9))
+            except (ProcessLookupError, PermissionError, OSError, AttributeError):
+                pass
         job.terminate_all()
         job.close()

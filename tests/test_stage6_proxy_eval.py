@@ -1,0 +1,886 @@
+"""Stage 6 / Layer 5 verification tests: FIM UTF-8 slicing, replay mixing, `val_ppl` math,
+Linux `os.killpg` process-group termination, offline/live 4-stage proxy ablation, contamination
+anomaly gates, and unified `mbcorpus` Stage 6 CLI subcommands.
+"""
+
+from __future__ import annotations
+
+import io
+import json
+import math
+import os
+from pathlib import Path
+import random
+import signal
+import subprocess
+import sys
+import types
+from typing import Any, Mapping
+
+import polars as pl
+import pytest
+
+from mbcorpus.cli import build_parser, main as cli_main
+from mbcorpus.export.eval_harness import HoldoutBenchmarkTask, adapt_benchmark_tests_to_1_0
+from mbcorpus.export.proxy_eval import (
+    HfPeftTrlProxyRunner,
+    ProxyTrainingConfig,
+    StageProxyMetrics,
+    build_demo_holdout_tasks,
+    compute_perplexity_from_token_nlls,
+    demo_stage_completion_generator,
+    evaluate_ablation_progression,
+    evaluate_stage_on_holdouts,
+    format_cpt_fim_example,
+    load_staging_corpus_splits,
+    mix_cpt_with_replay,
+    prepare_rl_val_perplexity_pairs,
+    prepare_sft_chat_examples,
+    render_proxy_ablation_markdown,
+    write_proxy_ablation_reports,
+)
+from mbcorpus.mbt_bridge import MbtCoreBridge, find_moon_binaries
+from mbcorpus.quality.decontaminate import HoldoutDecontamIndex
+from mbcorpus.toolchain import win_job
+from mbcorpus.toolchain.migrator import SafeSyntaxMigrator
+from mbcorpus.toolchain.snippet_pool import SnippetEvalResult, SnippetSandboxPool
+
+WORKTREE_ROOT = Path(__file__).resolve().parents[1]
+
+
+def _has_moon_toolchain() -> bool:
+    try:
+        find_moon_binaries()
+        return True
+    except FileNotFoundError:
+        return False
+
+
+HAS_MOON = _has_moon_toolchain()
+
+
+class _OfflineMockSandboxPool:
+    """Deterministic offline stand-in for `SnippetSandboxPool` so 4-stage ablation logic runs on Linux CI without `moon`."""
+
+    def verify_submission(
+        self,
+        *,
+        task_id: str,
+        impl_code: str,
+        test_code: str,
+        test_filename: str = "eval_wbtest.mbt",
+        scaffold_files: Mapping[str, str] | None = None,
+        expected_test_count: int | None = None,
+        enforce_anticheat: bool = True,
+        deny_warn: bool = True,
+    ) -> SnippetEvalResult:
+        _ = (test_code, test_filename, scaffold_files)
+        if enforce_anticheat and "abort(" in impl_code:
+            return SnippetEvalResult(
+                compile_passed=False,
+                tests_passed=False,
+                anticheat_passed=False,
+                timed_out=False,
+                output_truncated=False,
+                returncode=-2,
+                expected_test_count=expected_test_count or 1,
+                executed_outline_count=0,
+                anticheat_violations=["contains_abort_or_panic_stub"],
+                reward=0.0,
+            )
+        compiles = "SYNTAX_ERR" not in impl_code and ": i32" not in impl_code
+        strict_ok = compiles and (not deny_warn or "WARN_UNUSED" not in impl_code)
+        if not strict_ok:
+            return SnippetEvalResult(
+                compile_passed=False,
+                tests_passed=False,
+                anticheat_passed=True,
+                timed_out=False,
+                output_truncated=False,
+                returncode=1,
+                expected_test_count=expected_test_count or 1,
+                executed_outline_count=0,
+                reward=0.0,
+                stderr="mock compile failure",
+            )
+        passes = "PASS_SOLUTION" in impl_code
+        return SnippetEvalResult(
+            compile_passed=True,
+            tests_passed=passes,
+            anticheat_passed=True,
+            timed_out=False,
+            output_truncated=False,
+            returncode=0 if passes else 1,
+            expected_test_count=expected_test_count or 1,
+            executed_outline_count=expected_test_count or 1,
+            reward=1.0 if passes else 0.0,
+        )
+
+
+def test_format_cpt_fim_example_utf8_multibyte_and_boundary_validation() -> None:
+    source = (
+        "///|\n"
+        "/// 安全整数加法（UTF-8 多字节中文与表情 🚀 边界验证）\n"
+        "pub fn add_checked(a : Int, b : Int) -> Int {\n"
+        "  a + b\n"
+        "}\n"
+    )
+    raw = source.encode("utf-8")
+    body_bytes = b"  a + b\n"
+    start_b = raw.index(body_bytes)
+    end_b = start_b + len(body_bytes)
+    spans = [{"kind": "fn_body", "start_byte": start_b, "end_byte": end_b}]
+
+    fim_out = format_cpt_fim_example(source, spans, fim_rate=1.0, rng=random.Random(7))
+    assert fim_out.startswith("<|fim_prefix|>")
+    assert "<|fim_suffix|>" in fim_out
+    assert "<|fim_middle|>" in fim_out
+
+    after_prefix = fim_out[len("<|fim_prefix|>") :]
+    prefix_part, rest = after_prefix.split("<|fim_suffix|>", 1)
+    suffix_part, middle_part = rest.split("<|fim_middle|>", 1)
+    assert middle_part == "  a + b\n"
+    assert prefix_part + middle_part + suffix_part == source
+
+    # fim_rate=0.0 or empty spans must return untouched causal LM text
+    assert format_cpt_fim_example(source, spans, fim_rate=0.0, rng=random.Random(7)) == source
+    assert format_cpt_fim_example(source, [], fim_rate=1.0, rng=random.Random(7)) == source
+
+    # Splitting inside a 3-byte Chinese UTF-8 character or 4-byte emoji must raise ValueError
+    cn_pos = raw.index("安全".encode("utf-8"))
+    with pytest.raises(ValueError, match="multi-byte UTF-8"):
+        format_cpt_fim_example(
+            source,
+            [{"kind": "bad", "start_byte": cn_pos + 1, "end_byte": end_b}],
+            fim_rate=1.0,
+        )
+
+    emoji_pos = raw.index("🚀".encode("utf-8"))
+    with pytest.raises(ValueError, match="multi-byte UTF-8"):
+        format_cpt_fim_example(
+            source,
+            [{"kind": "bad_emoji", "start_byte": 0, "end_byte": emoji_pos + 2}],
+            fim_rate=1.0,
+        )
+
+    with pytest.raises(ValueError, match="fim_rate"):
+        format_cpt_fim_example(source, spans, fim_rate=1.5)
+
+
+def test_mix_cpt_with_replay_deterministic_ratio_and_interleaving() -> None:
+    mb_docs = [f"mb_{i}" for i in range(8)]
+    replay_docs = [f"py_replay_{j}" for j in range(5)]
+
+    mixed_a = mix_cpt_with_replay(mb_docs, replay_docs, replay_ratio=0.20, seed=42)
+    mixed_b = mix_cpt_with_replay(mb_docs, replay_docs, replay_ratio=0.20, seed=42)
+    mixed_c = mix_cpt_with_replay(mb_docs, replay_docs, replay_ratio=0.20, seed=99)
+
+    assert mixed_a == mixed_b
+    assert mixed_a != mixed_c
+    # 8 MoonBit docs + 2 replay docs = 10 total (exact 20% replay share)
+    assert len(mixed_a) == 10
+    assert {x for x in mixed_a if x.startswith("mb_")} == set(mb_docs)
+    replay_indices = [idx for idx, x in enumerate(mixed_a) if x.startswith("py_replay_")]
+    assert len(replay_indices) == 2
+    assert replay_indices[1] - replay_indices[0] >= 3
+
+    with pytest.raises(ValueError, match="replay_ratio"):
+        mix_cpt_with_replay(mb_docs, replay_docs, replay_ratio=1.0)
+    with pytest.raises(ValueError, match="replay_ratio"):
+        mix_cpt_with_replay(mb_docs, replay_docs, replay_ratio=-0.1)
+
+
+def test_sft_chat_and_rl_val_perplexity_data_preparation_and_staging_loader(tmp_path: Path) -> None:
+    sft_rows = [
+        {
+            "id": "sft_1",
+            "assigned_stage": "sft",
+            "task_type": "compiler_repair",
+            "compile_verified": True,
+            "messages": [
+                {"role": "system", "content": "\ufeffSystem prompt\r\n"},
+                {"role": "user", "content": "Fix `fn f() -> i32`\r\n"},
+                {"role": "assistant", "content": "pub fn f() -> Int {\n  0\n}\r\n"},
+            ],
+        }
+    ]
+    norm_sft = prepare_sft_chat_examples(sft_rows)
+    assert len(norm_sft) == 1
+    assert norm_sft[0]["messages"][0]["content"] == "System prompt"
+    assert "\r" not in norm_sft[0]["messages"][2]["content"]
+
+    with pytest.raises(ValueError, match="compile_verified=False"):
+        prepare_sft_chat_examples([{**sft_rows[0], "compile_verified": False}])
+
+    rl_val_rows = [
+        {
+            "id": "rl_val_0",
+            "assigned_stage": "rl",
+            "rl_subsplit": "rl_val",
+            "prompt": [
+                {"role": "system", "content": "Solve in MoonBit 1.0."},
+                {"role": "user", "content": "pub fn double_it(x : Int) -> Int"},
+            ],
+            "reference_solution": "pub fn double_it(x : Int) -> Int {\n  x * 2\n}\n",
+        }
+    ]
+    pairs = prepare_rl_val_perplexity_pairs(rl_val_rows)
+    assert len(pairs) == 1
+    assert "double_it" in pairs[0][0]
+    assert pairs[0][1] == "pub fn double_it(x : Int) -> Int {\n  x * 2\n}\n"
+
+    # Reject non-validation or CPT/SFT leaked rows
+    with pytest.raises(ValueError, match="rl_val"):
+        prepare_rl_val_perplexity_pairs([{**rl_val_rows[0], "rl_subsplit": "rl_train"}])
+    with pytest.raises(ValueError, match="cross-stage isolation"):
+        prepare_rl_val_perplexity_pairs([{**rl_val_rows[0], "assigned_stage": "cpt"}])
+
+    # Test staging Parquet loader + cluster disjointness check
+    staging = tmp_path / "staging"
+    (staging / "cpt_permissive").mkdir(parents=True)
+    (staging / "sft_permissive").mkdir(parents=True)
+    (staging / "rl_verifiable").mkdir(parents=True)
+
+    pl.DataFrame(
+        [{"id": "c0", "repo_cluster_id": "cluster_cpt_a", "text": "pub fn a() -> Int { 1 }", "fim_spans": []}]
+    ).write_parquet(staging / "cpt_permissive" / "part-0.parquet")
+    pl.DataFrame(
+        [{**sft_rows[0], "repo_cluster_id": "cluster_cpt_a"}]
+    ).write_parquet(staging / "sft_permissive" / "part-0.parquet")
+    pl.DataFrame(
+        [
+            {**rl_val_rows[0], "repo_cluster_id": "cluster_rl_x"},
+            {**rl_val_rows[0], "id": "rl_tr_0", "rl_subsplit": "rl_train", "repo_cluster_id": "cluster_rl_x"},
+        ]
+    ).write_parquet(staging / "rl_verifiable" / "part-0.parquet")
+
+    loaded = load_staging_corpus_splits(staging)
+    assert len(loaded.cpt_rows) == 1
+    assert len(loaded.sft_rows) == 1
+    assert len(loaded.rl_train_rows) == 1
+    assert len(loaded.rl_val_rows) == 1
+
+    # Contaminating cluster overlap between CPT and RL must raise ValueError
+    pl.DataFrame(
+        [{**rl_val_rows[0], "repo_cluster_id": "cluster_cpt_a"}]
+    ).write_parquet(staging / "rl_verifiable" / "part-0.parquet")
+    with pytest.raises(ValueError, match="Cluster isolation violation"):
+        load_staging_corpus_splits(staging)
+
+
+def test_compute_perplexity_from_token_nlls_exact_math_and_edge_cases() -> None:
+    # Token-weighted: (10.0 + 20.0) / (5 + 15) = 1.5 -> exp(1.5)
+    ppl = compute_perplexity_from_token_nlls([10.0, 20.0], [5, 15])
+    assert ppl == pytest.approx(math.exp(1.5), rel=1e-9)
+
+    # Exponent clamping <= 80.0 prevents OverflowError
+    huge_ppl = compute_perplexity_from_token_nlls([99999.0], [10])
+    assert huge_ppl == pytest.approx(math.exp(80.0), rel=1e-9)
+
+    with pytest.raises(ValueError, match="non-empty"):
+        compute_perplexity_from_token_nlls([], [])
+    with pytest.raises(ValueError, match="Total target token count"):
+        compute_perplexity_from_token_nlls([0.0, 0.0], [0, 0])
+    with pytest.raises(ValueError, match=">= 0"):
+        compute_perplexity_from_token_nlls([1.0], [-3])
+    with pytest.raises(ValueError, match="finite"):
+        compute_perplexity_from_token_nlls([float("nan")], [5])
+    with pytest.raises(ValueError, match=">= 0.0"):
+        compute_perplexity_from_token_nlls([-0.5], [5])
+    with pytest.raises(ValueError, match="Length mismatch"):
+        compute_perplexity_from_token_nlls([1.0, 2.0], [5])
+
+
+def test_lazy_gpu_stack_import_error_is_actionable(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setitem(sys.modules, "trl", None)
+    runner = HfPeftTrlProxyRunner(ProxyTrainingConfig(rlvr_max_steps=10))
+    with pytest.raises(ImportError, match="uv pip install torch transformers peft trl datasets accelerate"):
+        runner.run(staging_dir=tmp_path, output_dir=tmp_path / "out")
+
+
+def test_posix_os_killpg_invoked_on_linux_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    events: list[tuple[str, Any]] = []
+    popen_kwargs_seen: dict[str, Any] = {}
+
+    class _FakeTimeoutPopen:
+        def __init__(self, args: Any, **kwargs: Any) -> None:
+            _ = args
+            popen_kwargs_seen.update(kwargs)
+            self.pid = 42424
+            self.returncode: int | None = None
+            self.stdout = io.BytesIO(b"partial out\n")
+            self.stderr = io.BytesIO(b"partial err\n")
+            self._killed = False
+
+        def wait(self, timeout: float | None = None) -> int:
+            if not self._killed:
+                raise subprocess.TimeoutExpired(cmd=["moon", "test"], timeout=timeout or 0.1)
+            self.returncode = -9
+            return -9
+
+        def kill(self) -> None:
+            events.append(("proc.kill", self.pid))
+            self._killed = True
+            self.returncode = -9
+
+    def _fake_killpg(pgid: int, sig: int) -> None:
+        events.append(("os.killpg", (pgid, int(sig))))
+
+    monkeypatch.setattr(win_job.sys, "platform", "linux")
+    monkeypatch.setattr(win_job.subprocess, "Popen", _FakeTimeoutPopen)
+    monkeypatch.setattr(os, "killpg", _fake_killpg, raising=False)
+    monkeypatch.setattr(signal, "SIGKILL", 9, raising=False)
+
+    res = win_job.run_bounded_subprocess(["moon", "test"], timeout_sec=0.05)
+    assert res.timed_out is True
+    assert res.returncode == -9
+    assert popen_kwargs_seen.get("start_new_session") is True
+    assert popen_kwargs_seen.get("creationflags") == 0
+    assert events[0] == ("os.killpg", (42424, int(getattr(signal, "SIGKILL", 9))))
+    assert ("proc.kill", 42424) in events
+
+
+def _make_offline_holdout_tasks() -> list[HoldoutBenchmarkTask]:
+    return [
+        HoldoutBenchmarkTask(
+            benchmark="humaneval",
+            task_id="humaneval/0",
+            original_id="HumanEval/0",
+            raw_prompt="fn f_he(x : Int) -> Int {",
+            raw_tests="test { assert_eq!(f_he(21), 42) }\n",
+            adapted_1_0_tests="test { assert_eq(f_he(21), 42) }\n",
+            expected_test_count=1,
+        ),
+        HoldoutBenchmarkTask(
+            benchmark="mbpp",
+            task_id="mbpp/0",
+            original_id="MBPP/1",
+            raw_prompt="fn f_mbpp(s : String) -> String {",
+            raw_tests='test { assert_eq!(f_mbpp("moonbit_unique_probe_literal"), "ok_7391") }\n',
+            adapted_1_0_tests='test { assert_eq(f_mbpp("moonbit_unique_probe_literal"), "ok_7391") }\n',
+            expected_test_count=1,
+        ),
+        HoldoutBenchmarkTask(
+            benchmark="mceval_hard",
+            task_id="mceval_hard/0",
+            original_id="MoonBit/15",
+            raw_prompt="fn f_mc(n : Int) -> Int {",
+            raw_tests="test { assert_eq!(f_mc(300), 284) }\n",
+            adapted_1_0_tests="test { assert_eq(f_mc(300), 284) }\n",
+            expected_test_count=1,
+        ),
+    ]
+
+
+def test_offline_4stage_ablation_progression_markdown_and_json_reports(tmp_path: Path) -> None:
+    tasks = _make_offline_holdout_tasks()
+    mock_pool: Any = _OfflineMockSandboxPool()
+
+    s_base = evaluate_stage_on_holdouts(
+        "baseline",
+        tasks,
+        lambda _t: "  let x: i32 = 0;\n  SYNTAX_ERR\n}\n",
+        mock_pool,
+        checkpoint_id="Qwen2.5-Coder-1.5B",
+        val_ppl=19.50,
+    )
+    s_cpt = evaluate_stage_on_holdouts(
+        "plus_cpt",
+        tasks,
+        lambda t: "  0\n}\n" if t.benchmark == "humaneval" else "  SYNTAX_ERR\n}\n",
+        mock_pool,
+        checkpoint_id="ckpt-cpt",
+        val_ppl=5.40,
+    )
+    s_sft = evaluate_stage_on_holdouts(
+        "plus_sft",
+        tasks,
+        lambda t: "  // PASS_SOLUTION\n  42\n}\n" if t.benchmark != "mceval_hard" else "  0\n}\n",
+        mock_pool,
+        checkpoint_id="ckpt-sft",
+        val_ppl=5.10,
+    )
+    s_rlvr = evaluate_stage_on_holdouts(
+        "plus_rlvr",
+        tasks,
+        lambda _t: "  // PASS_SOLUTION\n  284\n}\n",
+        mock_pool,
+        checkpoint_id="ckpt-rlvr",
+        val_ppl=5.15,
+        rl_train_reward_mean=0.82,
+        rl_reward_collapsed=False,
+    )
+
+    verdict = evaluate_ablation_progression(
+        [s_base, s_cpt, s_sft, s_rlvr],
+        holdout_tasks=tasks,
+        training_texts=["pub fn unrelated_helper(a : Int) -> Int { a + 1 }\n"],
+    )
+    assert verdict.passed is True
+    assert verdict.cpt_reduced_val_ppl is True
+    assert verdict.sft_improved_compile_at_1 is True
+    assert verdict.rlvr_non_regressive is True
+    assert verdict.contamination_anomaly_detected is False
+    assert verdict.net_compile_at_1_gain == pytest.approx(1.0)
+    assert verdict.net_pass_at_1_gain == pytest.approx(1.0)
+
+    md_text = render_proxy_ablation_markdown(verdict)
+    for token in ("Baseline", "+CPT", "+SFT", "+RLVR", "HumanEval", "MBPP", "McEval-Hard", "PASS"):
+        assert token in md_text
+
+    md_path, json_path = write_proxy_ablation_reports(verdict, tmp_path / "reports")
+    assert md_path.is_file()
+    assert json_path.is_file()
+    assert not md_path.read_bytes().startswith(b"\xef\xbb\xbf")
+    assert b"\r" not in md_path.read_bytes()
+    assert not json_path.read_bytes().startswith(b"\xef\xbb\xbf")
+    assert b"\r" not in json_path.read_bytes()
+
+    parsed = json.loads(json_path.read_text(encoding="utf-8"))
+    assert parsed["passed"] is True
+    assert len(parsed["stages"]) == 4
+    assert parsed["gates"]["zero_contamination_anomaly"] is True
+
+
+def test_negative_gates_contamination_leak_memorization_spike_and_rlvr_collapse() -> None:
+    tasks = _make_offline_holdout_tasks()
+    decontam_idx = HoldoutDecontamIndex.build(tasks, run_moon_fmt=False)
+
+    clean_stages = [
+        StageProxyMetrics(
+            stage="baseline",
+            checkpoint_id="base",
+            val_ppl=18.0,
+            compile_at_1=0.05,
+            strict_compile_at_1=0.02,
+            pass_at_1=0.01,
+            by_benchmark={"mceval_hard": {"pass_at_1": 0.0}},
+        ),
+        StageProxyMetrics(
+            stage="plus_cpt",
+            checkpoint_id="cpt",
+            val_ppl=5.2,
+            compile_at_1=0.45,
+            strict_compile_at_1=0.40,
+            pass_at_1=0.18,
+            by_benchmark={"mceval_hard": {"pass_at_1": 0.12}},
+        ),
+        StageProxyMetrics(
+            stage="plus_sft",
+            checkpoint_id="sft",
+            val_ppl=4.9,
+            compile_at_1=0.82,
+            strict_compile_at_1=0.78,
+            pass_at_1=0.44,
+            by_benchmark={"mceval_hard": {"pass_at_1": 0.30}},
+        ),
+        StageProxyMetrics(
+            stage="plus_rlvr",
+            checkpoint_id="rlvr",
+            val_ppl=5.0,
+            compile_at_1=0.88,
+            strict_compile_at_1=0.85,
+            pass_at_1=0.52,
+            by_benchmark={"mceval_hard": {"pass_at_1": 0.38}},
+            rl_train_reward_mean=0.75,
+            rl_reward_collapsed=False,
+        ),
+    ]
+
+    # Negative Gate 1: HoldoutDecontamIndex catches leaked high-specificity test I/O literal in training corpus
+    leaked_doc = (
+        'test {\n  assert_eq(renamed_fn("moonbit_unique_probe_literal"), "ok_7391")\n}\n'
+    )
+    v_leaked = evaluate_ablation_progression(
+        clean_stages,
+        holdout_tasks=tasks,
+        training_texts=[leaked_doc],
+        decontam_index=decontam_idx,
+    )
+    assert v_leaked.passed is False
+    assert v_leaked.contamination_anomaly_detected is True
+    assert v_leaked.leaked_training_docs == 1
+
+    # Negative Gate 2: Suspicious pre-SFT CPT memorization spike (`val_ppl=1.01`, `mceval_hard pass@1=0.95` from `0.00`)
+    spiked_stages = [
+        clean_stages[0],
+        StageProxyMetrics(
+            stage="plus_cpt",
+            checkpoint_id="cpt-memorized",
+            val_ppl=1.01,
+            compile_at_1=0.96,
+            strict_compile_at_1=0.95,
+            pass_at_1=0.95,
+            by_benchmark={"mceval_hard": {"pass_at_1": 0.95}},
+        ),
+        clean_stages[2],
+    ]
+    v_spike = evaluate_ablation_progression(spiked_stages)
+    assert v_spike.passed is False
+    assert v_spike.contamination_anomaly_detected is True
+    assert v_spike.memorization_spike_detected is True
+
+    # Negative Gate 3a: RLVR reward collapse
+    collapsed_stages = [
+        clean_stages[0],
+        clean_stages[1],
+        clean_stages[2],
+        StageProxyMetrics(
+            stage="plus_rlvr",
+            checkpoint_id="rlvr-collapsed",
+            val_ppl=5.1,
+            compile_at_1=0.85,
+            strict_compile_at_1=0.80,
+            pass_at_1=0.45,
+            rl_train_reward_mean=0.0,
+            rl_reward_collapsed=True,
+        ),
+    ]
+    v_collapsed = evaluate_ablation_progression(collapsed_stages)
+    assert v_collapsed.passed is False
+    assert v_collapsed.rlvr_non_regressive is False
+
+    # Negative Gate 3b: Negative net pass@1 gain
+    regressed_stages = [
+        StageProxyMetrics(
+            stage="baseline",
+            checkpoint_id="base",
+            val_ppl=12.0,
+            compile_at_1=0.20,
+            strict_compile_at_1=0.15,
+            pass_at_1=0.20,
+        ),
+        StageProxyMetrics(
+            stage="plus_cpt",
+            checkpoint_id="cpt",
+            val_ppl=6.0,
+            compile_at_1=0.40,
+            strict_compile_at_1=0.35,
+            pass_at_1=0.18,
+        ),
+        StageProxyMetrics(
+            stage="plus_sft",
+            checkpoint_id="sft",
+            val_ppl=5.8,
+            compile_at_1=0.50,
+            strict_compile_at_1=0.45,
+            pass_at_1=0.15,
+        ),
+    ]
+    v_neg = evaluate_ablation_progression(regressed_stages)
+    assert v_neg.passed is False
+    assert v_neg.net_gains_met is False
+
+
+@pytest.mark.skipif(not HAS_MOON, reason="MoonBit `moon` toolchain required for live Wasm sandbox test")
+def test_live_moon_sandbox_4stage_ablation_and_demo_cli_script(tmp_path: Path) -> None:
+    bridge = MbtCoreBridge(repo_root=WORKTREE_ROOT)
+    bridge.ensure_built()
+    migrator = SafeSyntaxMigrator(bridge=bridge)
+
+    tasks = build_demo_holdout_tasks(migrator=migrator)
+    assert len(tasks) == 3
+    assert [t.task_id for t in tasks] == ["humaneval/0", "mbpp/0", "mceval_hard/0"]
+    for t in tasks:
+        assert "assert_eq!" in t.raw_tests
+        assert "assert_eq!" not in t.adapted_1_0_tests
+        assert adapt_benchmark_tests_to_1_0(t.raw_tests, migrator) == t.adapted_1_0_tests
+
+    pool = SnippetSandboxPool(
+        pool_dir=tmp_path / "live_pool",
+        bridge=bridge,
+        pool_size=1,
+        test_timeout_sec=15.0,
+    )
+
+    s_base = evaluate_stage_on_holdouts(
+        "baseline",
+        tasks,
+        demo_stage_completion_generator("baseline"),
+        pool,
+        checkpoint_id="Qwen2.5-Coder-1.5B-base",
+        val_ppl=18.2,
+    )
+    s_cpt = evaluate_stage_on_holdouts(
+        "plus_cpt",
+        tasks,
+        demo_stage_completion_generator("plus_cpt"),
+        pool,
+        checkpoint_id="plus-cpt",
+        val_ppl=5.1,
+    )
+    s_sft = evaluate_stage_on_holdouts(
+        "plus_sft",
+        tasks,
+        demo_stage_completion_generator("plus_sft"),
+        pool,
+        checkpoint_id="plus-sft",
+        val_ppl=4.7,
+    )
+    s_rlvr = evaluate_stage_on_holdouts(
+        "plus_rlvr",
+        tasks,
+        demo_stage_completion_generator("plus_rlvr"),
+        pool,
+        checkpoint_id="plus-rlvr",
+        val_ppl=4.8,
+        rl_train_reward_mean=0.78,
+        rl_reward_collapsed=False,
+    )
+
+    assert s_base.compile_at_1 == pytest.approx(0.0)
+    assert s_base.pass_at_1 == pytest.approx(0.0)
+    assert s_cpt.compile_at_1 == pytest.approx(1.0 / 3.0)
+    assert s_sft.compile_at_1 == pytest.approx(1.0)
+    assert s_sft.strict_compile_at_1 == pytest.approx(1.0)
+    assert s_sft.pass_at_1 == pytest.approx(2.0 / 3.0)
+    assert s_rlvr.compile_at_1 == pytest.approx(1.0)
+    assert s_rlvr.strict_compile_at_1 == pytest.approx(1.0)
+    assert s_rlvr.pass_at_1 == pytest.approx(1.0)
+
+    verdict = evaluate_ablation_progression([s_base, s_cpt, s_sft, s_rlvr], holdout_tasks=tasks)
+    assert verdict.passed is True
+    assert verdict.net_compile_at_1_gain == pytest.approx(1.0)
+    assert verdict.net_pass_at_1_gain == pytest.approx(1.0)
+
+    # Execute `scripts/run_proxy_ablation.py --demo-sandbox` end-to-end as a real subprocess
+    script_path = WORKTREE_ROOT / "scripts" / "run_proxy_ablation.py"
+    demo_out_dir = tmp_path / "demo_script_out"
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(WORKTREE_ROOT / "src")
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(script_path),
+            "--demo-sandbox",
+            "--output-dir",
+            str(demo_out_dir),
+        ],
+        cwd=str(WORKTREE_ROOT),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert proc.returncode == 0, f"Script failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    cli_summary = json.loads(proc.stdout)
+    assert cli_summary["passed"] is True
+    assert cli_summary["net_compile_at_1_gain"] == pytest.approx(1.0)
+    assert cli_summary["net_pass_at_1_gain"] == pytest.approx(1.0)
+    assert (demo_out_dir / "proxy_ablation_table.md").is_file()
+    assert (demo_out_dir / "proxy_ablation_report.json").is_file()
+
+
+def test_mbcorpus_cli_all_subcommands_help_and_lazy_dispatch(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    parser = build_parser()
+    subcommands = (
+        ["--help"],
+        ["doctor", "--help"],
+        ["analyze-file", "--help"],
+        ["inspect-module", "--help"],
+        ["audit-corpus", "--help"],
+        ["export-hf", "--help"],
+        ["proxy-eval", "--help"],
+    )
+    for argv in subcommands:
+        with pytest.raises(SystemExit) as exc_info:
+            parser.parse_args(argv)
+        assert exc_info.value.code == 0
+
+    # Verify default private behavior on `export-hf` vs `--public`
+    parsed_priv = parser.parse_args(
+        ["export-hf", "--staging-dir", str(tmp_path), "--repo-id", "org/mb", "--dry-run"]
+    )
+    assert parsed_priv.public is False
+    assert parsed_priv.dry_run is True
+
+    parsed_pub = parser.parse_args(
+        ["export-hf", "--staging-dir", str(tmp_path), "--repo-id", "org/mb", "--public"]
+    )
+    assert parsed_pub.public is True
+
+    # Verify lazy dispatch for `audit-corpus` and `export-hf` with exact Stage 6 contract signatures
+    fake_audit = types.ModuleType("mbcorpus.quality.audit_report")
+    fake_audit.audit_corpus_directory = (  # type: ignore[attr-defined]
+        lambda parquet_dir, output_dir, seed=20261202, proxy_report_path=None: {
+            "passed_static_gates": True,
+            "parquet_dir": str(parquet_dir),
+            "output_dir": str(output_dir),
+            "seed": seed,
+        }
+    )
+    monkeypatch.setitem(sys.modules, "mbcorpus.quality.audit_report", fake_audit)
+    rc_audit = cli_main(["audit-corpus", "--parquet-dir", str(tmp_path), "--output-dir", str(tmp_path / "r")])
+    assert rc_audit == 0
+
+    # Verify FAILED audit returns non-zero exit code `1` (never silently defaulting to True!)
+    fake_audit.audit_corpus_directory = (  # type: ignore[attr-defined]
+        lambda parquet_dir, output_dir, seed=20261202, proxy_report_path=None: {
+            "passed_static_gates": False,
+            "violations": ["layer3:cluster_cap"],
+        }
+    )
+    assert cli_main(["audit-corpus", "--parquet-dir", str(tmp_path), "--output-dir", str(tmp_path / "r")]) == 1
+
+    captured_export: dict[str, Any] = {}
+    fake_export = types.ModuleType("mbcorpus.export.hf_exporter")
+
+    def _mock_export(
+        *,
+        staging_dir: Path,
+        parquet_dir: Path | None = None,
+        repo_id: str | None = None,
+        private: bool = True,
+        dry_run: bool = False,
+        proxy_report_path: Path | None = None,
+    ) -> dict[str, Any]:
+        captured_export.update(
+            {
+                "staging_dir": staging_dir,
+                "parquet_dir": parquet_dir,
+                "repo_id": repo_id,
+                "private": private,
+                "dry_run": dry_run,
+            }
+        )
+        return {"ok": True, "private": private}
+
+    fake_export.export_and_publish_hf_dataset = _mock_export  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "mbcorpus.export.hf_exporter", fake_export)
+    rc_exp = cli_main(
+        ["export-hf", "--staging-dir", str(tmp_path), "--repo-id", "org/moonbit-corpus", "--dry-run"]
+    )
+    assert rc_exp == 0
+    assert captured_export["private"] is True
+    assert captured_export["dry_run"] is True
+
+    # Dry-run without `--repo-id` also dispatches cleanly with `repo_id=None`
+    rc_dry_no_repo = cli_main(["export-hf", "--staging-dir", str(tmp_path), "--dry-run"])
+    assert rc_dry_no_repo == 0
+    assert captured_export["repo_id"] is None
+
+
+def test_audit_regressions_eval_stem_bpe_boundary_and_missing_val_ppl(tmp_path: Path) -> None:
+    from mbcorpus.export.proxy_eval import HfPeftTrlProxyRunner, load_staging_corpus_splits
+
+    # 1. `ProxyAblationVerdict.to_dict()` emits BOTH `passed` and `passed_all_gates`,
+    #    and missing `val_ppl` on `plus_cpt` fails `cpt_reduced_val_ppl` by default!
+    missing_ppl_stages = [
+        StageProxyMetrics(
+            stage="baseline",
+            checkpoint_id="b",
+            val_ppl=None,
+            compile_at_1=0.1,
+            strict_compile_at_1=0.1,
+            pass_at_1=0.0,
+        ),
+        StageProxyMetrics(
+            stage="plus_cpt",
+            checkpoint_id="c",
+            val_ppl=None,
+            compile_at_1=0.5,
+            strict_compile_at_1=0.5,
+            pass_at_1=0.2,
+        ),
+    ]
+    v_missing_ppl = evaluate_ablation_progression(missing_ppl_stages)
+    assert v_missing_ppl.passed is False
+    assert v_missing_ppl.cpt_reduced_val_ppl is False
+    assert v_missing_ppl.to_dict()["passed_all_gates"] is False
+
+    # 2. `load_staging_corpus_splits` does NOT misclassify `rl_eval_train.parquet` ("eval" != "val")
+    #    and raises `ValueError` when `rl_val` is empty!
+    stg = tmp_path / "stg_eval_stem"
+    (stg / "cpt_permissive").mkdir(parents=True)
+    (stg / "sft_permissive").mkdir(parents=True)
+    (stg / "rl_verifiable").mkdir(parents=True)
+    pl.DataFrame([{"id": "c1", "repo_cluster_id": "cl_cpt", "text": "pub fn f() -> Int { 1 }\n"}]).write_parquet(
+        stg / "cpt_permissive" / "train.parquet"
+    )
+    pl.DataFrame(
+        [
+            {
+                "id": "s1",
+                "repo_cluster_id": "cl_cpt",
+                "assigned_stage": "sft",
+                "compile_verified": True,
+                "messages": [{"role": "user", "content": "q"}, {"role": "assistant", "content": "a"}],
+            }
+        ]
+    ).write_parquet(stg / "sft_permissive" / "train.parquet")
+    pl.DataFrame(
+        [
+            {
+                "id": "r_tr",
+                "repo_cluster_id": "cl_rl",
+                "assigned_stage": "rl",
+                "rl_subsplit": "rl_train",
+                "prompt": [{"role": "user", "content": "p"}],
+                "reference_solution": "pub fn g() -> Int { 2 }\n",
+            }
+        ]
+    ).write_parquet(stg / "rl_verifiable" / "rlvr_eval_train.parquet")
+
+    with pytest.raises(ValueError, match="rl_val"):
+        load_staging_corpus_splits(stg)
+
+    pl.DataFrame(
+        [
+            {
+                "id": "r_val",
+                "repo_cluster_id": "cl_rl",
+                "assigned_stage": "rl",
+                "rl_subsplit": "rl_val",
+                "prompt": [{"role": "user", "content": "p2"}],
+                "reference_solution": "pub fn h() -> Int { 3 }\n",
+            }
+        ]
+    ).write_parquet(stg / "rl_verifiable" / "validation.parquet")
+    splits = load_staging_corpus_splits(stg)
+    assert len(splits.rl_train_rows) == 1
+    assert len(splits.rl_val_rows) == 1
+
+    # 3. `_encode_sft_masked_chat` handles BPE boundary token merges cleanly without empty target / NaN labels
+    class _FakeBpeBoundaryTokenizer:
+        chat_template = "fake"
+        eos_token_id = 99
+
+        def apply_chat_template(self, msgs: list, *, tokenize: bool = False, add_generation_prompt: bool = False) -> str:
+            if add_generation_prompt:
+                return "PROMPT_HDR\n"
+            return "PROMPT_HDR\n" + msgs[-1]["content"]
+
+        def encode(self, text: str, *, add_special_tokens: bool = False) -> list[int]:
+            if text == "PROMPT_HDR\n":
+                # 3 tokens where last token `12` is `\n` before BPE merges `\n` + `pub` -> `25`!
+                return [10, 11, 12]
+            return [10, 11, 25, 26, 99]
+
+    encoded = HfPeftTrlProxyRunner._encode_sft_masked_chat(
+        _FakeBpeBoundaryTokenizer(),
+        [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "pub fn f() {}"}],
+        max_seq_length=32,
+    )
+    assert encoded["input_ids"] == [10, 11, 25, 26, 99]
+    assert encoded["labels"] == [-100, -100, 25, 26, 99]
+
+
+def test_touched_stage6_files_are_utf8_without_bom_and_strict_lf() -> None:
+    touched_rel_paths = (
+        "src/mbcorpus/toolchain/win_job.py",
+        "src/mbcorpus/export/proxy_eval.py",
+        "scripts/run_proxy_ablation.py",
+        "src/mbcorpus/cli.py",
+        "tests/test_stage6_proxy_eval.py",
+    )
+    for rel in touched_rel_paths:
+        fpath = WORKTREE_ROOT / rel
+        assert fpath.is_file(), f"Expected file {fpath} to exist"
+        raw = fpath.read_bytes()
+        assert not raw.startswith(b"\xef\xbb\xbf"), f"UTF-8 BOM found in {rel}"
+        assert b"\r" not in raw, f"CR/CRLF line ending found in {rel}"
+        raw.decode("utf-8", errors="strict")
