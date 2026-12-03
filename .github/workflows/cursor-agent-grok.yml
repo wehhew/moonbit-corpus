@@ -1,7 +1,10 @@
-# grok娘：按模式启动 Cursor Cloud Agent。
-# 人设不在本分支，运行时从 persona ref（默认 agent-persona/grok）稀疏检出。
-# 评论、标题、正文只经 env 进入 Python，禁止拼进 shell。
-# 安全与路由校验通过后，先给评论、Issue 或 PR 打 eyes，再调用 Cloud Agents API。失败只告警。
+# grok娘：在 GitHub Actions runner 里安装并运行 Cursor CLI。
+# 人设不在本分支。runner 从 persona ref（默认 agent-persona/grok）稀疏检出
+# .github/agent-personas/grok.md 到 RUNNER_TEMP，不放进仓库工作树。
+# actions/checkout 拒绝工作区以外的 path，所以稀疏检出由 Python 用参数数组完成。
+# 评论、标题、正文只经 GITHUB_EVENT_PATH 进入 Python，禁止拼进 shell。
+# 路由通过后、调用 CLI 之前先打 eyes。成功补 rocket，失败或超时补 confused。
+# 触发词是 /grok 与 /grok娘，大小写不敏感。下面列出 grok 的全部 ASCII 大小写。
 
 name: grok娘
 
@@ -11,6 +14,8 @@ name: grok娘
   issues:
     types: [opened, labeled]
   issue_comment:
+    types: [created]
+  pull_request_review_comment:
     types: [created]
   workflow_dispatch:
     inputs:
@@ -36,7 +41,7 @@ name: grok娘
         required: false
         type: string
       starting_ref:
-        description: "Cloud Agent 的 startingRef"
+        description: "custom 模式运行前检出的 ref"
         required: false
         type: string
         default: main
@@ -47,19 +52,22 @@ name: grok娘
         default: agent-persona/grok
 
 permissions:
-  contents: read
+  contents: write
   issues: write
   pull-requests: write
 
+concurrency:
+  group: "grok-${{ github.event.pull_request.number || github.event.issue.number || (github.event_name == 'workflow_dispatch' && (github.event.inputs.pr_number || github.event.inputs.issue_number)) || github.run_id }}"
+  cancel-in-progress: false
+
 jobs:
-  launch:
-    name: 启动 grok
+  grok:
+    name: 运行 grok
     runs-on: ubuntu-latest
-    timeout-minutes: 10
-    # pull_request：跳过 draft、fork、他仓；作者与触发者都不是 Bot，且 PR 作者是
-    # OWNER/MEMBER/COLLABORATOR，避免机器人推送把审核再次触发起来。
-    # issues labeled 的触发者没有 author_association 字段，关联身份在 Python 里用
-    # Metadata 权限的 collaborators API 核对，不通过就拒绝启动。
+    timeout-minutes: 20
+    # pull_request：跳过 draft、fork、他仓和 Bot，PR 作者须为 OWNER/MEMBER/COLLABORATOR。
+    # issues labeled 的触发者没有 author_association，关联身份在 Python 里用
+    # collaborators API 核对。评论触发词由下面的大小写枚举做预过滤，Python 再判一次。
     if: |
       github.event_name == 'workflow_dispatch' ||
       (
@@ -72,14 +80,44 @@ jobs:
         contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.pull_request.author_association)
       ) ||
       (
-        github.event_name == 'issue_comment' &&
+        (github.event_name == 'issue_comment' || github.event_name == 'pull_request_review_comment') &&
         github.event.action == 'created' &&
+        github.event.sender.type != 'Bot' &&
         github.event.comment.user.type != 'Bot' &&
         contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association) &&
         (
-          contains(github.event.comment.body, '@grok') ||
-          contains(github.event.comment.body, '/grok') ||
-          contains(github.event.comment.body, '@cursor')
+          contains((github.event.comment.body || ''), '/grok') ||
+          contains((github.event.comment.body || ''), '/Grok') ||
+          contains((github.event.comment.body || ''), '/gRok') ||
+          contains((github.event.comment.body || ''), '/GRok') ||
+          contains((github.event.comment.body || ''), '/grOk') ||
+          contains((github.event.comment.body || ''), '/GrOk') ||
+          contains((github.event.comment.body || ''), '/gROk') ||
+          contains((github.event.comment.body || ''), '/GROk') ||
+          contains((github.event.comment.body || ''), '/groK') ||
+          contains((github.event.comment.body || ''), '/GroK') ||
+          contains((github.event.comment.body || ''), '/gRoK') ||
+          contains((github.event.comment.body || ''), '/GRoK') ||
+          contains((github.event.comment.body || ''), '/grOK') ||
+          contains((github.event.comment.body || ''), '/GrOK') ||
+          contains((github.event.comment.body || ''), '/gROK') ||
+          contains((github.event.comment.body || ''), '/GROK') ||
+          contains((github.event.comment.body || ''), '/grok娘') ||
+          contains((github.event.comment.body || ''), '/Grok娘') ||
+          contains((github.event.comment.body || ''), '/gRok娘') ||
+          contains((github.event.comment.body || ''), '/GRok娘') ||
+          contains((github.event.comment.body || ''), '/grOk娘') ||
+          contains((github.event.comment.body || ''), '/GrOk娘') ||
+          contains((github.event.comment.body || ''), '/gROk娘') ||
+          contains((github.event.comment.body || ''), '/GROk娘') ||
+          contains((github.event.comment.body || ''), '/groK娘') ||
+          contains((github.event.comment.body || ''), '/GroK娘') ||
+          contains((github.event.comment.body || ''), '/gRoK娘') ||
+          contains((github.event.comment.body || ''), '/GRoK娘') ||
+          contains((github.event.comment.body || ''), '/grOK娘') ||
+          contains((github.event.comment.body || ''), '/GrOK娘') ||
+          contains((github.event.comment.body || ''), '/gROK娘') ||
+          contains((github.event.comment.body || ''), '/GROK娘')
         )
       ) ||
       (
@@ -90,759 +128,156 @@ jobs:
             github.event.action == 'opened' &&
             contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.issue.author_association) &&
             (
-              contains(join(github.event.issue.labels.*.name, ','), 'todo') ||
-              contains(join(github.event.issue.labels.*.name, ','), 'agent:grok')
+              contains(github.event.issue.labels.*.name, 'todo') ||
+              contains(github.event.issue.labels.*.name, 'Todo') ||
+              contains(github.event.issue.labels.*.name, 'tOdo') ||
+              contains(github.event.issue.labels.*.name, 'TOdo') ||
+              contains(github.event.issue.labels.*.name, 'toDo') ||
+              contains(github.event.issue.labels.*.name, 'ToDo') ||
+              contains(github.event.issue.labels.*.name, 'tODo') ||
+              contains(github.event.issue.labels.*.name, 'TODo') ||
+              contains(github.event.issue.labels.*.name, 'todO') ||
+              contains(github.event.issue.labels.*.name, 'TodO') ||
+              contains(github.event.issue.labels.*.name, 'tOdO') ||
+              contains(github.event.issue.labels.*.name, 'TOdO') ||
+              contains(github.event.issue.labels.*.name, 'toDO') ||
+              contains(github.event.issue.labels.*.name, 'ToDO') ||
+              contains(github.event.issue.labels.*.name, 'tODO') ||
+              contains(github.event.issue.labels.*.name, 'TODO') ||
+              contains(github.event.issue.labels.*.name, 'agent:grok') ||
+              contains(github.event.issue.labels.*.name, 'agent:Grok') ||
+              contains(github.event.issue.labels.*.name, 'agent:gRok') ||
+              contains(github.event.issue.labels.*.name, 'agent:GRok') ||
+              contains(github.event.issue.labels.*.name, 'agent:grOk') ||
+              contains(github.event.issue.labels.*.name, 'agent:GrOk') ||
+              contains(github.event.issue.labels.*.name, 'agent:gROk') ||
+              contains(github.event.issue.labels.*.name, 'agent:GROk') ||
+              contains(github.event.issue.labels.*.name, 'agent:groK') ||
+              contains(github.event.issue.labels.*.name, 'agent:GroK') ||
+              contains(github.event.issue.labels.*.name, 'agent:gRoK') ||
+              contains(github.event.issue.labels.*.name, 'agent:GRoK') ||
+              contains(github.event.issue.labels.*.name, 'agent:grOK') ||
+              contains(github.event.issue.labels.*.name, 'agent:GrOK') ||
+              contains(github.event.issue.labels.*.name, 'agent:gROK') ||
+              contains(github.event.issue.labels.*.name, 'agent:GROK') ||
+              contains(github.event.issue.labels.*.name, 'Agent:grok') ||
+              contains(github.event.issue.labels.*.name, 'Agent:Grok') ||
+              contains(github.event.issue.labels.*.name, 'Agent:GROK') ||
+              contains(github.event.issue.labels.*.name, 'AGENT:grok') ||
+              contains(github.event.issue.labels.*.name, 'AGENT:GROK')
             )
           ) ||
           (
             github.event.action == 'labeled' &&
             (
-              contains(github.event.label.name, 'todo') ||
-              contains(github.event.label.name, 'agent:grok')
+              github.event.label.name == 'todo' ||
+              github.event.label.name == 'Todo' ||
+              github.event.label.name == 'tOdo' ||
+              github.event.label.name == 'TOdo' ||
+              github.event.label.name == 'toDo' ||
+              github.event.label.name == 'ToDo' ||
+              github.event.label.name == 'tODo' ||
+              github.event.label.name == 'TODo' ||
+              github.event.label.name == 'todO' ||
+              github.event.label.name == 'TodO' ||
+              github.event.label.name == 'tOdO' ||
+              github.event.label.name == 'TOdO' ||
+              github.event.label.name == 'toDO' ||
+              github.event.label.name == 'ToDO' ||
+              github.event.label.name == 'tODO' ||
+              github.event.label.name == 'TODO' ||
+              github.event.label.name == 'agent:grok' ||
+              github.event.label.name == 'agent:Grok' ||
+              github.event.label.name == 'agent:gRok' ||
+              github.event.label.name == 'agent:GRok' ||
+              github.event.label.name == 'agent:grOk' ||
+              github.event.label.name == 'agent:GrOk' ||
+              github.event.label.name == 'agent:gROk' ||
+              github.event.label.name == 'agent:GROk' ||
+              github.event.label.name == 'agent:groK' ||
+              github.event.label.name == 'agent:GroK' ||
+              github.event.label.name == 'agent:gRoK' ||
+              github.event.label.name == 'agent:GRoK' ||
+              github.event.label.name == 'agent:grOK' ||
+              github.event.label.name == 'agent:GrOK' ||
+              github.event.label.name == 'agent:gROK' ||
+              github.event.label.name == 'agent:GROK' ||
+              github.event.label.name == 'Agent:grok' ||
+              github.event.label.name == 'Agent:Grok' ||
+              github.event.label.name == 'Agent:GROK' ||
+              github.event.label.name == 'AGENT:grok' ||
+              github.event.label.name == 'AGENT:GROK'
             )
           )
         )
       )
     steps:
-      - name: 检出人设分支
+      - name: 检出仓库
         uses: actions/checkout@v4
         with:
-          ref: ${{ (github.event_name == 'workflow_dispatch' && inputs.persona_ref) || 'agent-persona/grok' }}
-          path: .persona-branch
-          sparse-checkout: .github/agent-personas/grok.md
-          sparse-checkout-cone-mode: false
-          fetch-depth: 1
-          persist-credentials: false
+          fetch-depth: 0
+          persist-credentials: true
 
-      - name: 调用 Cursor Cloud Agents API
+      - name: 校验路由并打上 eyes
+        id: gate
         env:
           CURSOR_API_KEY: ${{ secrets.CURSOR_API_KEY }}
-          GH_TOKEN: ${{ github.token }}
-          GITHUB_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          EVENT_NAME: ${{ github.event_name }}
-          EVENT_ACTION: ${{ github.event.action }}
-          REPO: ${{ github.repository }}
-          REPO_OWNER: ${{ github.repository_owner }}
-          ACTOR: ${{ github.actor }}
-          SENDER_TYPE: ${{ github.event.sender.type }}
-          ISSUE_NUMBER: ${{ github.event.issue.number }}
-          ISSUE_TITLE: ${{ github.event.issue.title }}
-          ISSUE_BODY: ${{ github.event.issue.body }}
-          ISSUE_LABELS_JSON: ${{ toJSON(github.event.issue.labels) }}
-          ISSUE_AUTHOR_ASSOCIATION: ${{ github.event.issue.author_association }}
-          ISSUE_CREATED_AT: ${{ github.event.issue.created_at }}
-          ISSUE_IS_PR: ${{ github.event.issue.pull_request && 'true' || 'false' }}
-          COMMENT_ID: ${{ github.event.comment.id }}
-          COMMENT_BODY: ${{ github.event.comment.body }}
-          COMMENT_ASSOCIATION: ${{ github.event.comment.author_association }}
-          COMMENT_USER_TYPE: ${{ github.event.comment.user.type }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-          PR_TITLE: ${{ github.event.pull_request.title }}
-          PR_BODY: ${{ github.event.pull_request.body }}
-          PR_HEAD_REF: ${{ github.event.pull_request.head.ref }}
-          PR_BASE_REF: ${{ github.event.pull_request.base.ref }}
-          PR_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
-          PR_IS_FORK: ${{ github.event.pull_request.head.repo.fork && 'true' || 'false' }}
-          PR_DRAFT: ${{ github.event.pull_request.draft && 'true' || 'false' }}
-          PR_AUTHOR_ASSOCIATION: ${{ github.event.pull_request.author_association }}
-          PR_AUTHOR_TYPE: ${{ github.event.pull_request.user.type }}
-          LABEL_NAME: ${{ github.event.label.name }}
-          INPUT_MODE: ${{ github.event_name == 'workflow_dispatch' && inputs.mode || '' }}
-          INPUT_ISSUE_NUMBER: ${{ github.event_name == 'workflow_dispatch' && inputs.issue_number || '' }}
-          INPUT_PR_NUMBER: ${{ github.event_name == 'workflow_dispatch' && inputs.pr_number || '' }}
-          INPUT_PROMPT: ${{ github.event_name == 'workflow_dispatch' && inputs.prompt || '' }}
-          INPUT_STARTING_REF: ${{ github.event_name == 'workflow_dispatch' && inputs.starting_ref || '' }}
-          PERSONA_REF: ${{ (github.event_name == 'workflow_dispatch' && inputs.persona_ref) || 'agent-persona/grok' }}
-          PERSONA_PATH: .persona-branch/.github/agent-personas/grok.md
+          CURSOR_MODEL: ${{ vars.CURSOR_MODEL || 'auto' }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GROK_STATE_PATH: ${{ runner.temp }}/grok-state.json
+          PHASE: gate
+        run: python3 .github/scripts/cursor_grok_runner.py
+
+      - name: 安装 Cursor CLI
+        if: steps.gate.outputs.run == 'true'
         run: |
-          python3 << 'PY'
-          import json
-          import os
-          import re
-          import subprocess
-          import sys
-          import tempfile
-          import urllib.error
-          import urllib.parse
-          import urllib.request
-          import uuid
-          from datetime import datetime, timedelta, timezone
+          set -euo pipefail
+          curl https://cursor.com/install -fsS | bash
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          echo "$HOME/.cursor/bin" >> "$GITHUB_PATH"
 
-          CANONICAL_REPO = "wehhew/moonbit-corpus"
-          CANONICAL_URL = "https://github.com/wehhew/moonbit-corpus"
-          API_URL = "https://api.cursor.com/v1/agents"
-          ALLOWED = {"OWNER", "MEMBER", "COLLABORATOR"}
-          WORK_LABELS = {"todo", "agent:grok"}
-          TRIGGERS = ("@grok", "/grok", "@cursor")
-          LOGIN_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$")
-          REF_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,200}$")
-          NUMBER_RE = re.compile(r"^[1-9][0-9]{0,8}$")
-          COMMENT_ID_RE = re.compile(r"^[1-9][0-9]{0,17}$")
-          AGENT_ID_RE = re.compile(r"^bc-[A-Za-z0-9-]{8,80}$")
-          CONNECTIVITY_PROMPT = (
-              "只读连通性测试：确认你可以读取本仓库与 grok 人设，并用中文简短回复已连通。"
-              "不要修改代码，不要创建分支或 Pull Request。"
-          )
-          MODE_TEXT = {
-              "review-pr": (
-                  "按人设「职责一：审核并合入 PR」执行。"
-                  "技术判断保持严格；写给作者的评审再用 grok娘口吻，先给结论再列要点。"
-                  "四条标准都有实证、CI 已通过且没有冲突时，提交通过评审并 squash merge。"
-                  "有阻塞问题就不要合入，逐条写清文件、原因和修改建议。"
-                  "不要往该 PR 的 head 分支推新提交，以免 synchronize 再次触发你自己。"
-                  "不要直接向 main 或 dev 推送。"
-              ),
-              "todo-issue": (
-                  "按人设「职责二」执行：先读仓库规范和 Issue 验收标准，"
-                  "从 origin/dev 切独立特性分支并完成实现，跑通与改动对应的验证，"
-                  "然后提起 PR。PR 正文要有 Closes #<Issue 编号>，并写上实际命令和真实结果。"
-                  "日常 PR 的 base 是 dev。不要把提交推到 main 或 dev，不要直接合入 main。"
-                  "做完后用 grok娘口吻在 Issue 下回复 PR 链接。"
-              ),
-              "custom": (
-                  "按人设「回复与行动」执行。"
-                  "若这次只是提问、确认、解释或只读连通性测试：只回复，不改代码，不建分支，不开 PR。"
-                  "若评论或手动 prompt 明确要求实现或修复：再按职责二做，并附上真实运行结果。"
-                  "没有跑过的检查不要写成通过。"
-              ),
-          }
+      - name: 校验 Cursor CLI
+        if: steps.gate.outputs.run == 'true'
+        run: |
+          set -euo pipefail
+          if command -v agent >/dev/null 2>&1; then
+            agent --version
+          elif command -v cursor-agent >/dev/null 2>&1; then
+            cursor-agent --version
+          else
+            echo "ERROR: agent and cursor-agent are not on PATH" >&2
+            exit 1
+          fi
 
-          def env(name):
-              value = os.environ.get(name)
-              if value is None:
-                  return ""
-              return value
+      - name: 配置 git 身份
+        if: steps.gate.outputs.run == 'true'
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if [ -d .githooks ]; then
+            git config core.hooksPath .githooks
+          fi
 
-          def redact(text):
-              redacted = text
-              for name in ("CURSOR_API_KEY", "GH_TOKEN"):
-                  secret = os.environ.get(name) or ""
-                  if secret:
-                      redacted = redacted.replace(secret, "[REDACTED]")
-              return redacted
+      - name: 运行 Cursor CLI
+        if: steps.gate.outputs.run == 'true'
+        env:
+          CURSOR_API_KEY: ${{ secrets.CURSOR_API_KEY }}
+          CURSOR_MODEL: ${{ vars.CURSOR_MODEL || 'auto' }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GROK_STATE_PATH: ${{ runner.temp }}/grok-state.json
+          PERSONA_DIR: ${{ runner.temp }}/persona-branch
+          PHASE: run
+          CLI_TIMEOUT_SECONDS: "900"
+        run: python3 .github/scripts/cursor_grok_runner.py
 
-          def die(message):
-              print(redact(message), file=sys.stderr)
-              raise SystemExit(1)
-
-          def skip(message):
-              print(message)
-              raise SystemExit(0)
-
-          def http_json(url, method, payload, headers):
-              data = None
-              if payload is not None:
-                  data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-              request = urllib.request.Request(url, data=data, headers=headers, method=method)
-              try:
-                  with urllib.request.urlopen(request, timeout=60) as response:
-                      final = urllib.parse.urlparse(response.geturl())
-                      expected = urllib.parse.urlparse(url)
-                      if final.netloc != expected.netloc:
-                          die("ERROR: API response came from an unexpected host. Refusing to continue.")
-                      return response.status, response.read()
-              except urllib.error.HTTPError as exc:
-                  return exc.code, exc.read()
-              except urllib.error.URLError as exc:
-                  die(f"ERROR: request to {urllib.parse.urlparse(url).netloc} failed: {exc.reason}")
-
-          def parse_labels(raw):
-              if not raw or raw == "null":
-                  return []
-              try:
-                  data = json.loads(raw)
-              except json.JSONDecodeError:
-                  die("ERROR: issue labels were not valid JSON.")
-              if not data:
-                  return []
-              names = []
-              for item in data:
-                  if isinstance(item, dict) and isinstance(item.get("name"), str):
-                      names.append(item["name"])
-                  elif isinstance(item, str):
-                      names.append(item)
-              return names
-
-          def is_work_label(name):
-              return name.strip().casefold() in WORK_LABELS
-
-          def has_work_label(names):
-              return any(is_work_label(name) for name in names)
-
-          def has_trigger(body):
-              folded = (body or "").casefold()
-              return any(token in folded for token in TRIGGERS)
-
-          def clean_number(raw):
-              value = (raw or "").strip()
-              if not value:
-                  return ""
-              if not NUMBER_RE.fullmatch(value):
-                  die("ERROR: issue or pull request number is not a positive integer.")
-              return value
-
-          def validate_ref(ref):
-              if (
-                  not REF_RE.fullmatch(ref)
-                  or ref.startswith("-")
-                  or ".." in ref
-                  or "//" in ref
-                  or ref.endswith("/")
-                  or ref.endswith(".")
-              ):
-                  die("ERROR: startingRef contains unsupported characters.")
-              return ref
-
-          def clip(text, limit=20000):
-              if text is None:
-                  return ""
-              value = str(text)
-              if len(value) <= limit:
-                  return value
-              return value[:limit] + "\n…（已截断）"
-
-          def require_api_key():
-              key = env("CURSOR_API_KEY")
-              if not key.strip():
-                  die(
-                      "ERROR: GitHub Actions secret CURSOR_API_KEY is empty or unset. "
-                      "Add the repository Actions secret CURSOR_API_KEY and re-run this workflow. "
-                      "The key was not printed."
-                  )
-              return key
-
-          def actor_allowed_via_api(actor):
-              if not LOGIN_RE.fullmatch(actor):
-                  die("ERROR: actor login has an unexpected shape. Refusing to launch.")
-              token = env("GH_TOKEN")
-              if not token.strip():
-                  die("ERROR: GH_TOKEN is empty, so the labeler association cannot be verified. Refusing to launch.")
-              status, raw = http_json(
-                  f"https://api.github.com/repos/{CANONICAL_REPO}/collaborators/{actor}/permission",
-                  "GET",
-                  None,
-                  {
-                      "Authorization": f"Bearer {token}",
-                      "Accept": "application/vnd.github+json",
-                      "X-GitHub-Api-Version": "2022-11-28",
-                      "User-Agent": "moonbit-corpus-grok-workflow",
-                  },
-              )
-              if status == 404:
-                  return False
-              if status != 200:
-                  die(
-                      f"ERROR: could not verify that {actor} is OWNER, MEMBER, or COLLABORATOR "
-                      f"(HTTP {status}). Refusing to launch."
-                  )
-              try:
-                  data = json.loads(raw.decode("utf-8"))
-              except json.JSONDecodeError:
-                  die("ERROR: collaborator permission response was not JSON. Refusing to launch.")
-              permission = str(data.get("permission") or "")
-              role = str(data.get("role_name") or "")
-              print(f"labeler permission={permission} role={role}")
-              if permission == "none" or role == "none":
-                  return False
-              return permission in {"admin", "write", "read"} or role in {
-                  "admin",
-                  "maintain",
-                  "write",
-                  "triage",
-                  "read",
-              }
-
-          def assert_not_bot(*types):
-              for value in types:
-                  if (value or "").strip() == "Bot":
-                      die("ERROR: refusing to launch for a Bot actor.")
-
-          def assert_association(kind, value):
-              if value not in ALLOWED:
-                  die(f"ERROR: {kind} association {value or '(empty)'} is not OWNER, MEMBER, or COLLABORATOR.")
-
-          def same_person(left, right):
-              return left.casefold() == right.casefold() and left != ""
-
-          def gh_json(args):
-              completed = subprocess.run(
-                  ["gh", *args],
-                  check=False,
-                  capture_output=True,
-                  text=True,
-              )
-              if completed.returncode != 0:
-                  detail = redact((completed.stderr or completed.stdout or "").strip())
-                  die(f"ERROR: gh {args[0]} {args[1]} failed: {detail[:500]}")
-              try:
-                  return json.loads(completed.stdout)
-              except json.JSONDecodeError:
-                  die(f"ERROR: gh {args[0]} {args[1]} did not return JSON.")
-
-          def fetch_pr(number):
-              return gh_json(
-                  [
-                      "pr",
-                      "view",
-                      number,
-                      "--repo",
-                      CANONICAL_REPO,
-                      "--json",
-                      "title,body,headRefName,baseRefName,isDraft,isCrossRepository",
-                  ]
-              )
-
-          def fetch_issue(number):
-              return gh_json(
-                  [
-                      "issue",
-                      "view",
-                      number,
-                      "--repo",
-                      CANONICAL_REPO,
-                      "--json",
-                      "title,body,labels",
-                  ]
-              )
-
-          def route():
-              event = env("EVENT_NAME")
-              action = env("EVENT_ACTION")
-              sender_type = env("SENDER_TYPE")
-              if event == "workflow_dispatch":
-                  mode = env("INPUT_MODE").strip() or "custom"
-                  if mode not in MODE_TEXT:
-                      die(f"ERROR: unsupported workflow_dispatch mode {mode!r}.")
-                  return mode
-              if event == "pull_request":
-                  assert_not_bot(sender_type, env("PR_AUTHOR_TYPE"))
-                  if env("PR_DRAFT") == "true":
-                      skip("Draft pull request. Skipping.")
-                  if env("PR_IS_FORK") == "true" or env("PR_HEAD_REPO") != CANONICAL_REPO:
-                      die("ERROR: refusing a fork or cross-repository pull request.")
-                  assert_association("pull request author", env("PR_AUTHOR_ASSOCIATION"))
-                  return "review-pr"
-              if event == "issue_comment":
-                  assert_not_bot(sender_type, env("COMMENT_USER_TYPE"))
-                  assert_association("commenter", env("COMMENT_ASSOCIATION"))
-                  if not has_trigger(env("COMMENT_BODY")):
-                      skip("Comment does not mention @grok, /grok, or @cursor. Skipping.")
-                  if env("ISSUE_IS_PR") == "true":
-                      return "review-pr"
-                  labels = parse_labels(env("ISSUE_LABELS_JSON"))
-                  if has_work_label(labels):
-                      return "todo-issue"
-                  return "custom"
-              if event == "issues":
-                  assert_not_bot(sender_type)
-                  labels = parse_labels(env("ISSUE_LABELS_JSON"))
-                  if action == "opened":
-                      if not has_work_label(labels):
-                          skip("Opened issue has no todo or agent:grok label. Skipping.")
-                      assert_association("issue author", env("ISSUE_AUTHOR_ASSOCIATION"))
-                      return "todo-issue"
-                  if action == "labeled":
-                      label = env("LABEL_NAME")
-                      if not is_work_label(label):
-                          skip(f"Label {label!r} is not todo or agent:grok. Skipping.")
-                      actor = env("ACTOR")
-                      owner = env("REPO_OWNER")
-                      if same_person(actor, owner):
-                          print("labeler association=OWNER")
-                      elif not actor_allowed_via_api(actor):
-                          die(
-                              f"ERROR: {actor} is not OWNER, MEMBER, or COLLABORATOR. "
-                              "Refusing to launch."
-                          )
-                      return "todo-issue"
-                  die(f"ERROR: unsupported issues action {action!r}.")
-              die(f"ERROR: unsupported event {event!r}.")
-
-          def bootstrap_agent_id(issue_number):
-              created = env("ISSUE_CREATED_AT")
-              if not created:
-                  return None
-              try:
-                  opened = datetime.fromisoformat(created.replace("Z", "+00:00"))
-              except ValueError:
-                  return None
-              age = datetime.now(timezone.utc) - opened
-              if age < timedelta(0) or age > timedelta(seconds=120):
-                  return None
-              digest = uuid.uuid5(
-                  uuid.NAMESPACE_URL,
-                  f"https://github.com/{CANONICAL_REPO}/issues/{issue_number}/grok-todo-bootstrap",
-              )
-              return f"bc-{digest}"
-
-          def build_context(mode):
-              event = env("EVENT_NAME")
-              pr_number = ""
-              issue_number = ""
-              if event == "pull_request":
-                  pr_number = clean_number(env("PR_NUMBER"))
-                  issue_number = pr_number
-              elif event == "issues":
-                  issue_number = clean_number(env("ISSUE_NUMBER"))
-              elif event == "issue_comment":
-                  issue_number = clean_number(env("ISSUE_NUMBER"))
-                  if mode == "review-pr":
-                      pr_number = issue_number
-              elif event == "workflow_dispatch":
-                  issue_number = clean_number(env("INPUT_ISSUE_NUMBER"))
-                  pr_number = clean_number(env("INPUT_PR_NUMBER"))
-                  if mode == "review-pr" and not pr_number:
-                      pr_number = issue_number
-                  if mode == "todo-issue" and not issue_number:
-                      die("ERROR: todo-issue mode requires issue_number.")
-                  if mode == "review-pr" and not pr_number:
-                      die("ERROR: review-pr mode requires pr_number or issue_number.")
-
-              title = env("ISSUE_TITLE") or env("PR_TITLE")
-              body = env("ISSUE_BODY") or env("PR_BODY")
-              head = env("PR_HEAD_REF")
-              base = env("PR_BASE_REF")
-              labels = parse_labels(env("ISSUE_LABELS_JSON"))
-
-              if mode == "review-pr" and not head:
-                  pr = fetch_pr(pr_number)
-                  title = title or pr.get("title") or ""
-                  body = body or pr.get("body") or ""
-                  head = pr.get("headRefName") or ""
-                  base = pr.get("baseRefName") or ""
-                  if event == "pull_request" and (pr.get("isCrossRepository") or pr.get("isDraft")):
-                      die("ERROR: refusing a draft or cross-repository pull request.")
-              elif mode == "todo-issue" and event == "workflow_dispatch":
-                  issue = fetch_issue(issue_number)
-                  title = title or issue.get("title") or ""
-                  body = body or issue.get("body") or ""
-                  labels = parse_labels(json.dumps(issue.get("labels") or []))
-              elif mode == "custom" and event == "workflow_dispatch" and issue_number and not title:
-                  issue = fetch_issue(issue_number)
-                  title = issue.get("title") or ""
-                  body = issue.get("body") or ""
-                  labels = parse_labels(json.dumps(issue.get("labels") or []))
-
-              if event == "workflow_dispatch":
-                  starting_ref = validate_ref(env("INPUT_STARTING_REF").strip() or "main")
-              elif mode == "review-pr":
-                  starting_ref = validate_ref(head or "main")
-              elif mode == "todo-issue":
-                  starting_ref = "dev"
-              else:
-                  starting_ref = "main"
-
-              manual_prompt = env("INPUT_PROMPT").strip()
-              if mode == "custom" and not manual_prompt and event == "workflow_dispatch":
-                  manual_prompt = CONNECTIVITY_PROMPT
-
-              return {
-                  "event": event,
-                  "action": env("EVENT_ACTION"),
-                  "mode": mode,
-                  "actor": env("ACTOR"),
-                  "issue_number": issue_number,
-                  "pr_number": pr_number,
-                  "title": clip(title),
-                  "body": clip(body),
-                  "labels": labels,
-                  "comment": clip(env("COMMENT_BODY")),
-                  "head": head,
-                  "base": base,
-                  "starting_ref": starting_ref,
-                  "manual_prompt": clip(manual_prompt),
-                  "pr_url": f"{CANONICAL_URL}/pull/{pr_number}" if pr_number else "",
-              }
-
-          def render_prompt(persona, ctx):
-              lines = [
-                  persona.strip(),
-                  "",
-                  "---",
-                  "",
-                  "## 本次调用",
-                  "",
-                  f"- 模式: {ctx['mode']}",
-                  f"- 事件: {ctx['event']} {ctx['action']}".rstrip(),
-                  f"- 触发者: {ctx['actor'] or '（无）'}",
-                  f"- 人设 ref: {env('PERSONA_REF') or 'agent-persona/grok'}",
-                  f"- startingRef: {ctx['starting_ref']}",
-                  "人设文件来自独立分支，不要把它提交或合并进 main。",
-                  "",
-                  "## 模式要求",
-                  "",
-                  MODE_TEXT[ctx["mode"]],
-              ]
-              if ctx["manual_prompt"]:
-                  lines.extend(["", "## 手动 prompt", "", ctx["manual_prompt"]])
-              if ctx["issue_number"]:
-                  label_text = ", ".join(ctx["labels"]) if ctx["labels"] else "（无）"
-                  lines.extend(
-                      [
-                          "",
-                          "## Issue",
-                          "",
-                          f"- 编号: {ctx['issue_number']}",
-                          f"- 标签: {label_text}",
-                          f"- 标题: {ctx['title'] or '（无）'}",
-                          "",
-                          "### 正文",
-                          "",
-                          ctx["body"] or "（无）",
-                      ]
-                  )
-              if ctx["comment"]:
-                  lines.extend(["", "## 评论", "", ctx["comment"]])
-              if ctx["pr_number"]:
-                  lines.extend(
-                      [
-                          "",
-                          "## Pull request",
-                          "",
-                          f"- 编号: {ctx['pr_number']}",
-                          f"- 链接: {ctx['pr_url']}",
-                          f"- head: {ctx['head'] or '（未知）'}",
-                          f"- base: {ctx['base'] or '（未知）'}",
-                          f"- 标题: {ctx['title'] or '（无）'}",
-                          "",
-                          "### 正文",
-                          "",
-                          ctx["body"] or "（无）",
-                      ]
-                  )
-              return "\n".join(lines).strip() + "\n"
-
-          def load_persona():
-              path = env("PERSONA_PATH") or ".persona-branch/.github/agent-personas/grok.md"
-              if not os.path.isfile(path):
-                  die(
-                      f"ERROR: persona file not found at {path} "
-                      f"(ref {env('PERSONA_REF') or 'agent-persona/grok'}). "
-                      "The persona stays on its own branch and is not part of main."
-                  )
-              with open(path, encoding="utf-8") as handle:
-                  text = handle.read().strip()
-              if not text:
-                  die(f"ERROR: persona file {path} is empty.")
-              return text
-
-          def comment_on(number, mode, agent_url):
-              if mode == "review-pr":
-                  text = (
-                      "结论：我开始审这个 PR。\n\n"
-                      f"代理在这里：{agent_url}\n"
-                      "标准都满足才会 squash merge；有阻塞问题我只评论，不合入。"
-                  )
-              elif mode == "todo-issue":
-                  text = (
-                      "结论：我来做这个 Issue。\n\n"
-                      f"代理在这里：{agent_url}\n"
-                      "会在特性分支上改完并另开 PR，不会直接推到 main。"
-                  )
-              else:
-                  text = (
-                      "结论：已收到。\n\n"
-                      f"代理在这里：{agent_url}\n"
-                      "若只是提问，我只回复，不改代码。"
-                  )
-              temporary = tempfile.NamedTemporaryFile("w", encoding="utf-8", delete=False, suffix=".md")
-              try:
-                  temporary.write(text)
-                  temporary.close()
-                  completed = subprocess.run(
-                      [
-                          "gh",
-                          "issue",
-                          "comment",
-                          number,
-                          "--repo",
-                          CANONICAL_REPO,
-                          "--body-file",
-                          temporary.name,
-                      ],
-                      check=False,
-                      capture_output=True,
-                      text=True,
-                  )
-              finally:
-                  os.unlink(temporary.name)
-              if completed.returncode != 0:
-                  detail = redact((completed.stderr or completed.stdout or "").strip())
-                  die(
-                      f"ERROR: agent launched at {agent_url}, but commenting on #{number} failed: {detail[:500]}"
-                  )
-              print(f"commented on #{number}")
-
-          def launch(payload, api_key):
-              status, raw = http_json(
-                  API_URL,
-                  "POST",
-                  payload,
-                  {
-                      "Authorization": f"Bearer {api_key}",
-                      "Content-Type": "application/json",
-                      "Accept": "application/json",
-                      "User-Agent": "moonbit-corpus-grok-workflow",
-                  },
-              )
-              text = raw.decode("utf-8", "replace")
-              if status == 409 and payload.get("agentId"):
-                  agent_id = payload["agentId"]
-                  print(f"agent_id={agent_id}")
-                  print(f"agent_url=https://cursor.com/agents/{agent_id}")
-                  print("duplicate bootstrap ignored")
-                  return agent_id, f"https://cursor.com/agents/{agent_id}", False
-              if status not in (200, 201):
-                  die(f"ERROR: Cursor API returned HTTP {status}: {text[:500]}")
-              try:
-                  data = json.loads(text)
-              except json.JSONDecodeError:
-                  die(f"ERROR: Cursor API returned non-JSON (HTTP {status}): {text[:300]}")
-              agent = data.get("agent") if isinstance(data, dict) else None
-              if not isinstance(agent, dict):
-                  agent = data if isinstance(data, dict) else {}
-              agent_id = agent.get("id")
-              if not isinstance(agent_id, str) or not AGENT_ID_RE.fullmatch(agent_id):
-                  die("ERROR: Cursor API response did not include a usable agent id.")
-              agent_url = f"https://cursor.com/agents/{agent_id}"
-              reported = agent.get("url")
-              if isinstance(reported, str) and reported != agent_url:
-                  print("ignoring agent url that does not match the canonical agent link")
-              print(f"agent_id={agent_id}")
-              print(f"agent_url={agent_url}")
-              return agent_id, agent_url, True
-
-          def github_token():
-              return env("GH_TOKEN").strip() or env("GITHUB_TOKEN").strip()
-
-          def post_eyes(url):
-              token = github_token()
-              if not token:
-                  print(
-                      "WARNING: eyes reaction skipped because GH_TOKEN and GITHUB_TOKEN are empty. Continuing."
-                  )
-                  return
-              request = urllib.request.Request(
-                  url,
-                  data=json.dumps({"content": "eyes"}).encode("utf-8"),
-                  headers={
-                      "Authorization": f"Bearer {token}",
-                      "Accept": "application/vnd.github+json",
-                      "Content-Type": "application/json",
-                      "X-GitHub-Api-Version": "2022-11-28",
-                      "User-Agent": "moonbit-corpus-grok-workflow",
-                  },
-                  method="POST",
-              )
-              try:
-                  with urllib.request.urlopen(request, timeout=30) as response:
-                      final = urllib.parse.urlparse(response.geturl())
-                      if final.netloc != "api.github.com":
-                          print(
-                              "WARNING: eyes reaction response came from an unexpected host. Continuing."
-                          )
-                          return
-                      status = response.status
-                      response.read()
-              except urllib.error.HTTPError as exc:
-                  detail = ""
-                  try:
-                      detail = exc.read().decode("utf-8", "replace")[:300]
-                  except Exception:
-                      detail = ""
-                  print(
-                      f"WARNING: eyes reaction failed with HTTP {exc.code}: {redact(detail)}. Continuing."
-                  )
-                  return
-              except Exception as exc:
-                  print(f"WARNING: eyes reaction failed: {redact(str(exc))}. Continuing.")
-                  return
-              if status not in (200, 201):
-                  print(f"WARNING: eyes reaction returned HTTP {status}. Continuing.")
-                  return
-              target = urllib.parse.urlparse(url).path
-              print(f"eyes reaction status={status} target={target}")
-
-          def acknowledge():
-              # route() 已通过。打表情是 best-effort，请求失败不能挡住后面的 Cursor API。
-              # 编号先全部校验再发送，避免一个非法编号已经打上表情后又中止。
-              # clean_number/die 抛出的 SystemExit 是校验失败，不在这里吞掉。
-              event = env("EVENT_NAME")
-              try:
-                  if event == "issue_comment":
-                      comment_id = env("COMMENT_ID").strip()
-                      if not COMMENT_ID_RE.fullmatch(comment_id):
-                          print(
-                              "WARNING: eyes reaction skipped because the comment id is missing or invalid. Continuing."
-                          )
-                          return
-                      post_eyes(
-                          "https://api.github.com/repos/"
-                          f"{CANONICAL_REPO}/issues/comments/{comment_id}/reactions"
-                      )
-                      return
-                  numbers = []
-                  if event == "issues":
-                      numbers.append(clean_number(env("ISSUE_NUMBER")))
-                  elif event == "pull_request":
-                      numbers.append(clean_number(env("PR_NUMBER")))
-                  elif event == "workflow_dispatch":
-                      numbers.append(clean_number(env("INPUT_ISSUE_NUMBER")))
-                      numbers.append(clean_number(env("INPUT_PR_NUMBER")))
-                  else:
-                      return
-                  sent = []
-                  for number in numbers:
-                      if not number or number in sent:
-                          continue
-                      sent.append(number)
-                      post_eyes(
-                          f"https://api.github.com/repos/{CANONICAL_REPO}/issues/{number}/reactions"
-                      )
-                  if event == "workflow_dispatch" and not sent:
-                      print(
-                          "workflow_dispatch has no issue or pull request number; skipped the eyes reaction"
-                      )
-                  elif event != "workflow_dispatch" and not sent:
-                      print(
-                          "WARNING: eyes reaction skipped because the issue or pull request number is missing. Continuing."
-                      )
-              except Exception as exc:
-                  print(f"WARNING: eyes reaction failed: {redact(str(exc))}. Continuing.")
-
-          def main():
-              if env("REPO") and env("REPO") != CANONICAL_REPO:
-                  die(f"ERROR: this workflow only runs for {CANONICAL_REPO}.")
-              mode = route()
-              acknowledge()
-              print(f"mode={mode}")
-              api_key = require_api_key()
-              persona = load_persona()
-              ctx = build_context(mode)
-              prompt = render_prompt(persona, ctx)
-              repo_entry = {"url": CANONICAL_URL, "startingRef": ctx["starting_ref"]}
-              if mode == "review-pr":
-                  if not ctx["pr_url"]:
-                      die("ERROR: review-pr mode has no pull request URL.")
-                  repo_entry["prUrl"] = ctx["pr_url"]
-              payload = {
-                  "prompt": {"text": prompt},
-                  "name": f"grok {mode} #{ctx['pr_number'] or ctx['issue_number'] or 'manual'}"[:100],
-                  "repos": [repo_entry],
-              }
-              if mode == "todo-issue" and ctx["issue_number"] and env("EVENT_NAME") == "issues":
-                  agent_id = bootstrap_agent_id(ctx["issue_number"])
-                  if agent_id:
-                      payload["agentId"] = agent_id
-              _, agent_url, should_comment = launch(payload, api_key)
-              number = ctx["pr_number"] if mode == "review-pr" else ctx["issue_number"]
-              if not number and ctx["pr_number"]:
-                  number = ctx["pr_number"]
-              if should_comment and number:
-                  comment_on(number, mode, agent_url)
-              elif not number:
-                  print("no issue or pull request number; skipped the confirmation comment")
-
-          main()
-          PY
+      - name: 失败或超时时打上 confused
+        if: failure() && steps.gate.outputs.run == 'true'
+        env:
+          CURSOR_API_KEY: ${{ secrets.CURSOR_API_KEY }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GROK_STATE_PATH: ${{ runner.temp }}/grok-state.json
+          PHASE: fail
+        run: python3 .github/scripts/cursor_grok_runner.py
