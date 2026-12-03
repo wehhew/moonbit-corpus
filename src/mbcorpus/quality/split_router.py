@@ -1,0 +1,1117 @@
+"""Disjoint repository-cluster router (`split_router`) isolating CPT/SFT from RLVR.
+
+Computes deterministic `repo_cluster_id` groups via Union-Find across:
+  1. Validated canonical repository URLs (keeping monorepos and mirrors together
+     while ignoring placeholder values such as `"none"` or `"N/A"`),
+  2. Nested module namespaces (`<author>/<root_mod>/*`), and
+  3. Datasketch MinHash LSH near-duplicate code similarity (`Jaccard >= threshold`,
+     keeping cross-author forks and vendored copies in the same split).
+
+Then enforces stage locks (`moonbitlang/core` & stdlib -> `cpt_only`, `CC-BY-SA-4.0`
+docs -> `cpt_cluster` docs-only), carves out a stratified 15%-20% (default 18%)
+`rl_exclusive_cluster` from test-rich `tier1_verified` permissive clusters, persists
+`data/manifests/cluster_routing.parquet` (Zstd), and asserts `set(cpt) & set(rl) == ∅`.
+"""
+
+from __future__ import annotations
+
+from collections import defaultdict
+from dataclasses import dataclass, field
+import hashlib
+import json
+from pathlib import Path
+import re
+from typing import Any, Literal, Mapping, Sequence
+
+from datasketch import MinHash, MinHashLSH
+import polars as pl
+import pyarrow as pa
+import pyarrow.parquet as pq
+import yaml
+
+from mbcorpus.ingest.github_repos import normalize_github_url
+from mbcorpus.io_utils import (
+    iter_project_files,
+    read_text_bom_safe,
+    write_text_lf_nobom,
+)
+from mbcorpus.quality.decontaminate import (
+    CandidateDecontamResult,
+    CandidateFileInput,
+    CandidatePackageInput,
+    HoldoutDecontamIndex,
+    decontaminate_candidates,
+    tokenize_moonbit_for_decontam,
+)
+
+DEFAULT_PIPELINE_CONFIG: Path = (
+    Path(__file__).resolve().parents[3] / "configs" / "pipeline.yaml"
+)
+DEFAULT_SOURCES_CONFIG: Path = (
+    Path(__file__).resolve().parents[3] / "configs" / "sources.yaml"
+)
+
+AssignedCluster = Literal["cpt_cluster", "rl_exclusive_cluster"]
+StageLockKind = Literal["cpt_only", "cpt_or_sft", "auto", "docs_cc_by_sa"]
+RlSubsplit = Literal["", "rl_train", "rl_val"]
+
+_FOUNDATION_CPT_ONLY_SLUGS: frozenset[str] = frozenset(
+    {
+        "moonbitlang/core",
+        "moonbitlang/async",
+        "moonbitlang/parser",
+        "moonbitlang/quickcheck",
+        "moonbitlang/lexer",
+        "moonbitlang/moon_config",
+        "moonbitlang/x",
+    }
+)
+
+_PLACEHOLDER_REPO_SEGMENTS: frozenset[str] = frozenset(
+    {
+        "",
+        "-",
+        "_",
+        "n",
+        "a",
+        "na",
+        "n-a",
+        "none",
+        "null",
+        "nil",
+        "todo",
+        "tbd",
+        "unknown",
+        "private",
+        "local",
+        "example",
+    }
+)
+
+_VALID_CANONICAL_REPO_URL_RE = re.compile(
+    r"^https?://([a-z0-9.-]+\.[a-z]{2,})/([^/\s]+)/([^/\s]+)$"
+)
+
+# Matches MoonBit 1.0 `TopTest` blocks including optional escaped-quote names and
+# optional test/bench parameter lists (`test "snap" (t : @test.T) {` or `test (b : @bench.T) {`).
+_TOP_TEST_DECL_RE = re.compile(
+    r'(?m)^[ \t]*(?:async[ \t]+)?test(?:[ \t]+"(?:\\.|[^"\\\n])*")?(?:[ \t]*\([^)\n]*\))?[ \t]*\{'
+)
+
+CLUSTER_ROUTING_ARROW_SCHEMA = pa.schema(
+    [
+        pa.field("candidate_id", pa.string(), nullable=False),
+        pa.field("source_type", pa.string(), nullable=False),
+        pa.field("module_or_repo", pa.string(), nullable=False),
+        pa.field("version_or_sha", pa.string(), nullable=False),
+        pa.field("normalized_repo_url", pa.string(), nullable=False),
+        pa.field("author", pa.string(), nullable=False),
+        pa.field("repo_cluster_id", pa.string(), nullable=False),
+        pa.field("cluster_member_count", pa.int32(), nullable=False),
+        pa.field("assigned_cluster", pa.string(), nullable=False),
+        pa.field("allowed_stages", pa.list_(pa.string()), nullable=False),
+        pa.field("rl_subsplit", pa.string(), nullable=False),
+        pa.field("license_status", pa.string(), nullable=False),
+        pa.field("spdx_license", pa.string(), nullable=False),
+        pa.field("stage_lock", pa.string(), nullable=False),
+        pa.field("quality_tier", pa.string(), nullable=False),
+        pa.field("impl_file_count", pa.int32(), nullable=False),
+        pa.field("test_file_count", pa.int32(), nullable=False),
+        pa.field("test_block_count", pa.int32(), nullable=False),
+        pa.field("routing_reason", pa.string(), nullable=False),
+    ]
+)
+
+
+@dataclass(frozen=True)
+class SplitRouterConfig:
+    """Configuration for `repo_cluster_id` clustering and CPT vs RLVR split routing."""
+
+    rl_exclusive_cluster_ratio: float = 0.18
+    rl_val_ratio_within_rl: float = 0.10
+    random_seed: int = 20261202
+    minhash_num_perm: int = 128
+    minhash_jaccard_threshold: float = 0.85
+    min_shingle_tokens: int = 5
+    min_test_blocks_for_rl: int = 2
+    min_impl_files_for_rl: int = 1
+    require_tier1_for_rl: bool = True
+    repo_stage_locks: Mapping[str, StageLockKind] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class RoutableCandidate:
+    """Clean candidate module/repo/docs unit ready for `repo_cluster_id` assignment."""
+
+    candidate_id: str
+    module_or_repo: str
+    source_type: Literal["mooncakes", "official_repo", "official_docs", "custom"] = "mooncakes"
+    version_or_sha: str = ""
+    repo_url: str = ""
+    author: str = ""
+    license_status: str = "permissive"
+    spdx_license: str = "Apache-2.0"
+    contaminated: bool = False
+    has_dangerous_hooks: bool = False
+    stage_lock: str = ""
+    quality_tier: str = "tier1_verified"
+    files: tuple[CandidateFileInput, ...] = ()
+    impl_file_count: int | None = None
+    test_file_count: int | None = None
+    test_block_count: int | None = None
+
+
+@dataclass(frozen=True)
+class ExcludedCandidateRecord:
+    """Audit record for an input candidate rejected before routing."""
+
+    candidate_id: str
+    module_or_repo: str
+    reason: str
+
+
+@dataclass(frozen=True)
+class RoutedCandidateRecord:
+    """Final locked routing assignment for a single clean candidate."""
+
+    candidate_id: str
+    source_type: str
+    module_or_repo: str
+    version_or_sha: str
+    normalized_repo_url: str
+    author: str
+    repo_cluster_id: str
+    cluster_member_count: int
+    assigned_cluster: AssignedCluster
+    allowed_stages: tuple[str, ...]
+    rl_subsplit: RlSubsplit
+    license_status: str
+    spdx_license: str
+    stage_lock: StageLockKind
+    quality_tier: str
+    impl_file_count: int
+    test_file_count: int
+    test_block_count: int
+    routing_reason: str
+
+    def to_row_dict(self) -> dict[str, Any]:
+        return {
+            "candidate_id": self.candidate_id,
+            "source_type": self.source_type,
+            "module_or_repo": self.module_or_repo,
+            "version_or_sha": self.version_or_sha,
+            "normalized_repo_url": self.normalized_repo_url,
+            "author": self.author,
+            "repo_cluster_id": self.repo_cluster_id,
+            "cluster_member_count": int(self.cluster_member_count),
+            "assigned_cluster": self.assigned_cluster,
+            "allowed_stages": list(self.allowed_stages),
+            "rl_subsplit": self.rl_subsplit,
+            "license_status": self.license_status,
+            "spdx_license": self.spdx_license,
+            "stage_lock": self.stage_lock,
+            "quality_tier": self.quality_tier,
+            "impl_file_count": int(self.impl_file_count),
+            "test_file_count": int(self.test_file_count),
+            "test_block_count": int(self.test_block_count),
+            "routing_reason": self.routing_reason,
+        }
+
+
+@dataclass(frozen=True)
+class RoutingResult:
+    """Complete output of `route_candidates`, including verified disjoint cluster sets."""
+
+    records: tuple[RoutedCandidateRecord, ...]
+    excluded: tuple[ExcludedCandidateRecord, ...]
+    cpt_cluster_ids: frozenset[str]
+    rl_cluster_ids: frozenset[str]
+    rl_train_cluster_ids: frozenset[str]
+    rl_val_cluster_ids: frozenset[str]
+    eligible_rl_cluster_count: int
+
+    def to_arrow_table(self) -> pa.Table:
+        if not self.records:
+            empty_cols = {
+                f.name: pa.array([], type=f.type) for f in CLUSTER_ROUTING_ARROW_SCHEMA
+            }
+            return pa.Table.from_pydict(empty_cols, schema=CLUSTER_ROUTING_ARROW_SCHEMA)
+        rows = [r.to_row_dict() for r in self.records]
+        return pa.Table.from_pylist(rows, schema=CLUSTER_ROUTING_ARROW_SCHEMA)
+
+    def to_polars(self) -> pl.DataFrame:
+        return pl.from_arrow(self.to_arrow_table())
+
+
+class _UnionFind:
+    def __init__(self, size: int) -> None:
+        self.parent = list(range(size))
+        self.rank = [0] * size
+
+    def find(self, x: int) -> int:
+        while self.parent[x] != x:
+            self.parent[x] = self.parent[self.parent[x]]
+            x = self.parent[x]
+        return x
+
+    def union(self, a: int, b: int) -> None:
+        ra, rb = self.find(a), self.find(b)
+        if ra == rb:
+            return
+        if self.rank[ra] < self.rank[rb]:
+            ra, rb = rb, ra
+        self.parent[rb] = ra
+        if self.rank[ra] == self.rank[rb]:
+            self.rank[ra] += 1
+
+
+def _normalize_slug(raw: str) -> str:
+    s = raw.strip().split("@", 1)[0].strip("/").lower()
+    if s.endswith(".git"):
+        s = s[:-4]
+    return s
+
+
+def _canonical_cluster_repo_url(raw_url: str) -> str:
+    """Normalize `raw_url` and accept ONLY valid `https://<host>/<owner>/<repo>` URLs
+    whose `<owner>` and `<repo>` are not placeholders (`"none"`, `"N/A"`, `"todo"`, etc.).
+    """
+    if not raw_url or not raw_url.strip():
+        return ""
+    if raw_url.strip().lower() in _PLACEHOLDER_REPO_SEGMENTS or raw_url.strip().lower() in ("n/a", "no/repo"):
+        return ""
+    norm = normalize_github_url(raw_url)
+    m = _VALID_CANONICAL_REPO_URL_RE.match(norm)
+    if not m:
+        return ""
+    host, owner, repo = m.group(1), m.group(2), m.group(3)
+    if host in ("example.com", "example.org", "localhost"):
+        return ""
+    if owner in _PLACEHOLDER_REPO_SEGMENTS or repo in _PLACEHOLDER_REPO_SEGMENTS:
+        return ""
+    return norm
+
+
+def _infer_author(module_or_repo: str, normalized_repo_url: str) -> str:
+    slug = _normalize_slug(module_or_repo)
+    if "/" in slug:
+        first = slug.split("/", 1)[0].strip()
+        if first:
+            return first
+    m = _VALID_CANONICAL_REPO_URL_RE.match(normalized_repo_url)
+    if m:
+        return m.group(2).strip().lower()
+    return slug or "unknown"
+
+
+def _root_module_prefix(module_or_repo: str, author: str) -> str:
+    """Normalize nested module paths (`author/mod/subpkg` -> `author/mod`) so monorepo
+    subpackages without repository URLs are grouped into the same cluster while distinct
+    packages by the same org (`moonbitlang/core` vs `moonbitlang/openseek`) stay separate.
+    """
+    slug = _normalize_slug(module_or_repo)
+    parts = [p for p in slug.split("/") if p]
+    if len(parts) >= 2:
+        return f"{parts[0]}/{parts[1]}"
+    if len(parts) == 1 and author and author != "unknown":
+        return f"{author.lower()}/{parts[0]}"
+    return ""
+
+
+def _is_test_mbt_path(rel_path: str) -> bool:
+    fname = rel_path.rsplit("/", 1)[-1].lower()
+    return fname.endswith(("_test.mbt", "_wbtest.mbt")) or fname in ("test.mbt", "tests.mbt")
+
+
+def _count_files_and_tests(files: Sequence[CandidateFileInput]) -> tuple[int, int, int]:
+    impl_files = 0
+    test_files = 0
+    test_blocks = 0
+    for f in files:
+        low = f.rel_path.lower()
+        if not low.endswith(".mbt"):
+            continue
+        blocks_in_file = len(_TOP_TEST_DECL_RE.findall(f.content))
+        test_blocks += blocks_in_file
+        if _is_test_mbt_path(low):
+            test_files += 1
+        else:
+            impl_files += 1
+    return impl_files, test_files, test_blocks
+
+
+def load_split_router_config(
+    pipeline_yaml: Path | None = None,
+    sources_yaml: Path | None = None,
+) -> SplitRouterConfig:
+    """Load `SplitRouterConfig` from `configs/pipeline.yaml` and `configs/sources.yaml`."""
+    p_path = pipeline_yaml or DEFAULT_PIPELINE_CONFIG
+    s_path = sources_yaml or DEFAULT_SOURCES_CONFIG
+
+    p_cfg: dict[str, Any] = {}
+    if p_path.is_file():
+        p_cfg = yaml.safe_load(read_text_bom_safe(p_path)) or {}
+
+    qf = p_cfg.get("quality_filters") or {}
+    sr = p_cfg.get("split_routing") or {}
+
+    rl_ratio = float(sr.get("rl_exclusive_cluster_ratio", 0.18))
+    rl_val_ratio = float(sr.get("rl_val_ratio_within_rl", 0.10))
+    seed = int(sr.get("random_seed", 20261202))
+    num_perm = int(qf.get("minhash_num_perm", 128))
+    jaccard_thresh = float(qf.get("minhash_jaccard_threshold", 0.85))
+
+    if not (0.0 < rl_ratio < 1.0):
+        raise ValueError(f"rl_exclusive_cluster_ratio must be in (0, 1), got {rl_ratio}")
+    if not (0.0 <= rl_val_ratio < 1.0):
+        raise ValueError(f"rl_val_ratio_within_rl must be in [0, 1), got {rl_val_ratio}")
+
+    locks: dict[str, StageLockKind] = {}
+    for slug in _FOUNDATION_CPT_ONLY_SLUGS:
+        locks[slug] = "cpt_only"
+        locks[f"https://github.com/{slug}"] = "cpt_only"
+
+    if s_path.is_file():
+        s_cfg = yaml.safe_load(read_text_bom_safe(s_path)) or {}
+        for entry in s_cfg.get("official_permissive_repos") or []:
+            if not isinstance(entry, Mapping):
+                continue
+            raw_lock = str(entry.get("stage_lock") or "auto").strip()
+            lock_val: StageLockKind = (
+                raw_lock if raw_lock in ("cpt_only", "cpt_or_sft", "auto") else "auto"  # type: ignore[assignment]
+            )
+            repo_slug = _normalize_slug(str(entry.get("repo") or ""))
+            norm_url = _canonical_cluster_repo_url(str(entry.get("url") or repo_slug))
+            if repo_slug:
+                locks[repo_slug] = lock_val
+            if norm_url:
+                locks[norm_url] = lock_val
+
+        docs_cfg = s_cfg.get("official_docs") or {}
+        if isinstance(docs_cfg, Mapping):
+            docs_repo = _normalize_slug(str(docs_cfg.get("repo") or ""))
+            docs_url = _canonical_cluster_repo_url(str(docs_cfg.get("url") or docs_repo))
+            if docs_repo:
+                locks[docs_repo] = "docs_cc_by_sa"
+            if docs_url:
+                locks[docs_url] = "docs_cc_by_sa"
+
+    return SplitRouterConfig(
+        rl_exclusive_cluster_ratio=rl_ratio,
+        rl_val_ratio_within_rl=rl_val_ratio,
+        random_seed=seed,
+        minhash_num_perm=num_perm,
+        minhash_jaccard_threshold=jaccard_thresh,
+        repo_stage_locks=locks,
+    )
+
+
+def _compute_candidate_minhash(
+    files: Sequence[CandidateFileInput],
+    *,
+    num_perm: int,
+    shingle_tokens: int,
+) -> MinHash | None:
+    """Compute a deterministic `datasketch.MinHash` signature over raw MoonBit token shingles."""
+    shingles: set[bytes] = set()
+    for f in sorted(files, key=lambda x: x.rel_path):
+        if not f.rel_path.lower().endswith(".mbt"):
+            continue
+        toks = tokenize_moonbit_for_decontam(f.content)
+        values = [f"{t.kind}:{t.value}" for t in toks]
+        if len(values) < shingle_tokens:
+            continue
+        for idx in range(len(values) - shingle_tokens + 1):
+            shingle_str = " ".join(values[idx : idx + shingle_tokens])
+            shingles.add(shingle_str.encode("utf-8"))
+
+    if not shingles:
+        return None
+
+    mh = MinHash(num_perm=num_perm, seed=1)
+    for sh in sorted(shingles):
+        mh.update(sh)
+    return mh
+
+
+def _resolve_candidate_stage_lock(
+    cand: RoutableCandidate,
+    norm_url: str,
+    root_prefix: str,
+    cfg: SplitRouterConfig,
+) -> StageLockKind:
+    if cand.license_status == "share_alike" or cand.source_type == "official_docs":
+        return "docs_cc_by_sa"
+
+    explicit = cand.stage_lock.strip()
+    if explicit in ("cpt_only", "cpt_or_sft", "auto", "docs_cc_by_sa"):
+        return explicit  # type: ignore[return-value]
+
+    slug = _normalize_slug(cand.module_or_repo)
+    for key in (slug, root_prefix, norm_url):
+        if key and key in cfg.repo_stage_locks:
+            return cfg.repo_stage_locks[key]
+
+    return "auto"
+
+
+def _merge_cluster_stage_locks(locks: Sequence[StageLockKind]) -> StageLockKind:
+    """Most restrictive lock wins across a connected cluster."""
+    lock_set = set(locks)
+    if "docs_cc_by_sa" in lock_set:
+        return "docs_cc_by_sa"
+    if "cpt_only" in lock_set:
+        return "cpt_only"
+    if "cpt_or_sft" in lock_set:
+        return "cpt_or_sft"
+    return "auto"
+
+
+def _deterministic_hash_key(seed: int, namespace: str, key: str) -> str:
+    payload = f"{seed}:{namespace}:{key}".encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
+
+
+def _apportion_strata_counts(
+    strata_sizes: Mapping[int, int],
+    target_total: int,
+) -> dict[int, int]:
+    """Deterministically allocate `target_total` selections across strata via Hamilton's
+    largest-remainder method, bounded by each stratum's size.
+    """
+    total_pool = sum(strata_sizes.values())
+    if total_pool <= 0 or target_total <= 0:
+        return {k: 0 for k in strata_sizes}
+    if target_total >= total_pool:
+        return dict(strata_sizes)
+
+    quotas: dict[int, float] = {
+        k: (size * target_total) / total_pool for k, size in strata_sizes.items()
+    }
+    floors: dict[int, int] = {k: min(strata_sizes[k], int(quotas[k])) for k in strata_sizes}
+    remaining = target_total - sum(floors.values())
+
+    remainders = sorted(
+        strata_sizes.keys(),
+        key=lambda k: (-(quotas[k] - floors[k]), k),
+    )
+    for k in remainders:
+        if remaining <= 0:
+            break
+        if floors[k] < strata_sizes[k]:
+            floors[k] += 1
+            remaining -= 1
+
+    return floors
+
+
+def verify_cluster_isolation(routing: RoutingResult | pa.Table | pl.DataFrame | Path) -> dict[str, Any]:
+    """Assert zero `repo_cluster_id` overlap between `cpt`/`sft` and `rl`, and verify all
+    stage-lock and license boundaries. Raises `AssertionError` on any violation.
+    """
+    if isinstance(routing, Path):
+        df = pl.read_parquet(routing)
+    elif isinstance(routing, RoutingResult):
+        df = routing.to_polars()
+    elif isinstance(routing, pa.Table):
+        df = pl.from_arrow(routing)
+    elif isinstance(routing, pl.DataFrame):
+        df = routing
+    else:
+        raise TypeError(f"Unsupported routing input type: {type(routing)!r}")
+
+    rows = df.to_dicts()
+    seen_candidate_ids: set[str] = set()
+    cluster_to_assigned: dict[str, str] = {}
+    cpt_clusters: set[str] = set()
+    sft_clusters: set[str] = set()
+    rl_clusters: set[str] = set()
+    rl_train_clusters: set[str] = set()
+    rl_val_clusters: set[str] = set()
+
+    for row in rows:
+        cid = str(row["candidate_id"])
+        if cid in seen_candidate_ids:
+            raise AssertionError(f"Duplicate candidate_id in cluster_routing: {cid}")
+        seen_candidate_ids.add(cid)
+
+        cluster_id = str(row["repo_cluster_id"])
+        assigned = str(row["assigned_cluster"])
+        stages = list(row["allowed_stages"])
+        subsplit = str(row["rl_subsplit"])
+        lic = str(row["license_status"])
+        lock = str(row["stage_lock"])
+
+        if lic not in ("permissive", "share_alike"):
+            raise AssertionError(
+                f"Ineligible license_status={lic!r} found in cluster_routing for candidate {cid}"
+            )
+        if not stages:
+            raise AssertionError(f"Candidate {cid} has empty allowed_stages")
+
+        prev_assigned = cluster_to_assigned.get(cluster_id)
+        if prev_assigned is not None and prev_assigned != assigned:
+            raise AssertionError(
+                f"Split-brain cluster {cluster_id}: assigned to both {prev_assigned} and {assigned}"
+            )
+        cluster_to_assigned[cluster_id] = assigned
+
+        if assigned == "cpt_cluster":
+            cpt_clusters.add(cluster_id)
+            if "rl" in stages:
+                raise AssertionError(f"cpt_cluster candidate {cid} must not allow 'rl' stage")
+            if subsplit != "":
+                raise AssertionError(f"cpt_cluster candidate {cid} must have empty rl_subsplit")
+            if "sft" in stages:
+                sft_clusters.add(cluster_id)
+        elif assigned == "rl_exclusive_cluster":
+            rl_clusters.add(cluster_id)
+            if stages != ["rl"]:
+                raise AssertionError(
+                    f"rl_exclusive_cluster candidate {cid} must have allowed_stages == ['rl'], got {stages}"
+                )
+            if lic != "permissive":
+                raise AssertionError(
+                    f"rl_exclusive_cluster candidate {cid} must be permissive, got {lic}"
+                )
+            if lock in ("cpt_only", "cpt_or_sft", "docs_cc_by_sa"):
+                raise AssertionError(
+                    f"Locked candidate {cid} (stage_lock={lock}) leaked into rl_exclusive_cluster"
+                )
+            if subsplit == "rl_train":
+                rl_train_clusters.add(cluster_id)
+            elif subsplit == "rl_val":
+                rl_val_clusters.add(cluster_id)
+            else:
+                raise AssertionError(
+                    f"rl_exclusive_cluster candidate {cid} has invalid rl_subsplit={subsplit!r}"
+                )
+        else:
+            raise AssertionError(f"Unknown assigned_cluster={assigned!r} for candidate {cid}")
+
+        if lic == "share_alike" and ("sft" in stages or "rl" in stages):
+            raise AssertionError(
+                f"share_alike candidate {cid} leaked into permissive-only stages: {stages}"
+            )
+        if lock in ("cpt_only", "docs_cc_by_sa") and stages != ["cpt"]:
+            raise AssertionError(
+                f"{lock} candidate {cid} must have allowed_stages == ['cpt'], got {stages}"
+            )
+
+    cpt_rl_overlap = cpt_clusters & rl_clusters
+    if cpt_rl_overlap:
+        raise AssertionError(f"CPT and RL cluster sets are NOT disjoint! Overlap: {sorted(cpt_rl_overlap)}")
+
+    sft_rl_overlap = sft_clusters & rl_clusters
+    if sft_rl_overlap:
+        raise AssertionError(f"SFT and RL cluster sets are NOT disjoint! Overlap: {sorted(sft_rl_overlap)}")
+
+    train_val_overlap = rl_train_clusters & rl_val_clusters
+    if train_val_overlap:
+        raise AssertionError(
+            f"rl_train and rl_val cluster sets are NOT disjoint! Overlap: {sorted(train_val_overlap)}"
+        )
+
+    return {
+        "total_routed_candidates": len(rows),
+        "total_clusters": len(cluster_to_assigned),
+        "cpt_cluster_count": len(cpt_clusters),
+        "sft_cluster_count": len(sft_clusters),
+        "rl_exclusive_cluster_count": len(rl_clusters),
+        "rl_train_cluster_count": len(rl_train_clusters),
+        "rl_val_cluster_count": len(rl_val_clusters),
+        "cpt_rl_intersection_count": len(cpt_rl_overlap),
+        "sft_rl_intersection_count": len(sft_rl_overlap),
+        "rl_train_val_intersection_count": len(train_val_overlap),
+    }
+
+
+def _write_routing_summary_json(
+    summary_json_path: Path,
+    stats: Mapping[str, Any],
+    *,
+    total_eligible: int,
+    selected_rl_count: int,
+    cfg: SplitRouterConfig,
+    excluded: Sequence[ExcludedCandidateRecord],
+) -> None:
+    summary_payload = {
+        **stats,
+        "eligible_rl_cluster_count": total_eligible,
+        "configured_rl_ratio": cfg.rl_exclusive_cluster_ratio,
+        "actual_rl_ratio_of_eligible": (
+            round(selected_rl_count / total_eligible, 4) if total_eligible else 0.0
+        ),
+        "random_seed": cfg.random_seed,
+        "excluded_count": len(excluded),
+        "excluded": [
+            {
+                "candidate_id": e.candidate_id,
+                "module_or_repo": e.module_or_repo,
+                "reason": e.reason,
+            }
+            for e in excluded
+        ],
+    }
+    write_text_lf_nobom(
+        summary_json_path,
+        json.dumps(summary_payload, ensure_ascii=False, indent=2) + "\n",
+    )
+
+
+def route_candidates(
+    candidates: Sequence[RoutableCandidate],
+    *,
+    config: SplitRouterConfig | None = None,
+    strict_require_clean_inputs: bool = False,
+    parquet_output_path: Path | None = None,
+    summary_json_path: Path | None = None,
+) -> RoutingResult:
+    """Cluster clean candidates by `repo_cluster_id` and route into disjoint `cpt_cluster`
+    and `rl_exclusive_cluster` sets.
+    """
+    cfg = config or load_split_router_config()
+
+    clean_cands: list[RoutableCandidate] = []
+    excluded: list[ExcludedCandidateRecord] = []
+    seen_ids: set[str] = set()
+
+    for cand in sorted(candidates, key=lambda c: c.candidate_id):
+        if cand.candidate_id in seen_ids:
+            raise ValueError(f"Duplicate candidate_id supplied to route_candidates: {cand.candidate_id}")
+        seen_ids.add(cand.candidate_id)
+
+        reject_reason = ""
+        if cand.contaminated:
+            reject_reason = "contaminated_holdout"
+        elif cand.has_dangerous_hooks:
+            reject_reason = "quarantined_build_script"
+        elif cand.license_status not in ("permissive", "share_alike"):
+            reject_reason = f"ineligible_license:{cand.license_status}"
+
+        if reject_reason:
+            if strict_require_clean_inputs:
+                raise ValueError(
+                    f"Candidate '{cand.candidate_id}' failed pre-routing safety check: {reject_reason}"
+                )
+            excluded.append(
+                ExcludedCandidateRecord(
+                    candidate_id=cand.candidate_id,
+                    module_or_repo=cand.module_or_repo,
+                    reason=reject_reason,
+                )
+            )
+            continue
+
+        clean_cands.append(cand)
+
+    n = len(clean_cands)
+    if n == 0:
+        empty_res = RoutingResult(
+            records=(),
+            excluded=tuple(excluded),
+            cpt_cluster_ids=frozenset(),
+            rl_cluster_ids=frozenset(),
+            rl_train_cluster_ids=frozenset(),
+            rl_val_cluster_ids=frozenset(),
+            eligible_rl_cluster_count=0,
+        )
+        empty_stats = verify_cluster_isolation(empty_res)
+        if parquet_output_path is not None:
+            write_cluster_routing_parquet(empty_res, parquet_output_path)
+        if summary_json_path is not None:
+            _write_routing_summary_json(
+                summary_json_path,
+                empty_stats,
+                total_eligible=0,
+                selected_rl_count=0,
+                cfg=cfg,
+                excluded=excluded,
+            )
+        return empty_res
+
+    uf = _UnionFind(n)
+    norm_urls: list[str] = []
+    authors: list[str] = []
+    root_prefixes: list[str] = []
+    stage_locks: list[StageLockKind] = []
+    file_counts: list[tuple[int, int, int]] = []
+
+    url_to_first_idx: dict[str, int] = {}
+    prefix_to_first_idx: dict[str, int] = {}
+
+    for idx, cand in enumerate(clean_cands):
+        n_url = _canonical_cluster_repo_url(cand.repo_url)
+        author = cand.author.strip().lower() or _infer_author(cand.module_or_repo, n_url)
+        r_prefix = _root_module_prefix(cand.module_or_repo, author)
+        s_lock = _resolve_candidate_stage_lock(cand, n_url, r_prefix, cfg)
+
+        auto_impl, auto_test_f, auto_test_b = _count_files_and_tests(cand.files)
+        impl_c = cand.impl_file_count if cand.impl_file_count is not None else auto_impl
+        test_fc = cand.test_file_count if cand.test_file_count is not None else auto_test_f
+        test_bc = cand.test_block_count if cand.test_block_count is not None else auto_test_b
+
+        norm_urls.append(n_url)
+        authors.append(author)
+        root_prefixes.append(r_prefix)
+        stage_locks.append(s_lock)
+        file_counts.append((impl_c, test_fc, test_bc))
+
+        # Union Signal 1: Same validated canonical repository URL
+        if n_url:
+            prev_u = url_to_first_idx.get(n_url)
+            if prev_u is not None:
+                uf.union(prev_u, idx)
+            else:
+                url_to_first_idx[n_url] = idx
+
+        # Union Signal 2: Same `<author>/<root_module>` namespace prefix
+        if r_prefix:
+            prev_p = prefix_to_first_idx.get(r_prefix)
+            if prev_p is not None:
+                uf.union(prev_p, idx)
+            else:
+                prefix_to_first_idx[r_prefix] = idx
+
+    # Union Signal 3: Datasketch MinHash LSH near-duplicate / fork clustering across code files
+    minhashes: dict[int, MinHash] = {}
+    lsh = MinHashLSH(
+        threshold=cfg.minhash_jaccard_threshold,
+        num_perm=cfg.minhash_num_perm,
+    )
+    for idx, cand in enumerate(clean_cands):
+        mh = _compute_candidate_minhash(
+            cand.files,
+            num_perm=cfg.minhash_num_perm,
+            shingle_tokens=cfg.min_shingle_tokens,
+        )
+        if mh is not None:
+            minhashes[idx] = mh
+            lsh.insert(str(idx), mh)
+
+    for idx, mh in minhashes.items():
+        for nk in lsh.query(mh):
+            other_idx = int(nk)
+            if other_idx <= idx:
+                continue
+            if mh.jaccard(minhashes[other_idx]) >= cfg.minhash_jaccard_threshold:
+                uf.union(idx, other_idx)
+
+    # Group connected components and compute collision-free deterministic `repo_cluster_id`s
+    comp_members: dict[int, list[int]] = defaultdict(list)
+    for idx in range(n):
+        comp_members[uf.find(idx)].append(idx)
+
+    cluster_id_to_indices: dict[str, list[int]] = {}
+    for member_indices in sorted(comp_members.values(), key=lambda inds: clean_cands[inds[0]].candidate_id):
+        anchor_urls = sorted({norm_urls[i] for i in member_indices if norm_urls[i]})
+        anchor_mods = sorted(
+            {
+                f"{authors[i]}:{_normalize_slug(clean_cands[i].module_or_repo) or clean_cands[i].candidate_id}"
+                for i in member_indices
+            }
+        )
+        anchor_basis = "\n".join(anchor_urls if anchor_urls else anchor_mods)
+        full_hex = hashlib.sha256(anchor_basis.encode("utf-8")).hexdigest()
+        cid = f"cluster_{full_hex[:12]}"
+        suffix_idx = 1
+        while cid in cluster_id_to_indices:
+            cid = f"cluster_{full_hex[:12]}_{suffix_idx}"
+            suffix_idx += 1
+        cluster_id_to_indices[cid] = sorted(member_indices)
+
+    # Determine cluster-level stage locks and RL eligibility
+    cluster_effective_lock: dict[str, StageLockKind] = {}
+    eligible_strata: dict[int, list[str]] = {0: [], 1: [], 2: []}
+    cluster_ineligible_reason: dict[str, str] = {}
+
+    for cid in sorted(cluster_id_to_indices.keys()):
+        idxs = cluster_id_to_indices[cid]
+        eff_lock = _merge_cluster_stage_locks([stage_locks[i] for i in idxs])
+        cluster_effective_lock[cid] = eff_lock
+
+        if eff_lock == "docs_cc_by_sa":
+            cluster_ineligible_reason[cid] = "share_alike_docs_cpt_only"
+            continue
+        if eff_lock in ("cpt_only", "cpt_or_sft"):
+            cluster_ineligible_reason[cid] = f"stage_lock:{eff_lock}"
+            continue
+        if any(clean_cands[i].license_status != "permissive" for i in idxs):
+            cluster_ineligible_reason[cid] = "non_permissive_cluster_member"
+            continue
+        if cfg.require_tier1_for_rl and not any(
+            clean_cands[i].quality_tier == "tier1_verified" for i in idxs
+        ):
+            cluster_ineligible_reason[cid] = "requires_tier1_verified_for_rl"
+            continue
+
+        total_impl = sum(file_counts[i][0] for i in idxs)
+        total_test_blocks = sum(file_counts[i][2] for i in idxs)
+
+        if total_impl < cfg.min_impl_files_for_rl:
+            cluster_ineligible_reason[cid] = "insufficient_impl_files_for_rl"
+            continue
+        if total_test_blocks < cfg.min_test_blocks_for_rl:
+            cluster_ineligible_reason[cid] = "insufficient_tests_for_rl"
+            continue
+
+        if total_test_blocks < 5:
+            stratum = 0
+        elif total_test_blocks < 15:
+            stratum = 1
+        else:
+            stratum = 2
+        eligible_strata[stratum].append(cid)
+
+    for s_key in eligible_strata:
+        eligible_strata[s_key].sort(
+            key=lambda c: _deterministic_hash_key(cfg.random_seed, "rl_select", c)
+        )
+
+    total_eligible = sum(len(v) for v in eligible_strata.values())
+    total_clusters = len(cluster_id_to_indices)
+    non_eligible_cpt_count = total_clusters - total_eligible
+
+    if total_eligible == 0:
+        target_rl_count = 0
+    else:
+        raw_target = round(cfg.rl_exclusive_cluster_ratio * total_eligible)
+        if total_eligible >= 2 and raw_target == 0:
+            raw_target = 1
+        # Never starve `cpt_cluster` to 0 clusters when every cluster in the input pool is RL-eligible
+        if non_eligible_cpt_count == 0 and total_eligible >= 1:
+            raw_target = min(raw_target, total_eligible - 1)
+        target_rl_count = max(0, min(total_eligible, raw_target))
+
+    strata_quotas = _apportion_strata_counts(
+        {s: len(v) for s, v in eligible_strata.items()},
+        target_rl_count,
+    )
+
+    selected_rl_clusters: set[str] = set()
+    for s_key, take_n in strata_quotas.items():
+        selected_rl_clusters.update(eligible_strata[s_key][:take_n])
+
+    sorted_rl_for_val = sorted(
+        selected_rl_clusters,
+        key=lambda c: _deterministic_hash_key(cfg.random_seed, "rl_val", c),
+    )
+    n_rl = len(sorted_rl_for_val)
+    if n_rl >= 2 and cfg.rl_val_ratio_within_rl > 0.0:
+        n_val = max(1, round(cfg.rl_val_ratio_within_rl * n_rl))
+        n_val = min(n_val, n_rl - 1)
+    else:
+        n_val = 0
+
+    rl_val_set = set(sorted_rl_for_val[:n_val])
+    rl_train_set = set(sorted_rl_for_val[n_val:])
+
+    records: list[RoutedCandidateRecord] = []
+    cpt_cluster_set: set[str] = set()
+
+    for cid in sorted(cluster_id_to_indices.keys()):
+        idxs = cluster_id_to_indices[cid]
+        member_count = len(idxs)
+        eff_lock = cluster_effective_lock[cid]
+        is_rl = cid in selected_rl_clusters
+
+        if is_rl:
+            assigned: AssignedCluster = "rl_exclusive_cluster"
+            subsplit: RlSubsplit = "rl_val" if cid in rl_val_set else "rl_train"
+            reason = f"stratified_rl_exclusive_{subsplit}"
+        else:
+            assigned = "cpt_cluster"
+            cpt_cluster_set.add(cid)
+            subsplit = ""
+            reason = cluster_ineligible_reason.get(cid, "cpt_sft_permissive_pool")
+
+        for i in idxs:
+            cand = clean_cands[i]
+            impl_c, test_fc, test_bc = file_counts[i]
+            if is_rl:
+                allowed = ("rl",)
+            elif eff_lock in ("cpt_only", "docs_cc_by_sa") or cand.license_status == "share_alike":
+                allowed = ("cpt",)
+            else:
+                allowed = ("cpt", "sft")
+
+            records.append(
+                RoutedCandidateRecord(
+                    candidate_id=cand.candidate_id,
+                    source_type=cand.source_type,
+                    module_or_repo=cand.module_or_repo,
+                    version_or_sha=cand.version_or_sha,
+                    normalized_repo_url=norm_urls[i],
+                    author=authors[i],
+                    repo_cluster_id=cid,
+                    cluster_member_count=member_count,
+                    assigned_cluster=assigned,
+                    allowed_stages=allowed,
+                    rl_subsplit=subsplit,
+                    license_status=cand.license_status,
+                    spdx_license=cand.spdx_license,
+                    stage_lock=eff_lock,
+                    quality_tier=cand.quality_tier,
+                    impl_file_count=impl_c,
+                    test_file_count=test_fc,
+                    test_block_count=test_bc,
+                    routing_reason=reason,
+                )
+            )
+
+    records.sort(key=lambda r: r.candidate_id)
+
+    result = RoutingResult(
+        records=tuple(records),
+        excluded=tuple(excluded),
+        cpt_cluster_ids=frozenset(cpt_cluster_set),
+        rl_cluster_ids=frozenset(selected_rl_clusters),
+        rl_train_cluster_ids=frozenset(rl_train_set),
+        rl_val_cluster_ids=frozenset(rl_val_set),
+        eligible_rl_cluster_count=total_eligible,
+    )
+
+    stats = verify_cluster_isolation(result)
+
+    if parquet_output_path is not None:
+        write_cluster_routing_parquet(result, parquet_output_path)
+
+    if summary_json_path is not None:
+        _write_routing_summary_json(
+            summary_json_path,
+            stats,
+            total_eligible=total_eligible,
+            selected_rl_count=len(selected_rl_clusters),
+            cfg=cfg,
+            excluded=excluded,
+        )
+
+    return result
+
+
+def write_cluster_routing_parquet(result: RoutingResult, output_path: Path) -> Path:
+    """Persist `RoutingResult` as a Zstd-compressed Parquet file and re-verify on disk."""
+    out = output_path.resolve()
+    out.parent.mkdir(parents=True, exist_ok=True)
+    table = result.to_arrow_table()
+    pq.write_table(table, out, compression="zstd")
+    verify_cluster_isolation(out)
+    return out
+
+
+def build_routable_candidate_from_dir(
+    root_dir: Path,
+    *,
+    candidate_id: str,
+    module_or_repo: str,
+    source_type: Literal["mooncakes", "official_repo", "official_docs", "custom"] = "mooncakes",
+    version_or_sha: str = "",
+    repo_url: str = "",
+    author: str = "",
+    license_status: str = "permissive",
+    spdx_license: str = "Apache-2.0",
+    contaminated: bool = False,
+    has_dangerous_hooks: bool = False,
+    stage_lock: str = "",
+    quality_tier: str = "tier1_verified",
+) -> RoutableCandidate:
+    """Construct a `RoutableCandidate` by scanning `.mbt`, `.mbti`, and `.md` files in `root_dir`."""
+    base = root_dir.resolve()
+    files: list[CandidateFileInput] = []
+    for fpath in iter_project_files(base, suffixes=(".mbt", ".mbti", ".md")):
+        rel = fpath.relative_to(base).as_posix()
+        files.append(CandidateFileInput(rel_path=rel, content=read_text_bom_safe(fpath)))
+    return RoutableCandidate(
+        candidate_id=candidate_id,
+        module_or_repo=module_or_repo,
+        source_type=source_type,
+        version_or_sha=version_or_sha,
+        repo_url=repo_url,
+        author=author,
+        license_status=license_status,
+        spdx_license=spdx_license,
+        contaminated=contaminated,
+        has_dangerous_hooks=has_dangerous_hooks,
+        stage_lock=stage_lock,
+        quality_tier=quality_tier,
+        files=tuple(files),
+    )
+
+
+def decontaminate_and_route(
+    candidates: Sequence[RoutableCandidate],
+    decontam_index: HoldoutDecontamIndex,
+    *,
+    router_config: SplitRouterConfig | None = None,
+    quarantine_whole_package_on_file_hit: bool = False,
+    parquet_output_path: Path | None = None,
+    decontam_report_path: Path | None = None,
+    routing_summary_path: Path | None = None,
+) -> tuple[list[CandidateDecontamResult], RoutingResult]:
+    """End-to-end Stage 2B sync gate: run three-layer holdout decontamination across all
+    candidates, physically strip contaminated files (quarantining packages with package-level
+    blocklist hits, zero surviving files, or gutted code packages with zero surviving `.mbt`
+    files), and lock disjoint `cpt_cluster` vs `rl_exclusive_cluster` assignments into
+    `cluster_routing.parquet`.
+    """
+    pkg_inputs = [
+        CandidatePackageInput(
+            candidate_id=c.candidate_id,
+            module_name=c.module_or_repo,
+            repo_url=c.repo_url or (c.module_or_repo if c.source_type in ("official_repo", "official_docs") else ""),
+            files=c.files,
+        )
+        for c in candidates
+    ]
+
+    decontam_results = decontaminate_candidates(
+        pkg_inputs,
+        decontam_index,
+        quarantine_whole_package_on_file_hit=quarantine_whole_package_on_file_hit,
+        report_path=decontam_report_path,
+    )
+
+    sanitized: list[RoutableCandidate] = []
+    for orig, dres in zip(candidates, decontam_results):
+        had_mbt = any(f.rel_path.lower().endswith(".mbt") for f in orig.files)
+        surviving_mbt = any(f.rel_path.lower().endswith(".mbt") for f in dres.clean_files)
+        has_pkg_level_hit = any(not h.candidate_rel_path for h in dres.hits)
+
+        pkg_blocked = orig.contaminated or (
+            dres.contaminated
+            and (
+                quarantine_whole_package_on_file_hit
+                or has_pkg_level_hit
+                or len(dres.clean_files) == 0
+                or (had_mbt and not surviving_mbt)
+            )
+        )
+        files_changed = len(dres.clean_files) != len(orig.files)
+        sanitized.append(
+            RoutableCandidate(
+                candidate_id=orig.candidate_id,
+                module_or_repo=orig.module_or_repo,
+                source_type=orig.source_type,
+                version_or_sha=orig.version_or_sha,
+                repo_url=orig.repo_url,
+                author=orig.author,
+                license_status=orig.license_status,
+                spdx_license=orig.spdx_license,
+                contaminated=pkg_blocked,
+                has_dangerous_hooks=orig.has_dangerous_hooks,
+                stage_lock=orig.stage_lock,
+                quality_tier=orig.quality_tier,
+                files=dres.clean_files,
+                impl_file_count=None if files_changed else orig.impl_file_count,
+                test_file_count=None if files_changed else orig.test_file_count,
+                test_block_count=None if files_changed else orig.test_block_count,
+            )
+        )
+
+    routing_res = route_candidates(
+        sanitized,
+        config=router_config,
+        parquet_output_path=parquet_output_path,
+        summary_json_path=routing_summary_path,
+    )
+    return decontam_results, routing_res
