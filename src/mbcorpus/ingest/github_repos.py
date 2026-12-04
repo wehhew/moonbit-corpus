@@ -6,6 +6,7 @@ from dataclasses import asdict, dataclass
 import json
 from pathlib import Path
 import re
+import time
 from typing import Any, Callable, Iterable, Mapping, Sequence
 from urllib.parse import urlparse
 
@@ -523,19 +524,29 @@ def _default_gh_api_runner(endpoint: str, paginate: bool = False) -> Any:
     if paginate:
         cmd.extend(["--paginate", "--slurp"])
     cmd.append(endpoint)
-    res = run_bounded_subprocess(cmd, timeout_sec=90.0, scrub_sensitive_env=False)
-    if res.returncode != 0:
-        raise RuntimeError(f"gh api failed for {endpoint!r} (rc={res.returncode}): {res.stderr.strip()}")
-    parsed = json.loads(res.stdout)
-    if paginate and isinstance(parsed, list):
-        flattened: list[Any] = []
-        for page in parsed:
-            if isinstance(page, list):
-                flattened.extend(page)
-            elif isinstance(page, dict):
-                flattened.append(page)
-        return flattened
-    return parsed
+    last_err = ""
+    for attempt in range(3):
+        res = run_bounded_subprocess(
+            cmd,
+            timeout_sec=120.0,
+            max_output_bytes=16 * 1024 * 1024,
+            scrub_sensitive_env=False,
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            parsed = json.loads(res.stdout)
+            if paginate and isinstance(parsed, list):
+                flattened: list[Any] = []
+                for page in parsed:
+                    if isinstance(page, list):
+                        flattened.extend(page)
+                    elif isinstance(page, dict):
+                        flattened.append(page)
+                return flattened
+            return parsed
+        last_err = f"rc={res.returncode}: {res.stderr.strip()}"
+        if attempt < 2:
+            time.sleep(1.5 * (attempt + 1))
+    raise RuntimeError(f"gh api failed for {endpoint!r} ({last_err})")
 
 
 def _spec_from_github_repo_payload(
@@ -653,7 +664,12 @@ def discover_community_github_repos(
             "search/repositories"
             f"?q=language:MoonBit+fork:false+archived:false&sort=stars&order=desc&per_page=100&page={page}"
         )
-        payload = runner(endpoint, False)
+        try:
+            payload = runner(endpoint, False)
+        except Exception:
+            if discovered:
+                break
+            raise
         items = payload.get("items") if isinstance(payload, Mapping) else None
         if not isinstance(items, list) or not items:
             break

@@ -406,7 +406,10 @@ def _clone_or_reuse_repo(
 def _safe_extract_zip(zip_path: Path, dest_dir: Path) -> int:
     marker = dest_dir / ".mbcorpus_unpacked_ok"
     if marker.is_file():
-        return sum(1 for _ in dest_dir.rglob("*") if _.is_file())
+        try:
+            return int(marker.read_text(encoding="utf-8").strip())
+        except Exception:
+            return 1
     if dest_dir.exists():
         force_rmtree(dest_dir)
     dest_dir.mkdir(parents=True, exist_ok=True)
@@ -985,10 +988,10 @@ def run_full_harvest(args: argparse.Namespace) -> dict[str, Any]:
         )
         docs_res = build_moonbit_docs_corpus(
             Path(docs_rec.local_dir),
-            pool=docs_pool,
-            bridge=main_bridge,
+            main_bridge,
+            sandbox_pool=docs_pool,
         )
-        for d in docs_res.cc_by_sa_docs:
+        for d in docs_res.accepted_prose_docs:
             verified_docs_list.append(
                 {
                     "rel_path": d.rel_path,
