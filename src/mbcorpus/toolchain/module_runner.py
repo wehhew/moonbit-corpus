@@ -40,7 +40,12 @@ class ModuleWorkspaceRunner:
         self.timeout_sec = timeout_sec
         self.memory_limit_mb = memory_limit_mb
 
-    def inspect_security_and_metadata(self, module_dir: Path) -> tuple[bool, list[str], dict[str, Any]]:
+    def inspect_security_and_metadata(
+        self,
+        module_dir: Path,
+        *,
+        normalize_sources: bool = True,
+    ) -> tuple[bool, list[str], dict[str, Any]]:
         """Statically scan `moon.mod(.json)` and all `moon.pkg(.json)` BEFORE running `moon`."""
         mod_dir = module_dir.resolve()
         reasons: list[str] = []
@@ -98,8 +103,9 @@ class ModuleWorkspaceRunner:
                     reasons.append(f"{payload.get('filename')}: {dr}")
 
         # Normalize BOM/CRLF on all `.mbt` / `.mbti` files so Windows `moonc` never hits BOM lex error
-        for src_file in iter_project_files(mod_dir, suffixes=(".mbt", ".mbti")):
-            normalize_file_in_place(src_file)
+        if normalize_sources:
+            for src_file in iter_project_files(mod_dir, suffixes=(".mbt", ".mbti")):
+                normalize_file_in_place(src_file)
 
         return (len(reasons) > 0), reasons, mod_report
 

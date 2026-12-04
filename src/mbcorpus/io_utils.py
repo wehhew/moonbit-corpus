@@ -72,8 +72,18 @@ def write_text_lf_nobom(path: Path, content: str) -> None:
 
 
 def normalize_file_in_place(path: Path) -> str:
-    """Strip UTF-8 BOM and normalize line endings to LF in place; returns normalized text."""
-    text = read_text_bom_safe(path)
+    """Strip UTF-8 BOM and normalize line endings to LF in place; returns normalized text.
+
+    Avoids redundant temp-file rewrites when the file is already clean UTF-8 without BOM or CR.
+    """
+    raw = path.read_bytes()
+    has_bom = raw.startswith(b"\xef\xbb\xbf")
+    has_cr = b"\r" in raw
+    if not has_bom and not has_cr:
+        return raw.decode("utf-8", errors="replace")
+    if has_bom:
+        raw = raw[3:]
+    text = raw.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
     write_text_lf_nobom(path, text)
     return text
 

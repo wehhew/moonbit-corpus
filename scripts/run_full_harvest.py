@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter, deque
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, ThreadPoolExecutor, as_completed, wait
 import gc
 import json
 import os
@@ -98,6 +98,7 @@ from mbcorpus.quality.audit_report import (  # noqa: E402
 )
 from mbcorpus.quality.decontaminate import (  # noqa: E402
     CandidateFileInput,
+    CandidatePackageInput,
     HoldoutDecontamIndex,
     load_decontam_policy,
 )
@@ -109,8 +110,10 @@ from mbcorpus.quality.license_gate import (  # noqa: E402
 )
 from mbcorpus.quality.split_router import (  # noqa: E402
     RoutableCandidate,
-    decontaminate_and_route,
+    SplitRouterConfig,
     load_split_router_config,
+    precompute_routing_features,
+    route_candidates,
     verify_cluster_isolation,
 )
 from mbcorpus.rl_verifier.reward_server import (  # noqa: E402
@@ -485,6 +488,123 @@ def _collect_candidate_files(mod_dir: Path) -> tuple[CandidateFileInput, ...]:
             continue
         files.append(CandidateFileInput(rel_path=rel, content=txt))
     return tuple(files)
+
+
+# ---------------------------------------------------------------------------
+# Streaming Low-RAM Stage 2 Worker (Disk -> Decontam + MinHash -> Tiny Summary)
+# ---------------------------------------------------------------------------
+
+_S2_WORKER_INDEX: HoldoutDecontamIndex | None = None
+_S2_WORKER_ROUTER_CFG: SplitRouterConfig | None = None
+_S2_WORKER_RUNNER: ModuleWorkspaceRunner | None = None
+
+
+def _init_stage2_stream_worker(
+    decontam_idx: HoldoutDecontamIndex,
+    router_cfg: SplitRouterConfig,
+) -> None:
+    global _S2_WORKER_INDEX, _S2_WORKER_ROUTER_CFG, _S2_WORKER_RUNNER
+    _S2_WORKER_INDEX = decontam_idx
+    _S2_WORKER_ROUTER_CFG = router_cfg
+    _S2_WORKER_RUNNER = ModuleWorkspaceRunner(
+        bridge=MbtCoreBridge(repo_root=REPO_ROOT),
+        timeout_sec=60.0,
+    )
+
+
+def _evaluate_stage2_spec(
+    spec: Mapping[str, Any],
+    decontam_idx: HoldoutDecontamIndex,
+    router_cfg: SplitRouterConfig,
+    runner: ModuleWorkspaceRunner,
+) -> dict[str, Any]:
+    kind = str(spec["kind"])
+    cid = str(spec["candidate_id"])
+    source_type = str(spec["source_type"])
+    module_or_repo = str(spec["module_or_repo"])
+    repo_url = str(spec["repo_url"])
+
+    if kind == "docs":
+        has_dangerous_hooks = False
+        files = tuple(
+            CandidateFileInput(rel_path=str(d["rel_path"]), content=str(d["expanded_markdown"]))
+            for d in (spec.get("docs") or ())
+        )
+    else:
+        cdir = Path(str(spec["dir"]))
+        if kind == "module":
+            quarantined, _, _ = runner.inspect_security_and_metadata(cdir, normalize_sources=False)
+            has_dangerous_hooks = bool(quarantined)
+        else:
+            has_dangerous_hooks = False
+        files = _collect_candidate_files(cdir)
+
+    pkg_input = CandidatePackageInput(
+        candidate_id=cid,
+        module_name=module_or_repo,
+        repo_url=repo_url or (module_or_repo if source_type in ("official_repo", "official_docs") else ""),
+        files=files,
+    )
+    dres = decontam_idx.audit_candidate(pkg_input, quarantine_whole_package_on_file_hit=False)
+
+    had_mbt = any(f.rel_path.lower().endswith(".mbt") for f in files)
+    surviving_mbt = any(f.rel_path.lower().endswith(".mbt") for f in dres.clean_files)
+    has_pkg_level_hit = any(not h.candidate_rel_path for h in dres.hits)
+    pkg_blocked = dres.contaminated and (
+        has_pkg_level_hit
+        or len(dres.clean_files) == 0
+        or (had_mbt and not surviving_mbt)
+    )
+
+    if pkg_blocked or has_dangerous_hooks:
+        impl_c, test_fc, test_bc, is_wasm, packed_mh = 0, 0, 0, False, None
+    else:
+        impl_c, test_fc, test_bc, is_wasm, packed_mh = precompute_routing_features(
+            dres.clean_files,
+            router_cfg,
+        )
+
+    routable = RoutableCandidate(
+        candidate_id=cid,
+        module_or_repo=module_or_repo,
+        source_type=source_type,  # type: ignore[arg-type]
+        version_or_sha=str(spec["version_or_sha"]),
+        repo_url=repo_url,
+        author=str(spec["author"]),
+        license_status=str(spec["license_status"]),
+        spdx_license=str(spec["spdx_license"]),
+        contaminated=bool(pkg_blocked),
+        has_dangerous_hooks=has_dangerous_hooks,
+        stage_lock=str(spec["stage_lock"]),
+        quality_tier="tier1_verified",
+        files=(),
+        impl_file_count=impl_c,
+        test_file_count=test_fc,
+        test_block_count=test_bc,
+        is_wasm_self_contained=is_wasm,
+        precomputed_minhash=packed_mh,
+    )
+    return {
+        "candidate_id": cid,
+        "routable": routable,
+        "contaminated": dres.contaminated,
+        "contaminated_rel_paths": list(dres.contaminated_rel_paths),
+        "reasons": list(dres.reasons),
+        "decontam_dict": dres.to_dict(),
+    }
+
+
+def _run_stage2_stream_worker(item: tuple[int, dict[str, Any]]) -> tuple[int, dict[str, Any]]:
+    idx, spec = item
+    assert _S2_WORKER_INDEX is not None
+    assert _S2_WORKER_ROUTER_CFG is not None
+    assert _S2_WORKER_RUNNER is not None
+    return idx, _evaluate_stage2_spec(
+        spec,
+        _S2_WORKER_INDEX,
+        _S2_WORKER_ROUTER_CFG,
+        _S2_WORKER_RUNNER,
+    )
 
 
 def _populate_offline_mooncakes_deps(
@@ -1099,9 +1219,9 @@ def run_full_harvest(args: argparse.Namespace) -> dict[str, Any]:
             flush=True,
         )
     else:
-        routable_list: list[RoutableCandidate] = []
+        stage2_specs: list[dict[str, Any]] = []
 
-        def _register_git_repo_candidates(
+        def _register_git_repo_specs(
             rec: SyncedRepoRecord,
             aud: ModuleLicenseAudit,
             *,
@@ -1116,22 +1236,20 @@ def run_full_harvest(args: argparse.Namespace) -> dict[str, Any]:
                 if not allow_markdown_only:
                     return
                 cid = f"{prefix}:{rec.repo}"
-                routable_list.append(
-                    RoutableCandidate(
-                        candidate_id=cid,
-                        module_or_repo=rec.repo,
-                        source_type=source_type,
-                        version_or_sha=rec.head_sha,
-                        repo_url=rec.url,
-                        author=rec.repo.split("/", 1)[0],
-                        license_status=aud.status,
-                        spdx_license=aud.normalized_spdx or rec.spdx,
-                        contaminated=False,
-                        has_dangerous_hooks=False,
-                        stage_lock=rec.stage_lock,
-                        quality_tier="tier1_verified",
-                        files=_collect_candidate_files(rdir),
-                    )
+                stage2_specs.append(
+                    {
+                        "kind": "markdown_repo",
+                        "dir": str(rdir),
+                        "candidate_id": cid,
+                        "module_or_repo": rec.repo,
+                        "source_type": source_type,
+                        "version_or_sha": rec.head_sha,
+                        "repo_url": rec.url,
+                        "author": rec.repo.split("/", 1)[0],
+                        "license_status": aud.status,
+                        "spdx_license": aud.normalized_spdx or rec.spdx,
+                        "stage_lock": rec.stage_lock,
+                    }
                 )
                 cand_dir_map[cid] = {"kind": "markdown_repo", "dir": str(rdir), "repo": rec.repo}
                 return
@@ -1139,30 +1257,27 @@ def run_full_harvest(args: argparse.Namespace) -> dict[str, Any]:
             for mdir in sub_mods:
                 rel_sub = "" if mdir == rdir else mdir.relative_to(rdir).as_posix()
                 cid = f"{prefix}:{rec.repo}" if not rel_sub else f"{prefix}:{rec.repo}#{rel_sub}"
-                quarantined, _, _ = main_runner.inspect_security_and_metadata(mdir)
-                routable_list.append(
-                    RoutableCandidate(
-                        candidate_id=cid,
-                        module_or_repo=rec.repo,
-                        source_type=source_type,
-                        version_or_sha=rec.head_sha,
-                        repo_url=rec.url,
-                        author=rec.repo.split("/", 1)[0],
-                        license_status=aud.status,
-                        spdx_license=aud.normalized_spdx or rec.spdx,
-                        contaminated=False,
-                        has_dangerous_hooks=bool(quarantined),
-                        stage_lock=rec.stage_lock,
-                        quality_tier="tier1_verified",
-                        files=_collect_candidate_files(mdir),
-                    )
+                stage2_specs.append(
+                    {
+                        "kind": "module",
+                        "dir": str(mdir),
+                        "candidate_id": cid,
+                        "module_or_repo": rec.repo,
+                        "source_type": source_type,
+                        "version_or_sha": rec.head_sha,
+                        "repo_url": rec.url,
+                        "author": rec.repo.split("/", 1)[0],
+                        "license_status": aud.status,
+                        "spdx_license": aud.normalized_spdx or rec.spdx,
+                        "stage_lock": rec.stage_lock,
+                    }
                 )
                 cand_dir_map[cid] = {"kind": "module", "dir": str(mdir), "repo": rec.repo}
 
         for rec in official_records:
             if rec.is_docs or rec.repo not in official_audits:
                 continue
-            _register_git_repo_candidates(
+            _register_git_repo_specs(
                 rec,
                 official_audits[rec.repo],
                 source_type="official_repo",
@@ -1174,7 +1289,7 @@ def run_full_harvest(args: argparse.Namespace) -> dict[str, Any]:
             aud = community_audits.get(rec.repo)
             if aud is None or aud.status != "permissive":
                 continue
-            _register_git_repo_candidates(
+            _register_git_repo_specs(
                 rec,
                 aud,
                 source_type="github_community",
@@ -1182,102 +1297,137 @@ def run_full_harvest(args: argparse.Namespace) -> dict[str, Any]:
                 allow_markdown_only=False,
             )
 
-        permissive_mc_items: list[tuple[str, ModuleLicenseAudit, dict[str, Any]]] = []
         for mname in sorted(primary_mc_set):
             aud = mc_audits.get(mname)
             mrec = mc_by_name.get(mname)
             if aud is None or aud.status != "permissive" or mrec is None:
                 continue
-            permissive_mc_items.append((mname, aud, mrec))
-
-        def _load_mc_candidate(
-            item: tuple[str, ModuleLicenseAudit, dict[str, Any]],
-        ) -> tuple[RoutableCandidate, dict[str, Any]]:
-            mname, aud, mrec = item
             udir = Path(mrec["unpacked_dir"])
             cid = f"mc:{mname}@{mrec['version']}"
-            quarantined, _, _ = main_runner.inspect_security_and_metadata(udir)
-            cand = RoutableCandidate(
-                candidate_id=cid,
-                module_or_repo=mname,
-                source_type="mooncakes",
-                version_or_sha=str(mrec["version"]),
-                repo_url=str(mrec["repository"]),
-                author=mname.split("/", 1)[0],
-                license_status=aud.status,
-                spdx_license=aud.normalized_spdx or aud.declared_spdx or "",
-                contaminated=False,
-                has_dangerous_hooks=bool(quarantined),
-                stage_lock="auto",
-                quality_tier="tier1_verified",
-                files=_collect_candidate_files(udir),
+            stage2_specs.append(
+                {
+                    "kind": "module",
+                    "dir": str(udir),
+                    "candidate_id": cid,
+                    "module_or_repo": mname,
+                    "source_type": "mooncakes",
+                    "version_or_sha": str(mrec["version"]),
+                    "repo_url": str(mrec["repository"]),
+                    "author": mname.split("/", 1)[0],
+                    "license_status": aud.status,
+                    "spdx_license": aud.normalized_spdx or aud.declared_spdx or "",
+                    "stage_lock": "auto",
+                }
             )
-            return cand, {"kind": "module", "dir": str(udir), "repo": mname}
-
-        if permissive_mc_items:
-            with ThreadPoolExecutor(max_workers=max(8, workers)) as ex:
-                for cand, dinfo in ex.map(_load_mc_candidate, permissive_mc_items):
-                    routable_list.append(cand)
-                    cand_dir_map[cand.candidate_id] = dinfo
+            cand_dir_map[cid] = {"kind": "module", "dir": str(udir), "repo": mname}
 
         if verified_docs_list and docs_rec is not None:
             cid_docs = "docs:moonbitlang/moonbit-docs"
-            routable_list.append(
-                RoutableCandidate(
-                    candidate_id=cid_docs,
-                    module_or_repo="moonbitlang/moonbit-docs",
-                    source_type="official_docs",
-                    version_or_sha=docs_rec.head_sha,
-                    repo_url=docs_rec.url,
-                    author="moonbitlang",
-                    license_status="share_alike",
-                    spdx_license="CC-BY-SA-4.0",
-                    contaminated=False,
-                    has_dangerous_hooks=False,
-                    stage_lock="docs_cc_by_sa",
-                    quality_tier="tier1_verified",
-                    files=tuple(
-                        CandidateFileInput(rel_path=d["rel_path"], content=d["expanded_markdown"])
-                        for d in verified_docs_list
-                    ),
-                )
+            stage2_specs.append(
+                {
+                    "kind": "docs",
+                    "docs": verified_docs_list,
+                    "candidate_id": cid_docs,
+                    "module_or_repo": "moonbitlang/moonbit-docs",
+                    "source_type": "official_docs",
+                    "version_or_sha": docs_rec.head_sha,
+                    "repo_url": docs_rec.url,
+                    "author": "moonbitlang",
+                    "license_status": "share_alike",
+                    "spdx_license": "CC-BY-SA-4.0",
+                    "stage_lock": "docs_cc_by_sa",
+                }
             )
             cand_dir_map[cid_docs] = {"kind": "docs", "docs": verified_docs_list}
 
+        router_cfg = load_split_router_config()
+        s2_workers = min(4, max(1, workers))
+        total_specs = len(stage2_specs)
         print(
-            f"  [Stage 2] Loaded {len(routable_list)} permissive/docs candidates in "
-            f"{time.perf_counter() - t_s2:.1f}s; running parallel decontam & MinHash (workers={workers})...",
+            f"  [Stage 2] Indexed {total_specs} permissive/docs candidate specs in "
+            f"{time.perf_counter() - t_s2:.1f}s; streaming disk->decontam->MinHash (workers={s2_workers})...",
             flush=True,
         )
 
-        def _on_s2_progress(phase: str, done_cnt: int, total_cnt: int) -> None:
-            if done_cnt % 250 == 0 or done_cnt == total_cnt:
-                print(
-                    f"  [Stage 2:{phase}] {done_cnt}/{total_cnt} ({time.perf_counter() - t_s2:.1f}s)",
-                    flush=True,
-                )
+        ordered_s2: list[dict[str, Any] | None] = [None] * total_specs
+        if s2_workers > 1 and total_specs >= 8:
+            in_flight_limit = max(s2_workers * 2, 8)
+            done_cnt = 0
+            next_idx = 0
+            pending: set[Any] = set()
+            with ProcessPoolExecutor(
+                max_workers=s2_workers,
+                initializer=_init_stage2_stream_worker,
+                initargs=(decontam_idx, router_cfg),
+            ) as ex:
+                while next_idx < total_specs and len(pending) < in_flight_limit:
+                    pending.add(ex.submit(_run_stage2_stream_worker, (next_idx, stage2_specs[next_idx])))
+                    next_idx += 1
+                while pending:
+                    completed, pending = wait(pending, return_when=FIRST_COMPLETED)
+                    for fut in completed:
+                        r_idx, r_val = fut.result()
+                        ordered_s2[r_idx] = r_val
+                        done_cnt += 1
+                        if done_cnt % 200 == 0 or done_cnt == total_specs:
+                            print(
+                                f"  [Stage 2:stream] {done_cnt}/{total_specs} ({time.perf_counter() - t_s2:.1f}s)",
+                                flush=True,
+                            )
+                        if next_idx < total_specs:
+                            pending.add(
+                                ex.submit(_run_stage2_stream_worker, (next_idx, stage2_specs[next_idx]))
+                            )
+                            next_idx += 1
+        else:
+            for idx, spec in enumerate(stage2_specs):
+                ordered_s2[idx] = _evaluate_stage2_spec(spec, decontam_idx, router_cfg, main_runner)
+                if (idx + 1) % 200 == 0 or (idx + 1) == total_specs:
+                    print(
+                        f"  [Stage 2:stream] {idx + 1}/{total_specs} ({time.perf_counter() - t_s2:.1f}s)",
+                        flush=True,
+                    )
 
-        router_cfg = load_split_router_config()
-        decontam_results, routing_res = decontaminate_and_route(
-            routable_list,
-            decontam_idx,
-            router_config=router_cfg,
-            quarantine_whole_package_on_file_hit=False,
+        s2_results = [r for r in ordered_s2 if r is not None]
+        reason_counts: Counter[str] = Counter()
+        for r in s2_results:
+            for rsn in r["reasons"]:
+                reason_counts[str(rsn)] += 1
+        decontam_payload = {
+            "kgram_size": decontam_idx.policy.kgram_size,
+            "indexed_holdout_tasks": len(decontam_idx.indexed_task_ids),
+            "indexed_alpha_kgrams": len(decontam_idx.alpha_kgram_to_tasks),
+            "indexed_high_spec_io_tuples": len(decontam_idx.high_spec_io_to_tasks),
+            "blocked_github_repos": sorted(decontam_idx.policy.blocked_github_repos),
+            "blocked_mooncakes_modules": sorted(decontam_idx.policy.blocked_mooncakes_modules),
+            "total_candidates": len(s2_results),
+            "contaminated_candidates": sum(1 for r in s2_results if r["contaminated"]),
+            "clean_candidates": sum(1 for r in s2_results if not r["contaminated"]),
+            "reason_counts": dict(sorted(reason_counts.items())),
+            "results": [r["decontam_dict"] for r in s2_results],
+        }
+        write_text_lf_nobom(
+            reports_dir / "decontam_report.json",
+            json.dumps(decontam_payload, ensure_ascii=False, indent=2) + "\n",
+        )
+
+        lightweight_routables = [r["routable"] for r in s2_results]
+        routing_res = route_candidates(
+            lightweight_routables,
+            config=router_cfg,
             parquet_output_path=routing_parquet_path,
-            decontam_report_path=reports_dir / "decontam_report.json",
-            routing_summary_path=reports_dir / "routing_summary.json",
-            max_workers=workers,
-            progress_callback=_on_s2_progress,
+            summary_json_path=reports_dir / "routing_summary.json",
+            max_workers=1,
         )
         iso_stats = verify_cluster_isolation(routing_res)
         dirty_paths_by_cid = {
-            dr.candidate_id: set(dr.contaminated_rel_paths) for dr in decontam_results
+            str(r["candidate_id"]): set(r["contaminated_rel_paths"]) for r in s2_results
         }
         routed_rows = [r.to_row_dict() for r in routing_res.records]
         report["stage2"] = {
             "elapsed_sec": round(time.perf_counter() - t_s2, 2),
-            "total_candidates_evaluated": len(routable_list),
-            "candidates_with_any_dirty_file": sum(1 for dr in decontam_results if dr.contaminated),
+            "total_candidates_evaluated": len(s2_results),
+            "candidates_with_any_dirty_file": sum(1 for r in s2_results if r["contaminated"]),
             "excluded_by_router_count": len(routing_res.excluded),
             "excluded_by_router_reasons": dict(Counter(e.reason for e in routing_res.excluded)),
             "isolation_stats": iso_stats,
@@ -1295,7 +1445,7 @@ def run_full_harvest(args: argparse.Namespace) -> dict[str, Any]:
             )
             + "\n",
         )
-        del routable_list
+        del s2_results, lightweight_routables, stage2_specs
         gc.collect()
         print(
             f"  -> Stage 2 done in {report['stage2']['elapsed_sec']}s: "
