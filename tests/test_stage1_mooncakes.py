@@ -545,3 +545,40 @@ def test_end_to_end_sync_mooncakes_registry_writes_polars_compatible_manifest(tm
     df = pl.read_ndjson(summary.manifest_path)
     assert df.height == 3
     assert set(df["module_name"].to_list()) == {"org/alpha", "org/beta"}
+
+
+def test_download_candidates_concurrent_isolates_worker_exceptions_and_reports_progress(tmp_path: Path) -> None:
+    from mbcorpus.ingest.mooncakes import IndexVersionEntry, download_candidates_concurrent
+
+    good_zip = _make_zip_bytes({"moon.mod": 'name = "org/good"\nversion = "0.1.0"\n'})
+    good_sha = sha256_bytes(good_zip)
+    entries = [
+        (IndexVersionEntry(name="org/good", version="0.1.0", checksum=good_sha), 0),
+        (IndexVersionEntry(name="org/boom", version="0.1.0", checksum="a" * 64), 0),
+    ]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if "org/boom" in request.url.path:
+            raise RuntimeError("simulated unexpected socket/os failure")
+        return httpx.Response(200, headers={"Content-Type": "application/zip"}, content=good_zip)
+
+    progress_events: list[tuple[int, int, bool]] = []
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        results = download_candidates_concurrent(
+            entries,
+            raw_dir=tmp_path / "raw",
+            moon_home=tmp_path / "moon_home",
+            max_workers=2,
+            client=client,
+            progress_callback=lambda done, total, res: progress_events.append((done, total, res.ok)),
+        )
+
+    assert len(results) == 2
+    by_name = {r.entry.name: r for r in results}
+    assert by_name["org/good"].ok is True
+    assert by_name["org/boom"].ok is False
+    assert (by_name["org/boom"].error or "").startswith("worker_exception:RuntimeError:")
+    assert len(progress_events) == 2
+    assert {e[0] for e in progress_events} == {1, 2}
+    assert all(e[1] == 2 for e in progress_events)
+

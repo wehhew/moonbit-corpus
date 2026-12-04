@@ -499,6 +499,7 @@ def sync_official_repos(
 PERMISSIVE_GITHUB_SPDX: frozenset[str] = frozenset(
     {
         "Apache-2.0",
+        "Apache-2.0 WITH LLVM-exception",
         "MIT",
         "BSD-2-Clause",
         "BSD-3-Clause",
@@ -509,6 +510,7 @@ PERMISSIVE_GITHUB_SPDX: frozenset[str] = frozenset(
         "MIT-0",
         "Zlib",
         "BSL-1.0",
+        "MulanPSL-2.0",
     }
 )
 

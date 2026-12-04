@@ -11,7 +11,7 @@ import shutil
 import tempfile
 import threading
 import time
-from typing import Any, Iterable, Sequence
+from typing import Any, Callable, Iterable, Sequence
 import zipfile
 
 import httpx
@@ -827,60 +827,108 @@ def download_candidates_concurrent(
     timeout_sec: float = 60.0,
     max_retries: int = 2,
     retry_backoff_sec: float = 0.5,
+    progress_callback: Callable[[int, int, ArchiveDownloadResult], None] | None = None,
 ) -> list[ArchiveDownloadResult]:
-    """Download and verify selected candidate versions concurrently and optionally write `mooncakes_snapshot.jsonl`."""
+    """Download and verify selected candidate versions concurrently and optionally write `mooncakes_snapshot.jsonl`.
+
+    Uses a dedicated thread-local `httpx.Client` (recycled every 200 requests) whenever no external
+    `client` is injected, avoiding cross-thread `httpcore` connection-pool deadlocks over local
+    proxies during multi-thousand-archive registry harvests, and isolates per-archive exceptions.
+    """
     if not candidates:
         if manifests_dir is not None:
             write_snapshot_manifest(manifests_dir / "mooncakes_snapshot.jsonl", [], index_head_sha=index_head_sha)
         return []
 
-    owns_client = client is None
-    shared_client = client or httpx.Client(
-        follow_redirects=True,
-        timeout=timeout_sec,
-        limits=httpx.Limits(max_connections=max(16, max_workers * 2), max_keepalive_connections=max(8, max_workers)),
-        headers={"User-Agent": "moonbit-corpus/0.1.0"},
-    )
+    total = len(candidates)
     results: list[ArchiveDownloadResult] = []
+    tls = threading.local()
+    owned_clients: list[httpx.Client] = []
+    owned_lock = threading.Lock()
+    effective_timeout = httpx.Timeout(
+        connect=min(15.0, float(timeout_sec)),
+        read=float(timeout_sec),
+        write=min(15.0, float(timeout_sec)),
+        pool=min(15.0, float(timeout_sec)),
+    )
+
+    def _get_worker_client() -> httpx.Client:
+        if client is not None:
+            return client
+        cur = getattr(tls, "client", None)
+        uses = int(getattr(tls, "uses", 0))
+        if cur is None or uses >= 200:
+            if cur is not None:
+                try:
+                    cur.close()
+                except Exception:
+                    pass
+            cur = httpx.Client(
+                follow_redirects=True,
+                timeout=effective_timeout,
+                limits=httpx.Limits(max_connections=4, max_keepalive_connections=2),
+                headers={"User-Agent": "moonbit-corpus/0.1.0"},
+            )
+            tls.client = cur
+            tls.uses = 0
+            with owned_lock:
+                owned_clients.append(cur)
+        tls.uses = int(getattr(tls, "uses", 0)) + 1
+        return cur
+
+    def _run_one(entry: IndexVersionEntry, rank: int) -> ArchiveDownloadResult:
+        try:
+            return download_and_verify_archive(
+                entry,
+                raw_dir,
+                candidate_rank=rank,
+                moon_home=moon_home,
+                download_url_template=download_url_template,
+                client=_get_worker_client(),
+                timeout_sec=timeout_sec,
+                max_retries=max_retries,
+                retry_backoff_sec=retry_backoff_sec,
+            )
+        except Exception as exc:
+            return ArchiveDownloadResult(
+                entry=entry,
+                candidate_rank=rank,
+                ok=False,
+                status="failed",
+                download_url=download_url_template.format(
+                    module_name=entry.name,
+                    version=entry.version,
+                ),
+                error=f"worker_exception:{type(exc).__name__}:{exc}",
+            )
+
     try:
-        worker_count = max(1, min(int(max_workers), len(candidates)))
+        worker_count = max(1, min(int(max_workers), total))
         if worker_count == 1:
-            for entry, rank in candidates:
-                results.append(
-                    download_and_verify_archive(
-                        entry,
-                        raw_dir,
-                        candidate_rank=rank,
-                        moon_home=moon_home,
-                        download_url_template=download_url_template,
-                        client=shared_client,
-                        timeout_sec=timeout_sec,
-                        max_retries=max_retries,
-                        retry_backoff_sec=retry_backoff_sec,
-                    )
-                )
+            for idx, (entry, rank) in enumerate(candidates, 1):
+                res = _run_one(entry, rank)
+                results.append(res)
+                if progress_callback is not None:
+                    progress_callback(idx, total, res)
         else:
             with ThreadPoolExecutor(max_workers=worker_count) as pool:
                 fut_map = {
-                    pool.submit(
-                        download_and_verify_archive,
-                        entry,
-                        raw_dir,
-                        candidate_rank=rank,
-                        moon_home=moon_home,
-                        download_url_template=download_url_template,
-                        client=shared_client,
-                        timeout_sec=timeout_sec,
-                        max_retries=max_retries,
-                        retry_backoff_sec=retry_backoff_sec,
-                    ): (entry.name, rank)
+                    pool.submit(_run_one, entry, rank): (entry.name, rank)
                     for entry, rank in candidates
                 }
+                done_cnt = 0
                 for fut in as_completed(fut_map):
-                    results.append(fut.result())
+                    res = fut.result()
+                    results.append(res)
+                    done_cnt += 1
+                    if progress_callback is not None:
+                        progress_callback(done_cnt, total, res)
     finally:
-        if owns_client:
-            shared_client.close()
+        for oc in owned_clients:
+            try:
+                oc.close()
+            except Exception:
+                pass
 
     results.sort(key=lambda r: (r.entry.name, r.candidate_rank, r.entry.version))
     if manifests_dir is not None:
@@ -910,6 +958,7 @@ def sync_mooncakes_registry(
     timeout_sec: float = 60.0,
     max_retries: int = 2,
     retry_backoff_sec: float = 0.5,
+    progress_callback: Callable[[int, int, ArchiveDownloadResult], None] | None = None,
 ) -> MooncakesSyncSummary:
     """End-to-end dual-channel `mooncakes.io` registry sync, candidate selection, CDN archive verification, and cache linking."""
     effective_index_dir = (index_dir or (raw_dir / "mooncakes_index")).resolve()
@@ -959,6 +1008,7 @@ def sync_mooncakes_registry(
         timeout_sec=timeout_sec,
         max_retries=max_retries,
         retry_backoff_sec=retry_backoff_sec,
+        progress_callback=progress_callback,
     )
 
     downloaded = sum(1 for r in results if r.status == "downloaded")
