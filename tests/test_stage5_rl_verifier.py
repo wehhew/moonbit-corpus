@@ -1083,3 +1083,23 @@ def test_audit_regressions_ndarray_scaffolds_unicode_hooks_piped_abort_and_unclo
     res_smuggle = verifier.verify_task("pub fn inc(x : Int) -> Int { x + 1 }", gt_smuggled_test)
     assert res_smuggle.reward == 0.0
     assert "invalid_scaffold_file" in res_smuggle.anticheat_violations
+
+    # 5. Glued closing-fence tokens (` ```methodVisitor ` / ` ```+ `) extract the first complete block
+    #    without altering strict CommonMark multi-block extraction (which selects the last clean block).
+    glued_completion = (
+        "```moonbit\n"
+        "pub fn inc(x : Int) -> Int {\n"
+        "  x + 1\n"
+        "}\n"
+        "```methodVisitor\n"
+        "```moonbit\n"
+        "pub fn inc(x : Int"
+    )
+    assert extract_submission_code(glued_completion) == "pub fn inc(x : Int) -> Int {\n  x + 1\n}\n"
+
+    strict_two_blocks = (
+        "Draft:\n```moonbit\npub fn inc(x : Int) -> Int { x }\n```\n"
+        "Final:\n```moonbit\npub fn inc(x : Int) -> Int { x + 1 }\n```\n"
+    )
+    assert extract_submission_code(strict_two_blocks) == "pub fn inc(x : Int) -> Int { x + 1 }\n"
+

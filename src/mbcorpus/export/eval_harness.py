@@ -109,6 +109,10 @@ _FENCED_BLOCK_LINE_RE = re.compile(
     r"^[ \t]*```([A-Za-z0-9_+-]*)[ \t]*\n(.*?)^[ \t]*```[ \t]*$",
     re.MULTILINE | re.DOTALL,
 )
+_FENCED_BLOCK_GLUED_CLOSE_RE = re.compile(
+    r"^[ \t]*```([A-Za-z0-9_+-]*)[ \t]*\n(.*?)^[ \t]*```[^\n]*$",
+    re.MULTILINE | re.DOTALL,
+)
 
 _FENCED_WHOLE_RE = re.compile(
     r"^\s*```([A-Za-z0-9_+-]*)[ \t]*\n?(.*?)\n?```\s*$",
@@ -398,6 +402,10 @@ def _strip_markdown_code_fences(completion: str, target_fn_name: str | None = No
     norm = _normalize_lf(completion)
 
     blocks = _FENCED_BLOCK_LINE_RE.findall(norm)
+    if not blocks:
+        glued = _FENCED_BLOCK_GLUED_CLOSE_RE.findall(norm)
+        if glued:
+            blocks = glued[:1]
     if blocks:
         mbt_blocks = [
             body for lang, body in blocks if lang.strip().lower() in ("", "moonbit", "mbt")

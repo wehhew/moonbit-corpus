@@ -292,7 +292,12 @@ class BackendExecutionOutcome:
 
 
 def _scan_commonmark_fences(text: str) -> list[tuple[str, str]]:
-    """Scan CommonMark 3+-backtick / 3+-tilde fenced blocks, properly nesting inner shorter fences."""
+    """Scan CommonMark 3+-backtick / 3+-tilde fenced blocks, properly nesting inner shorter fences.
+
+    Falls back to accepting a closing fence line with trailing glued tokens (e.g. ` ```methodVisitor `
+    or ` ```<FIM_SUFFIX>+ ` emitted by base pretrained models with frozen `lm_head`) only when zero
+    strict CommonMark fenced blocks were closed, returning the first completed block before repetition.
+    """
     lines = text.split("\n")
     blocks: list[tuple[str, str]] = []
     in_fence = False
@@ -325,6 +330,30 @@ def _scan_commonmark_fences(text: str) -> list[tuple[str, str]]:
                 fence_lang = ""
                 buf = []
             else:
+                buf.append(line)
+
+    if not blocks:
+        in_fence = False
+        fence_char = ""
+        fence_len = 0
+        fence_lang = ""
+        buf = []
+        for line in lines:
+            if not in_fence:
+                m_open = _FENCE_OPEN_LINE_RE.match(line)
+                if m_open:
+                    marker = m_open.group(1)
+                    info = m_open.group(2).strip()
+                    in_fence = True
+                    fence_char = marker[0]
+                    fence_len = len(marker)
+                    fence_lang = info.split()[0].lower() if info else ""
+                    buf = []
+            else:
+                lstripped = line.lstrip()
+                if lstripped.startswith(fence_char * fence_len):
+                    blocks.append((fence_lang, "\n".join(buf)))
+                    break
                 buf.append(line)
 
     return blocks
