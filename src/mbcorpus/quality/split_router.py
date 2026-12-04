@@ -16,12 +16,13 @@ docs -> `cpt_cluster` docs-only), carves out a stratified 15%-20% (default 18%)
 from __future__ import annotations
 
 from collections import defaultdict
+from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
 from dataclasses import dataclass, field
 import hashlib
 import json
 from pathlib import Path
 import re
-from typing import Any, Literal, Mapping, Sequence
+from typing import Any, Callable, Literal, Mapping, Sequence
 
 from datasketch import MinHash, MinHashLSH
 import polars as pl
@@ -429,9 +430,22 @@ def _compute_candidate_minhash(
         return None
 
     mh = MinHash(num_perm=num_perm, seed=1)
-    for sh in sorted(shingles):
-        mh.update(sh)
+    mh.update_batch(list(shingles))
     return mh
+
+
+def _compute_candidate_minhash_worker(
+    payload: tuple[int, tuple[CandidateFileInput, ...], int, int],
+) -> tuple[int, tuple[Any, Any] | None]:
+    idx, files, num_perm, shingle_tokens = payload
+    mh = _compute_candidate_minhash(
+        files,
+        num_perm=num_perm,
+        shingle_tokens=shingle_tokens,
+    )
+    if mh is None:
+        return idx, None
+    return idx, (mh.hashvalues, getattr(mh, "scheme", None))
 
 
 _NON_WASM_TARGETS: frozenset[str] = frozenset({"native", "c", "llvm", "js"})
@@ -744,6 +758,8 @@ def route_candidates(
     strict_require_clean_inputs: bool = False,
     parquet_output_path: Path | None = None,
     summary_json_path: Path | None = None,
+    max_workers: int = 1,
+    progress_callback: Callable[[str, int, int], None] | None = None,
 ) -> RoutingResult:
     """Cluster clean candidates by `repo_cluster_id` and route into disjoint `cpt_cluster`
     and `rl_exclusive_cluster` sets.
@@ -857,15 +873,63 @@ def route_candidates(
         threshold=cfg.minhash_jaccard_threshold,
         num_perm=cfg.minhash_num_perm,
     )
-    for idx, cand in enumerate(clean_cands):
-        mh = _compute_candidate_minhash(
-            cand.files,
-            num_perm=cfg.minhash_num_perm,
-            shingle_tokens=cfg.min_shingle_tokens,
-        )
-        if mh is not None:
-            minhashes[idx] = mh
-            lsh.insert(str(idx), mh)
+    if max_workers > 1 and n >= 8:
+        worker_count = min(max_workers, n)
+        in_flight_limit = max(worker_count * 2, 8)
+        raw_hvs: list[Any] = [None] * n
+        done_cnt = 0
+        next_idx = 0
+        pending: set[Any] = set()
+        with ProcessPoolExecutor(max_workers=worker_count) as ex:
+            while next_idx < n and len(pending) < in_flight_limit:
+                pending.add(
+                    ex.submit(
+                        _compute_candidate_minhash_worker,
+                        (next_idx, clean_cands[next_idx].files, cfg.minhash_num_perm, cfg.min_shingle_tokens),
+                    )
+                )
+                next_idx += 1
+            while pending:
+                completed, pending = wait(pending, return_when=FIRST_COMPLETED)
+                for fut in completed:
+                    r_idx, hv = fut.result()
+                    raw_hvs[r_idx] = hv
+                    done_cnt += 1
+                    if progress_callback is not None:
+                        progress_callback("minhash", done_cnt, n)
+                    if next_idx < n:
+                        pending.add(
+                            ex.submit(
+                                _compute_candidate_minhash_worker,
+                                (next_idx, clean_cands[next_idx].files, cfg.minhash_num_perm, cfg.min_shingle_tokens),
+                            )
+                        )
+                        next_idx += 1
+        for idx, packed_hv in enumerate(raw_hvs):
+            if packed_hv is not None:
+                hv, scheme = packed_hv
+                mh_kwargs: dict[str, Any] = {
+                    "num_perm": cfg.minhash_num_perm,
+                    "seed": 1,
+                    "hashvalues": hv,
+                }
+                if scheme is not None:
+                    mh_kwargs["scheme"] = scheme
+                mh = MinHash(**mh_kwargs)
+                minhashes[idx] = mh
+                lsh.insert(str(idx), mh)
+    else:
+        for idx, cand in enumerate(clean_cands):
+            mh = _compute_candidate_minhash(
+                cand.files,
+                num_perm=cfg.minhash_num_perm,
+                shingle_tokens=cfg.min_shingle_tokens,
+            )
+            if mh is not None:
+                minhashes[idx] = mh
+                lsh.insert(str(idx), mh)
+            if progress_callback is not None:
+                progress_callback("minhash", idx + 1, n)
 
     for idx, mh in minhashes.items():
         for nk in lsh.query(mh):
@@ -1128,6 +1192,8 @@ def decontaminate_and_route(
     parquet_output_path: Path | None = None,
     decontam_report_path: Path | None = None,
     routing_summary_path: Path | None = None,
+    max_workers: int = 1,
+    progress_callback: Callable[[str, int, int], None] | None = None,
 ) -> tuple[list[CandidateDecontamResult], RoutingResult]:
     """End-to-end Stage 2B sync gate: run three-layer holdout decontamination across all
     candidates, physically strip contaminated files (quarantining packages with package-level
@@ -1145,11 +1211,18 @@ def decontaminate_and_route(
         for c in candidates
     ]
 
+    decontam_cb = (
+        (lambda done, total: progress_callback("decontam", done, total))
+        if progress_callback is not None
+        else None
+    )
     decontam_results = decontaminate_candidates(
         pkg_inputs,
         decontam_index,
         quarantine_whole_package_on_file_hit=quarantine_whole_package_on_file_hit,
         report_path=decontam_report_path,
+        max_workers=max_workers,
+        progress_callback=decontam_cb,
     )
 
     sanitized: list[RoutableCandidate] = []
@@ -1194,5 +1267,7 @@ def decontaminate_and_route(
         config=router_config,
         parquet_output_path=parquet_output_path,
         summary_json_path=routing_summary_path,
+        max_workers=max_workers,
+        progress_callback=progress_callback,
     )
     return decontam_results, routing_res

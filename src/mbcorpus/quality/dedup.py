@@ -154,8 +154,7 @@ def compute_document_minhash(
         for idx in range(len(tokens) - k + 1)
     }
     mh = MinHash(num_perm=num_perm, seed=seed)
-    for sh in sorted(shingles):
-        mh.update(sh)
+    mh.update_batch(list(shingles))
     return mh
 
 
