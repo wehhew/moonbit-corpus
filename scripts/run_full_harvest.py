@@ -30,7 +30,16 @@ import time
 from typing import Any, Mapping
 import zipfile
 
-import polars as pl
+# Cap OpenBLAS/OMP/Polars thread arenas BEFORE importing numpy/scipy/pyarrow/polars so
+# spawned ProcessPoolExecutor workers commit ~135 MB instead of ~1.15 GB each on Windows.
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+os.environ.setdefault("OMP_NUM_THREADS", "1")
+os.environ.setdefault("MKL_NUM_THREADS", "1")
+os.environ.setdefault("NUMEXPR_NUM_THREADS", "1")
+os.environ.setdefault("POLARS_MAX_THREADS", "2")
+
+import numpy as np  # noqa: E402
+import polars as pl  # noqa: E402
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SRC_DIR = REPO_ROOT / "src"
@@ -591,6 +600,78 @@ def _evaluate_stage2_spec(
         "contaminated_rel_paths": list(dres.contaminated_rel_paths),
         "reasons": list(dres.reasons),
         "decontam_dict": dres.to_dict(),
+    }
+
+
+def serialize_stage2_result(res: Mapping[str, Any]) -> dict[str, Any]:
+    r: RoutableCandidate = res["routable"]
+    packed_mh = r.precomputed_minhash
+    mh_json: list[Any] | None = None
+    if packed_mh is not None:
+        hv, scheme = packed_mh
+        mh_json = [hv.tolist(), str(hv.dtype), scheme]
+    return {
+        "candidate_id": str(res["candidate_id"]),
+        "routable": {
+            "candidate_id": r.candidate_id,
+            "module_or_repo": r.module_or_repo,
+            "source_type": r.source_type,
+            "version_or_sha": r.version_or_sha,
+            "repo_url": r.repo_url,
+            "author": r.author,
+            "license_status": r.license_status,
+            "spdx_license": r.spdx_license,
+            "contaminated": bool(r.contaminated),
+            "has_dangerous_hooks": bool(r.has_dangerous_hooks),
+            "stage_lock": r.stage_lock,
+            "quality_tier": r.quality_tier,
+            "impl_file_count": r.impl_file_count,
+            "test_file_count": r.test_file_count,
+            "test_block_count": r.test_block_count,
+            "is_wasm_self_contained": r.is_wasm_self_contained,
+            "precomputed_minhash": mh_json,
+        },
+        "contaminated": bool(res["contaminated"]),
+        "contaminated_rel_paths": list(res["contaminated_rel_paths"]),
+        "reasons": list(res["reasons"]),
+        "decontam_dict": dict(res["decontam_dict"]),
+    }
+
+
+def deserialize_stage2_result(d: Mapping[str, Any]) -> dict[str, Any]:
+    rd = d["routable"]
+    mh_json = rd.get("precomputed_minhash")
+    packed_mh: tuple[Any, Any] | None = None
+    if isinstance(mh_json, list) and len(mh_json) == 3:
+        hv_list, dtype_name, scheme = mh_json
+        packed_mh = (np.asarray(hv_list, dtype=np.dtype(str(dtype_name))), scheme)
+    routable = RoutableCandidate(
+        candidate_id=str(rd["candidate_id"]),
+        module_or_repo=str(rd["module_or_repo"]),
+        source_type=str(rd["source_type"]),  # type: ignore[arg-type]
+        version_or_sha=str(rd.get("version_or_sha", "")),
+        repo_url=str(rd.get("repo_url", "")),
+        author=str(rd.get("author", "")),
+        license_status=str(rd.get("license_status", "permissive")),
+        spdx_license=str(rd.get("spdx_license", "")),
+        contaminated=bool(rd.get("contaminated", False)),
+        has_dangerous_hooks=bool(rd.get("has_dangerous_hooks", False)),
+        stage_lock=str(rd.get("stage_lock", "")),
+        quality_tier=str(rd.get("quality_tier", "tier1_verified")),
+        files=(),
+        impl_file_count=rd.get("impl_file_count"),
+        test_file_count=rd.get("test_file_count"),
+        test_block_count=rd.get("test_block_count"),
+        is_wasm_self_contained=rd.get("is_wasm_self_contained"),
+        precomputed_minhash=packed_mh,
+    )
+    return {
+        "candidate_id": str(d["candidate_id"]),
+        "routable": routable,
+        "contaminated": bool(d["contaminated"]),
+        "contaminated_rel_paths": list(d.get("contaminated_rel_paths") or ()),
+        "reasons": list(d.get("reasons") or ()),
+        "decontam_dict": dict(d.get("decontam_dict") or {}),
     }
 
 
@@ -1343,48 +1424,67 @@ def run_full_harvest(args: argparse.Namespace) -> dict[str, Any]:
         router_cfg = load_split_router_config()
         s2_workers = min(4, max(1, workers))
         total_specs = len(stage2_specs)
+        s2_ckpt_path = checkpoints_dir / "stage2_stream.jsonl"
+        if not resume and s2_ckpt_path.exists():
+            s2_ckpt_path.unlink()
+        s2_done_map = _load_checkpoint_jsonl(s2_ckpt_path) if resume else {}
+        s2_ckpt_lock = threading.Lock()
+
+        ordered_s2: list[dict[str, Any] | None] = [None] * total_specs
+        s2_pending_work: list[tuple[int, dict[str, Any]]] = []
+        for idx, spec in enumerate(stage2_specs):
+            cid = str(spec["candidate_id"])
+            if cid in s2_done_map:
+                ordered_s2[idx] = deserialize_stage2_result(s2_done_map[cid])
+            else:
+                s2_pending_work.append((idx, spec))
+
+        resumed_s2_count = total_specs - len(s2_pending_work)
         print(
             f"  [Stage 2] Indexed {total_specs} permissive/docs candidate specs in "
-            f"{time.perf_counter() - t_s2:.1f}s; streaming disk->decontam->MinHash (workers={s2_workers})...",
+            f"{time.perf_counter() - t_s2:.1f}s (resumed={resumed_s2_count}, todo={len(s2_pending_work)}); "
+            f"streaming disk->decontam->MinHash (workers={s2_workers})...",
             flush=True,
         )
 
-        ordered_s2: list[dict[str, Any] | None] = [None] * total_specs
-        if s2_workers > 1 and total_specs >= 8:
+        if s2_workers > 1 and len(s2_pending_work) >= 8:
             in_flight_limit = max(s2_workers * 2, 8)
-            done_cnt = 0
-            next_idx = 0
+            done_cnt = resumed_s2_count
+            work_pos = 0
             pending: set[Any] = set()
             with ProcessPoolExecutor(
                 max_workers=s2_workers,
                 initializer=_init_stage2_stream_worker,
                 initargs=(decontam_idx, router_cfg),
             ) as ex:
-                while next_idx < total_specs and len(pending) < in_flight_limit:
-                    pending.add(ex.submit(_run_stage2_stream_worker, (next_idx, stage2_specs[next_idx])))
-                    next_idx += 1
+                while work_pos < len(s2_pending_work) and len(pending) < in_flight_limit:
+                    pending.add(ex.submit(_run_stage2_stream_worker, s2_pending_work[work_pos]))
+                    work_pos += 1
                 while pending:
                     completed, pending = wait(pending, return_when=FIRST_COMPLETED)
                     for fut in completed:
                         r_idx, r_val = fut.result()
                         ordered_s2[r_idx] = r_val
+                        _append_checkpoint_jsonl(s2_ckpt_path, s2_ckpt_lock, serialize_stage2_result(r_val))
                         done_cnt += 1
                         if done_cnt % 200 == 0 or done_cnt == total_specs:
                             print(
                                 f"  [Stage 2:stream] {done_cnt}/{total_specs} ({time.perf_counter() - t_s2:.1f}s)",
                                 flush=True,
                             )
-                        if next_idx < total_specs:
-                            pending.add(
-                                ex.submit(_run_stage2_stream_worker, (next_idx, stage2_specs[next_idx]))
-                            )
-                            next_idx += 1
+                        if work_pos < len(s2_pending_work):
+                            pending.add(ex.submit(_run_stage2_stream_worker, s2_pending_work[work_pos]))
+                            work_pos += 1
         else:
-            for idx, spec in enumerate(stage2_specs):
-                ordered_s2[idx] = _evaluate_stage2_spec(spec, decontam_idx, router_cfg, main_runner)
-                if (idx + 1) % 200 == 0 or (idx + 1) == total_specs:
+            done_cnt = resumed_s2_count
+            for idx, spec in s2_pending_work:
+                r_val = _evaluate_stage2_spec(spec, decontam_idx, router_cfg, main_runner)
+                ordered_s2[idx] = r_val
+                _append_checkpoint_jsonl(s2_ckpt_path, s2_ckpt_lock, serialize_stage2_result(r_val))
+                done_cnt += 1
+                if done_cnt % 200 == 0 or done_cnt == total_specs:
                     print(
-                        f"  [Stage 2:stream] {idx + 1}/{total_specs} ({time.perf_counter() - t_s2:.1f}s)",
+                        f"  [Stage 2:stream] {done_cnt}/{total_specs} ({time.perf_counter() - t_s2:.1f}s)",
                         flush=True,
                     )
 
