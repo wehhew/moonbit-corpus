@@ -161,6 +161,33 @@ def test_discover_org_and_community_github_repos_filtering_and_dedup() -> None:
     assert [s.repo for s in comm_specs] == ["mizchi/actrun"]
     assert comm_specs[0].spdx == "Apache-2.0"
 
+    # Partial-page resilience: if page 2 fails transiently, page 1 results are preserved!
+    def _flaky_page2_runner(endpoint: str, _paginate: bool) -> Any:
+        if "page=1" in endpoint:
+            return {
+                "total_count": 200,
+                "items": [
+                    {
+                        "full_name": f"acme/repo_{i}",
+                        "clone_url": f"https://github.com/acme/repo_{i}.git",
+                        "archived": False,
+                        "fork": False,
+                        "private": False,
+                        "stargazers_count": 100 - i,
+                        "license": {"spdx_id": "MIT"},
+                    }
+                    for i in range(100)
+                ],
+            }
+        raise RuntimeError("transient EOF on page 2")
+
+    partial_specs = discover_community_github_repos(
+        max_repos=150,
+        max_pages=3,
+        gh_runner=_flaky_page2_runner,
+    )
+    assert len(partial_specs) == 100
+
 
 def test_full_harvest_checkpoint_roundtrip_and_cli_help() -> None:
     mod = _load_full_harvest_module()
