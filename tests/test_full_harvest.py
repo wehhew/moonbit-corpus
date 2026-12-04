@@ -18,6 +18,7 @@ from mbcorpus.ingest.github_repos import (
     discover_community_github_repos,
     discover_org_permissive_repos,
 )
+from mbcorpus.io_utils import normalize_file_in_place
 from mbcorpus.quality.decontaminate import (
     CandidateFileInput,
     HoldoutCodeSnippet,
@@ -27,6 +28,8 @@ from mbcorpus.quality.decontaminate import (
 from mbcorpus.quality.split_router import (
     RoutableCandidate,
     decontaminate_and_route,
+    precompute_routing_features,
+    route_candidates,
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -414,8 +417,77 @@ def test_dollar_bar_multiline_string_decode_and_prefix_filter_parity() -> None:
     assert len(fast_hits) == 1
 
 
+def test_normalize_file_in_place_noop_on_clean_lf_and_rewrites_dirty(tmp_path: Path) -> None:
+    clean_fp = tmp_path / "clean.mbt"
+    clean_fp.write_bytes(b"pub fn ok() -> Int { 1 }\n")
+    st_before = clean_fp.stat()
+    out_clean = normalize_file_in_place(clean_fp)
+    st_after = clean_fp.stat()
+    assert out_clean == "pub fn ok() -> Int { 1 }\n"
+    assert st_after.st_mtime_ns == st_before.st_mtime_ns
+    assert st_after.st_ino == st_before.st_ino
+
+    dirty_fp = tmp_path / "dirty.mbt"
+    dirty_fp.write_bytes(b"\xef\xbb\xbfpub fn ok() -> Int {\r\n  1\r\n}\r\n")
+    out_dirty = normalize_file_in_place(dirty_fp)
+    assert out_dirty == "pub fn ok() -> Int {\n  1\n}\n"
+    assert dirty_fp.read_bytes() == b"pub fn ok() -> Int {\n  1\n}\n"
+
+
+def test_precompute_routing_features_matches_full_route_candidates() -> None:
+    full_cands: list[RoutableCandidate] = []
+    light_cands: list[RoutableCandidate] = []
+    for i in range(6):
+        files = (
+            CandidateFileInput(
+                rel_path="moon.mod",
+                content=f'name = "acme/m{i}"\nversion = "0.1.0"\n',
+            ),
+            CandidateFileInput(
+                rel_path="lib.mbt",
+                content=(
+                    f"pub fn calc_{i}(x : Int) -> Int {{ x * {i + 2} + 1 }}\n"
+                    f'test "t1_{i}" {{ assert_eq(calc_{i}(2), {2 * (i + 2) + 1}) }}\n'
+                    f'test "t2_{i}" {{ assert_eq(calc_{i}(3), {3 * (i + 2) + 1}) }}\n'
+                ),
+            ),
+        )
+        full_cands.append(
+            RoutableCandidate(
+                candidate_id=f"mc:acme/m{i}@0.1.0",
+                module_or_repo=f"acme/m{i}",
+                source_type="mooncakes",
+                version_or_sha="0.1.0",
+                files=files,
+            )
+        )
+        impl_c, test_fc, test_bc, is_wasm, packed_mh = precompute_routing_features(files)
+        light_cands.append(
+            RoutableCandidate(
+                candidate_id=f"mc:acme/m{i}@0.1.0",
+                module_or_repo=f"acme/m{i}",
+                source_type="mooncakes",
+                version_or_sha="0.1.0",
+                files=(),
+                impl_file_count=impl_c,
+                test_file_count=test_fc,
+                test_block_count=test_bc,
+                is_wasm_self_contained=is_wasm,
+                precomputed_minhash=packed_mh,
+            )
+        )
+
+    res_full = route_candidates(full_cands)
+    res_light = route_candidates(light_cands)
+    assert [r.to_row_dict() for r in res_full.records] == [r.to_row_dict() for r in res_light.records]
+    assert res_full.cpt_cluster_ids == res_light.cpt_cluster_ids
+    assert res_full.rl_cluster_ids == res_light.rl_cluster_ids
+
+
 def test_full_harvest_touched_files_are_utf8_without_bom_and_strict_lf() -> None:
     for rel in (
+        "src/mbcorpus/io_utils.py",
+        "src/mbcorpus/toolchain/module_runner.py",
         "src/mbcorpus/ingest/github_repos.py",
         "src/mbcorpus/export/proxy_eval.py",
         "src/mbcorpus/quality/decontaminate.py",

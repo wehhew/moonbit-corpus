@@ -160,6 +160,8 @@ class RoutableCandidate:
     impl_file_count: int | None = None
     test_file_count: int | None = None
     test_block_count: int | None = None
+    is_wasm_self_contained: bool | None = None
+    precomputed_minhash: tuple[Any, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -446,6 +448,26 @@ def _compute_candidate_minhash_worker(
     if mh is None:
         return idx, None
     return idx, (mh.hashvalues, getattr(mh, "scheme", None))
+
+
+def precompute_routing_features(
+    files: Sequence[CandidateFileInput],
+    config: SplitRouterConfig | None = None,
+) -> tuple[int, int, int, bool, tuple[Any, Any] | None]:
+    """Compute `(impl_file_count, test_file_count, test_block_count, is_wasm_self_contained,
+    packed_minhash)` so large-scale streaming callers can drop raw file strings from RAM
+    before invoking `route_candidates`.
+    """
+    cfg = config or load_split_router_config()
+    impl_c, test_fc, test_bc = _count_files_and_tests(files)
+    is_wasm = _is_wasm_self_contained_for_rl(files)
+    mh = _compute_candidate_minhash(
+        files,
+        num_perm=cfg.minhash_num_perm,
+        shingle_tokens=cfg.min_shingle_tokens,
+    )
+    packed_mh = (mh.hashvalues, getattr(mh, "scheme", None)) if mh is not None else None
+    return impl_c, test_fc, test_bc, is_wasm, packed_mh
 
 
 _NON_WASM_TARGETS: frozenset[str] = frozenset({"native", "c", "llvm", "js"})
@@ -840,10 +862,19 @@ def route_candidates(
         r_prefix = _root_module_prefix(cand.module_or_repo, author)
         s_lock = _resolve_candidate_stage_lock(cand, n_url, r_prefix, cfg)
 
-        auto_impl, auto_test_f, auto_test_b = _count_files_and_tests(cand.files)
-        impl_c = cand.impl_file_count if cand.impl_file_count is not None else auto_impl
-        test_fc = cand.test_file_count if cand.test_file_count is not None else auto_test_f
-        test_bc = cand.test_block_count if cand.test_block_count is not None else auto_test_b
+        if (
+            cand.impl_file_count is not None
+            and cand.test_file_count is not None
+            and cand.test_block_count is not None
+        ):
+            impl_c = cand.impl_file_count
+            test_fc = cand.test_file_count
+            test_bc = cand.test_block_count
+        else:
+            auto_impl, auto_test_f, auto_test_b = _count_files_and_tests(cand.files)
+            impl_c = cand.impl_file_count if cand.impl_file_count is not None else auto_impl
+            test_fc = cand.test_file_count if cand.test_file_count is not None else auto_test_f
+            test_bc = cand.test_block_count if cand.test_block_count is not None else auto_test_b
 
         norm_urls.append(n_url)
         authors.append(author)
@@ -873,22 +904,40 @@ def route_candidates(
         threshold=cfg.minhash_jaccard_threshold,
         num_perm=cfg.minhash_num_perm,
     )
-    if max_workers > 1 and n >= 8:
-        worker_count = min(max_workers, n)
+    indices_needing_mh: list[int] = []
+    for idx, cand in enumerate(clean_cands):
+        if cand.precomputed_minhash is not None:
+            hv, scheme = cand.precomputed_minhash
+            mh_kwargs: dict[str, Any] = {
+                "num_perm": cfg.minhash_num_perm,
+                "seed": 1,
+                "hashvalues": hv,
+            }
+            if scheme is not None:
+                mh_kwargs["scheme"] = scheme
+            mh = MinHash(**mh_kwargs)
+            minhashes[idx] = mh
+            lsh.insert(str(idx), mh)
+        elif cand.files:
+            indices_needing_mh.append(idx)
+
+    if max_workers > 1 and len(indices_needing_mh) >= 8:
+        worker_count = min(max_workers, len(indices_needing_mh))
         in_flight_limit = max(worker_count * 2, 8)
-        raw_hvs: list[Any] = [None] * n
-        done_cnt = 0
-        next_idx = 0
+        raw_hvs: dict[int, tuple[Any, Any] | None] = {}
+        done_cnt = n - len(indices_needing_mh)
+        pos = 0
         pending: set[Any] = set()
         with ProcessPoolExecutor(max_workers=worker_count) as ex:
-            while next_idx < n and len(pending) < in_flight_limit:
+            while pos < len(indices_needing_mh) and len(pending) < in_flight_limit:
+                c_idx = indices_needing_mh[pos]
                 pending.add(
                     ex.submit(
                         _compute_candidate_minhash_worker,
-                        (next_idx, clean_cands[next_idx].files, cfg.minhash_num_perm, cfg.min_shingle_tokens),
+                        (c_idx, clean_cands[c_idx].files, cfg.minhash_num_perm, cfg.min_shingle_tokens),
                     )
                 )
-                next_idx += 1
+                pos += 1
             while pending:
                 completed, pending = wait(pending, return_when=FIRST_COMPLETED)
                 for fut in completed:
@@ -897,18 +946,20 @@ def route_candidates(
                     done_cnt += 1
                     if progress_callback is not None:
                         progress_callback("minhash", done_cnt, n)
-                    if next_idx < n:
+                    if pos < len(indices_needing_mh):
+                        c_idx = indices_needing_mh[pos]
                         pending.add(
                             ex.submit(
                                 _compute_candidate_minhash_worker,
-                                (next_idx, clean_cands[next_idx].files, cfg.minhash_num_perm, cfg.min_shingle_tokens),
+                                (c_idx, clean_cands[c_idx].files, cfg.minhash_num_perm, cfg.min_shingle_tokens),
                             )
                         )
-                        next_idx += 1
-        for idx, packed_hv in enumerate(raw_hvs):
+                        pos += 1
+        for idx in indices_needing_mh:
+            packed_hv = raw_hvs.get(idx)
             if packed_hv is not None:
                 hv, scheme = packed_hv
-                mh_kwargs: dict[str, Any] = {
+                mh_kwargs = {
                     "num_perm": cfg.minhash_num_perm,
                     "seed": 1,
                     "hashvalues": hv,
@@ -919,7 +970,9 @@ def route_candidates(
                 minhashes[idx] = mh
                 lsh.insert(str(idx), mh)
     else:
-        for idx, cand in enumerate(clean_cands):
+        done_cnt = n - len(indices_needing_mh)
+        for idx in indices_needing_mh:
+            cand = clean_cands[idx]
             mh = _compute_candidate_minhash(
                 cand.files,
                 num_perm=cfg.minhash_num_perm,
@@ -928,8 +981,9 @@ def route_candidates(
             if mh is not None:
                 minhashes[idx] = mh
                 lsh.insert(str(idx), mh)
+            done_cnt += 1
             if progress_callback is not None:
-                progress_callback("minhash", idx + 1, n)
+                progress_callback("minhash", done_cnt, n)
 
     for idx, mh in minhashes.items():
         for nk in lsh.query(mh):
@@ -996,7 +1050,14 @@ def route_candidates(
         if total_test_blocks < cfg.min_test_blocks_for_rl:
             cluster_ineligible_reason[cid] = "insufficient_tests_for_rl"
             continue
-        if not any(_is_wasm_self_contained_for_rl(clean_cands[i].files) for i in idxs):
+        if not any(
+            (
+                clean_cands[i].is_wasm_self_contained
+                if clean_cands[i].is_wasm_self_contained is not None
+                else _is_wasm_self_contained_for_rl(clean_cands[i].files)
+            )
+            for i in idxs
+        ):
             cluster_ineligible_reason[cid] = "non_wasm_or_external_deps_for_rl"
             continue
 
