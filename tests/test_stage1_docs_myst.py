@@ -37,14 +37,7 @@ POST_CUTOFF_DATE = "2025-02-01T00:00:00Z"
 
 @pytest.fixture(scope="session")
 def bridge() -> MbtCoreBridge:
-    local_root = Path(__file__).resolve().parents[1]
-    shared_root = Path(r"F:\继续预训练强化学习")
-    if (local_root / "mbt_core" / ".mooncakes").exists():
-        root = local_root
-    elif (shared_root / "mbt_core").exists():
-        root = shared_root
-    else:
-        root = local_root
+    root = Path(__file__).resolve().parents[1]
     b = MbtCoreBridge(repo_root=root)
     b.ensure_built()
     return b
