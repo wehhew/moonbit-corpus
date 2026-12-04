@@ -18,6 +18,16 @@ from mbcorpus.ingest.github_repos import (
     discover_community_github_repos,
     discover_org_permissive_repos,
 )
+from mbcorpus.quality.decontaminate import (
+    CandidateFileInput,
+    HoldoutCodeSnippet,
+    HoldoutDecontamIndex,
+    tokenize_moonbit_for_decontam,
+)
+from mbcorpus.quality.split_router import (
+    RoutableCandidate,
+    decontaminate_and_route,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -305,10 +315,112 @@ def test_inference_mode_context_restores_use_cache_flags() -> None:
     assert m.training is True
 
 
+def test_parallel_decontaminate_and_route_bit_for_bit_parity() -> None:
+    holdout = HoldoutCodeSnippet(
+        benchmark="demo",
+        task_id="demo/holdout_1",
+        code=(
+            "pub fn unique_holdout_algo(xs : Array[Int]) -> Int {\n"
+            "  let mut acc = 1337\n"
+            "  for x in xs {\n"
+            "    if x > 42 {\n"
+            "      acc = acc + x * 7\n"
+            "    }\n"
+            "  }\n"
+            "  acc\n"
+            "}\n"
+        ),
+        tests='test "h1" {\n  assert_eq(unique_holdout_algo([10, 50, 60]), 2107)\n}\n',
+    )
+    idx = HoldoutDecontamIndex.build(extra_snippets=[holdout], run_moon_fmt=False)
+
+    candidates: list[RoutableCandidate] = []
+    for i in range(10):
+        if i == 0:
+            code = holdout.code.replace("unique_holdout_algo", "renamed_fn")
+        elif i in (1, 2):
+            code = (
+                "pub fn shared_fork_impl(n : Int) -> Int {\n"
+                "  let mut s = 0\n"
+                "  for k = 0; k < n; k = k + 1 { s = s + k * 3 }\n"
+                "  s\n"
+                "}\n"
+                'test "t1" { assert_eq(shared_fork_impl(5), 30) }\n'
+                'test "t2" { assert_eq(shared_fork_impl(6), 45) }\n'
+            )
+        else:
+            code = (
+                f"pub fn mod_fn_{i}(x : Int) -> Int {{ x + {i * 11 + 3} }}\n"
+                f'test "ta_{i}" {{ assert_eq(mod_fn_{i}(1), {i * 11 + 4}) }}\n'
+                f'test "tb_{i}" {{ assert_eq(mod_fn_{i}(2), {i * 11 + 5}) }}\n'
+            )
+        candidates.append(
+            RoutableCandidate(
+                candidate_id=f"mc:author{i}/pkg{i}@0.1.0",
+                module_or_repo=f"author{i}/pkg{i}",
+                source_type="mooncakes",
+                version_or_sha="0.1.0",
+                files=(CandidateFileInput(rel_path="lib.mbt", content=code),),
+            )
+        )
+
+    d1, r1 = decontaminate_and_route(candidates, idx, max_workers=1)
+    d2, r2 = decontaminate_and_route(candidates, idx, max_workers=2)
+
+    assert [d.to_dict() for d in d1] == [d.to_dict() for d in d2]
+    assert [r.to_row_dict() for r in r1.records] == [r.to_row_dict() for r in r2.records]
+    assert r1.excluded == r2.excluded
+    # Candidate 0 is contaminated by holdout; candidates 1 & 2 share the exact same cluster via MinHash LSH
+    assert d2[0].contaminated is True
+    by_id = {r.candidate_id: r for r in r2.records}
+    assert by_id["mc:author1/pkg1@0.1.0"].repo_cluster_id == by_id["mc:author2/pkg2@0.1.0"].repo_cluster_id
+
+
+def test_dollar_bar_multiline_string_decode_and_prefix_filter_parity() -> None:
+    prefix_pad = "// " + ("x" * 4096) + "\n"
+    src = (
+        prefix_pad
+        + 'pub fn greet() -> String {\n'
+        + '  $|hello\\nworld\n'
+        + '  $|line2\\t42\n'
+        + '}\n'
+    )
+    toks = tokenize_moonbit_for_decontam(src)
+    str_toks = [t for t in toks if t.kind == "STR"]
+    assert len(str_toks) == 1
+    assert str_toks[0].value == "hello\nworld\nline2\t42"
+
+    holdout = HoldoutCodeSnippet(
+        benchmark="demo",
+        task_id="demo/holdout_prefix",
+        code=(
+            "pub fn check_sum(a : Int, b : Int) -> Int {\n"
+            "  if a > b { return a * 19 + b }\n"
+            "  b * 19 + a\n"
+            "}\n"
+        ),
+        tests="",
+    )
+    idx = HoldoutDecontamIndex.build(extra_snippets=[holdout], run_moon_fmt=False)
+    sample = holdout.code.replace("check_sum", "my_fn").replace("a", "p").replace("b", "q")
+    fast_hits = idx.audit_code_text(sample, rel_path="sample.mbt")
+    idx._alpha_prefix_indexed_kgram_count = -1
+    fallback_hits = idx.audit_code_text(sample, rel_path="sample.mbt")
+    assert [
+        (h.reason, h.matched_benchmark_ids, h.candidate_rel_path) for h in fast_hits
+    ] == [
+        (h.reason, h.matched_benchmark_ids, h.candidate_rel_path) for h in fallback_hits
+    ]
+    assert len(fast_hits) == 1
+
+
 def test_full_harvest_touched_files_are_utf8_without_bom_and_strict_lf() -> None:
     for rel in (
         "src/mbcorpus/ingest/github_repos.py",
         "src/mbcorpus/export/proxy_eval.py",
+        "src/mbcorpus/quality/decontaminate.py",
+        "src/mbcorpus/quality/split_router.py",
+        "src/mbcorpus/quality/dedup.py",
         "scripts/run_full_harvest.py",
         "tests/test_full_harvest.py",
     ):

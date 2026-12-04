@@ -21,6 +21,7 @@ CPT, SFT, or RLVR splits:
 from __future__ import annotations
 
 from collections import defaultdict
+from concurrent.futures import ProcessPoolExecutor, wait, FIRST_COMPLETED
 from dataclasses import dataclass, field, replace
 import hashlib
 import json
@@ -28,7 +29,7 @@ import math
 from pathlib import Path
 import re
 import tempfile
-from typing import Any, Iterable, Literal, Mapping, Sequence
+from typing import Any, Callable, Iterable, Literal, Mapping, Sequence
 
 import yaml
 
@@ -842,7 +843,7 @@ def tokenize_moonbit_for_decontam(source: str) -> list[LexToken]:
                     ml_lines.append(text[i + 2 : seg_end])
                 else:
                     decoded_line, _ = _decode_escaped_segment(
-                        text[:seg_end], i + 2, stop_on_quote=False
+                        text[i + 2 : seg_end], 0, stop_on_quote=False
                     )
                     ml_lines.append(decoded_line)
                 if nl == -1:
@@ -1229,6 +1230,48 @@ def _canonicalize_window(window: Sequence[LexToken]) -> str:
     return " ".join(parts)
 
 
+def _extract_alpha_kgrams_from_tokens(
+    tokens: Sequence[LexToken],
+    k: int = 15,
+    *,
+    filter_generic_signatures: bool = True,
+) -> set[str]:
+    if k <= 0:
+        raise ValueError(f"k must be positive, got {k}")
+    if len(tokens) < k:
+        return set()
+    out: set[str] = set()
+    for start in range(len(tokens) - k + 1):
+        win = tokens[start : start + k]
+        if filter_generic_signatures and not _is_informative_window(win):
+            continue
+        out.add(_canonicalize_window(win))
+    return out
+
+
+def _extract_alpha_kgrams_with_prefixes_from_tokens(
+    tokens: Sequence[LexToken],
+    k: int = 15,
+    prefix_len: int = 4,
+    *,
+    filter_generic_signatures: bool = True,
+) -> tuple[set[str], set[str]]:
+    if k <= 0:
+        raise ValueError(f"k must be positive, got {k}")
+    if len(tokens) < k:
+        return set(), set()
+    plen = min(max(1, prefix_len), k)
+    out: set[str] = set()
+    prefixes: set[str] = set()
+    for start in range(len(tokens) - k + 1):
+        win = tokens[start : start + k]
+        if filter_generic_signatures and not _is_informative_window(win):
+            continue
+        out.add(_canonicalize_window(win))
+        prefixes.add(_canonicalize_window(win[:plen]))
+    return out, prefixes
+
+
 def extract_alpha_kgrams(
     source: str,
     k: int = 15,
@@ -1239,15 +1282,11 @@ def extract_alpha_kgrams(
     if k <= 0:
         raise ValueError(f"k must be positive, got {k}")
     tokens = tokenize_moonbit_for_decontam(source)
-    if len(tokens) < k:
-        return set()
-    out: set[str] = set()
-    for start in range(len(tokens) - k + 1):
-        win = tokens[start : start + k]
-        if filter_generic_signatures and not _is_informative_window(win):
-            continue
-        out.add(_canonicalize_window(win))
-    return out
+    return _extract_alpha_kgrams_from_tokens(
+        tokens,
+        k=k,
+        filter_generic_signatures=filter_generic_signatures,
+    )
 
 
 def extract_docstring_shingles(source: str, shingle_words: int = 15) -> set[str]:
@@ -1479,12 +1518,11 @@ def _consume_let_rhs(tokens: Sequence[LexToken], start_idx: int) -> tuple[list[L
     return list(tokens[start_idx:k]), k
 
 
-def extract_test_io_assertion_groups(source: str) -> list[tuple[tuple[str, ...], ...]]:
-    """Extract logical test assertions, where each assertion returns one or more equivalent
-    constant literal tuple aliases (e.g. `inspect(f(2), content="false")` emits ONE group
-    containing both `('I:2', 'S:false')` and `('I:2', 'B:false')` so multi-assertion suite
-    sizes are never double-counted).
-    """
+def _extract_test_io_assertion_groups_from_tokens(
+    tokens: Sequence[LexToken],
+    source: str,
+) -> list[tuple[tuple[str, ...], ...]]:
+    """Internal token-reusing implementation of `extract_test_io_assertion_groups`."""
     groups: list[tuple[tuple[str, ...], ...]] = []
 
     def _emit_group(candidates: Iterable[Sequence[str]]) -> None:
@@ -1498,7 +1536,6 @@ def extract_test_io_assertion_groups(source: str) -> list[tuple[tuple[str, ...],
         if uniq:
             groups.append(tuple(uniq))
 
-    tokens = tokenize_moonbit_for_decontam(source)
     n = len(tokens)
     let_bindings: dict[str, list[LexToken]] = {}
     i = 0
@@ -1642,27 +1679,52 @@ def extract_test_io_assertion_groups(source: str) -> list[tuple[tuple[str, ...],
         i += 1
 
     # Also extract `/// >>> call(...)\n/// expected` doctest pairs from docstrings
-    lines = _normalize_lf(source).splitlines()
-    ln_idx = 0
-    while ln_idx < len(lines):
-        s = lines[ln_idx].strip()
-        if s.startswith("///"):
-            body = s[3:].lstrip("|").strip()
-            if body.startswith(">>>"):
-                call_expr = body[3:].strip()
-                if ln_idx + 1 < len(lines):
-                    nxt = lines[ln_idx + 1].strip()
-                    if nxt.startswith("///"):
-                        exp_expr = nxt[3:].lstrip("|").strip()
-                        if exp_expr and not exp_expr.startswith(">>>"):
-                            in_lits = _collect_literal_atoms(tokenize_moonbit_for_decontam(call_expr))
-                            out_lits = _collect_literal_atoms(tokenize_moonbit_for_decontam(exp_expr))
-                            _emit_group([in_lits + out_lits])
-                            ln_idx += 2
-                            continue
-        ln_idx += 1
+    if ">>>" in source:
+        lines = _normalize_lf(source).splitlines()
+        ln_idx = 0
+        while ln_idx < len(lines):
+            s = lines[ln_idx].strip()
+            if s.startswith("///"):
+                body = s[3:].lstrip("|").strip()
+                if body.startswith(">>>"):
+                    call_expr = body[3:].strip()
+                    if ln_idx + 1 < len(lines):
+                        nxt = lines[ln_idx + 1].strip()
+                        if nxt.startswith("///"):
+                            exp_expr = nxt[3:].lstrip("|").strip()
+                            if exp_expr and not exp_expr.startswith(">>>"):
+                                in_lits = _collect_literal_atoms(tokenize_moonbit_for_decontam(call_expr))
+                                out_lits = _collect_literal_atoms(tokenize_moonbit_for_decontam(exp_expr))
+                                _emit_group([in_lits + out_lits])
+                                ln_idx += 2
+                                continue
+            ln_idx += 1
 
     return groups
+
+
+def extract_test_io_assertion_groups(source: str) -> list[tuple[tuple[str, ...], ...]]:
+    """Extract logical test assertions, where each assertion returns one or more equivalent
+    constant literal tuple aliases (e.g. `inspect(f(2), content="false")` emits ONE group
+    containing both `('I:2', 'S:false')` and `('I:2', 'B:false')` so multi-assertion suite
+    sizes are never double-counted).
+    """
+    tokens = tokenize_moonbit_for_decontam(source)
+    return _extract_test_io_assertion_groups_from_tokens(tokens, source)
+
+
+def _extract_test_io_fingerprints_from_tokens(
+    tokens: Sequence[LexToken],
+    source: str,
+) -> list[tuple[str, ...]]:
+    out: list[tuple[str, ...]] = []
+    seen: set[tuple[str, ...]] = set()
+    for grp in _extract_test_io_assertion_groups_from_tokens(tokens, source):
+        for tup in grp:
+            if tup not in seen:
+                seen.add(tup)
+                out.append(tup)
+    return out
 
 
 def extract_test_io_fingerprints(source: str) -> list[tuple[str, ...]]:
@@ -1916,6 +1978,51 @@ def _extract_code_views_from_candidate_file(rel_path: str, content: str) -> list
     return []
 
 
+def _canonicalize_window_slice(tokens: Sequence[LexToken], start: int, length: int) -> str:
+    """Apply window-local Alpha-renaming to `tokens[start : start + length]` without copying the slice."""
+    lident_map: dict[str, str] = {}
+    uident_map: dict[str, str] = {}
+    parts: list[str] = []
+
+    for idx in range(start, start + length):
+        tok = tokens[idx]
+        if tok.kind == "LIDENT":
+            if tok.value in _PRESERVED_LIDENTS:
+                parts.append(tok.value)
+            else:
+                mapped = lident_map.get(tok.value)
+                if mapped is None:
+                    mapped = f"$v{len(lident_map)}"
+                    lident_map[tok.value] = mapped
+                parts.append(mapped)
+        elif tok.kind == "UIDENT":
+            mapped_t = uident_map.get(tok.value)
+            if mapped_t is None:
+                mapped_t = f"$T{len(uident_map)}"
+                uident_map[tok.value] = mapped_t
+            parts.append(mapped_t)
+        elif tok.kind == "INT":
+            parts.append(f"I:{tok.value}")
+        elif tok.kind == "FLOAT":
+            parts.append(f"F:{tok.value}")
+        elif tok.kind == "STR":
+            if len(tok.value) > 24:
+                s_hash = hashlib.sha256(
+                    tok.value.encode("utf-8", errors="surrogatepass")
+                ).hexdigest()[:12]
+                parts.append(f"S:{s_hash}")
+            else:
+                parts.append(f"S:{tok.value}")
+        elif tok.kind == "CHAR":
+            parts.append(f"C:{tok.value}")
+        elif tok.kind == "BOOL":
+            parts.append(f"B:{tok.value}")
+        else:
+            parts.append(tok.value)
+
+    return " ".join(parts)
+
+
 class HoldoutDecontamIndex:
     """Compiled three-layer decontamination index over all locked holdout benchmarks."""
 
@@ -1925,6 +2032,9 @@ class HoldoutDecontamIndex:
             re.compile(pat) for pat in policy.repo_name_block_patterns
         ]
         self.alpha_kgram_to_tasks: dict[str, set[str]] = defaultdict(set)
+        self._alpha_prefix_len: int = min(4, max(1, policy.kgram_size))
+        self._alpha_prefix_set: set[str] = set()
+        self._alpha_prefix_indexed_kgram_count: int = 0
         self.doc_shingle_to_tasks: dict[str, set[str]] = defaultdict(set)
         self.high_spec_io_to_tasks: dict[tuple[str, ...], set[str]] = defaultdict(set)
         # Logical assertion groups per task: each group is a frozenset of equivalent alias tuples
@@ -2003,14 +2113,28 @@ class HoldoutDecontamIndex:
                     test_variants.append(next(ft_iter))
 
             for cv in code_variants:
-                for kg in extract_alpha_kgrams(cv, k=active_policy.kgram_size):
+                cv_toks = tokenize_moonbit_for_decontam(cv)
+                cv_kgs, cv_prefs = _extract_alpha_kgrams_with_prefixes_from_tokens(
+                    cv_toks,
+                    k=active_policy.kgram_size,
+                    prefix_len=index._alpha_prefix_len,
+                )
+                for kg in cv_kgs:
                     index.alpha_kgram_to_tasks[kg].add(task_id)
+                index._alpha_prefix_set.update(cv_prefs)
                 for ds in extract_docstring_shingles(cv, shingle_words=active_policy.docstring_shingle_words):
                     index.doc_shingle_to_tasks[ds].add(task_id)
 
             for tv in test_variants:
-                for kg in extract_alpha_kgrams(tv, k=active_policy.kgram_size):
+                tv_toks = tokenize_moonbit_for_decontam(tv)
+                tv_kgs, tv_prefs = _extract_alpha_kgrams_with_prefixes_from_tokens(
+                    tv_toks,
+                    k=active_policy.kgram_size,
+                    prefix_len=index._alpha_prefix_len,
+                )
+                for kg in tv_kgs:
                     index.alpha_kgram_to_tasks[kg].add(task_id)
+                index._alpha_prefix_set.update(tv_prefs)
 
             if active_policy.extract_test_io_fingerprints:
                 merged_groups: list[set[tuple[str, ...]]] = [
@@ -2037,6 +2161,7 @@ class HoldoutDecontamIndex:
                 if merged_groups:
                     index.task_io_suites[task_id] = tuple(frozenset(g) for g in merged_groups)
 
+        index._alpha_prefix_indexed_kgram_count = len(index.alpha_kgram_to_tasks)
         return index
 
     def check_metadata_blocklist(
@@ -2124,26 +2249,58 @@ class HoldoutDecontamIndex:
         sample_io = ""
 
         candidate_io_tuples: set[tuple[str, ...]] = set()
+        k_size = self.policy.kgram_size
+        plen = self._alpha_prefix_len
+        use_prefix_filter = (
+            bool(self._alpha_prefix_set)
+            and len(self.alpha_kgram_to_tasks) == self._alpha_prefix_indexed_kgram_count
+        )
+        prefix_set = self._alpha_prefix_set
+        alpha_map = self.alpha_kgram_to_tasks
+        check_kgrams = bool(alpha_map)
+        check_docs = bool(self.doc_shingle_to_tasks)
+        check_io = bool(
+            self.policy.extract_test_io_fingerprints
+            and (self.high_spec_io_to_tasks or self.any_io_to_tasks)
+        )
 
         for view in views:
-            for kg in extract_alpha_kgrams(view, k=self.policy.kgram_size):
-                tset = self.alpha_kgram_to_tasks.get(kg)
-                if tset:
-                    kgram_matched_tasks.update(tset)
-                    if not sample_kgram:
-                        sample_kgram = kg
+            tokens = tokenize_moonbit_for_decontam(view) if (check_kgrams or check_io) else ()
 
-            for ds in extract_docstring_shingles(
-                view, shingle_words=self.policy.docstring_shingle_words
-            ):
-                tset_d = self.doc_shingle_to_tasks.get(ds)
-                if tset_d:
-                    doc_matched_tasks.update(tset_d)
-                    if not sample_doc:
-                        sample_doc = ds
+            if check_kgrams and len(tokens) >= k_size:
+                if use_prefix_filter:
+                    for start in range(len(tokens) - k_size + 1):
+                        if _canonicalize_window_slice(tokens, start, plen) not in prefix_set:
+                            continue
+                        win = tokens[start : start + k_size]
+                        if not _is_informative_window(win):
+                            continue
+                        kg = _canonicalize_window(win)
+                        tset = alpha_map.get(kg)
+                        if tset:
+                            kgram_matched_tasks.update(tset)
+                            if not sample_kgram:
+                                sample_kgram = kg
+                else:
+                    for kg in _extract_alpha_kgrams_from_tokens(tokens, k=k_size):
+                        tset = alpha_map.get(kg)
+                        if tset:
+                            kgram_matched_tasks.update(tset)
+                            if not sample_kgram:
+                                sample_kgram = kg
 
-            if self.policy.extract_test_io_fingerprints:
-                for tup in extract_test_io_fingerprints(view):
+            if check_docs and "///" in view:
+                for ds in extract_docstring_shingles(
+                    view, shingle_words=self.policy.docstring_shingle_words
+                ):
+                    tset_d = self.doc_shingle_to_tasks.get(ds)
+                    if tset_d:
+                        doc_matched_tasks.update(tset_d)
+                        if not sample_doc:
+                            sample_doc = ds
+
+            if check_io:
+                for tup in _extract_test_io_fingerprints_from_tokens(tokens, view):
                     candidate_io_tuples.add(tup)
 
         if kgram_matched_tasks:
@@ -2265,23 +2422,82 @@ class HoldoutDecontamIndex:
         )
 
 
+_DECONTAM_WORKER_INDEX: HoldoutDecontamIndex | None = None
+_DECONTAM_WORKER_QUARANTINE_WHOLE: bool = False
+
+
+def _init_decontam_worker(
+    index: HoldoutDecontamIndex,
+    quarantine_whole_package_on_file_hit: bool,
+) -> None:
+    global _DECONTAM_WORKER_INDEX, _DECONTAM_WORKER_QUARANTINE_WHOLE
+    _DECONTAM_WORKER_INDEX = index
+    _DECONTAM_WORKER_QUARANTINE_WHOLE = quarantine_whole_package_on_file_hit
+
+
+def _run_decontam_worker(
+    item: tuple[int, CandidatePackageInput],
+) -> tuple[int, CandidateDecontamResult]:
+    idx, cand = item
+    assert _DECONTAM_WORKER_INDEX is not None
+    res = _DECONTAM_WORKER_INDEX.audit_candidate(
+        cand,
+        quarantine_whole_package_on_file_hit=_DECONTAM_WORKER_QUARANTINE_WHOLE,
+    )
+    return idx, res
+
+
 def decontaminate_candidates(
     candidates: Sequence[CandidatePackageInput],
     index: HoldoutDecontamIndex,
     *,
     quarantine_whole_package_on_file_hit: bool = False,
     report_path: Path | None = None,
+    max_workers: int = 1,
+    progress_callback: Callable[[int, int], None] | None = None,
 ) -> list[CandidateDecontamResult]:
     """Run three-layer holdout decontamination over a batch of candidates and optionally
     persist a deterministic UTF-8 (no BOM, LF) JSON audit report.
     """
-    results = [
-        index.audit_candidate(
-            cand,
-            quarantine_whole_package_on_file_hit=quarantine_whole_package_on_file_hit,
-        )
-        for cand in candidates
-    ]
+    total = len(candidates)
+    if max_workers > 1 and total >= 8:
+        worker_count = min(max_workers, total)
+        ordered: list[CandidateDecontamResult | None] = [None] * total
+        in_flight_limit = max(worker_count * 2, 8)
+        done_cnt = 0
+        next_idx = 0
+        pending: set[Any] = set()
+        with ProcessPoolExecutor(
+            max_workers=worker_count,
+            initializer=_init_decontam_worker,
+            initargs=(index, quarantine_whole_package_on_file_hit),
+        ) as ex:
+            while next_idx < total and len(pending) < in_flight_limit:
+                pending.add(ex.submit(_run_decontam_worker, (next_idx, candidates[next_idx])))
+                next_idx += 1
+            while pending:
+                completed, pending = wait(pending, return_when=FIRST_COMPLETED)
+                for fut in completed:
+                    r_idx, r_val = fut.result()
+                    ordered[r_idx] = r_val
+                    done_cnt += 1
+                    if progress_callback is not None:
+                        progress_callback(done_cnt, total)
+                    if next_idx < total:
+                        pending.add(ex.submit(_run_decontam_worker, (next_idx, candidates[next_idx])))
+                        next_idx += 1
+        results = [r for r in ordered if r is not None]
+    else:
+        results = []
+        for idx, cand in enumerate(candidates, start=1):
+            results.append(
+                index.audit_candidate(
+                    cand,
+                    quarantine_whole_package_on_file_hit=quarantine_whole_package_on_file_hit,
+                )
+            )
+            if progress_callback is not None:
+                progress_callback(idx, total)
 
     if report_path is not None:
         reason_counts: dict[str, int] = defaultdict(int)
