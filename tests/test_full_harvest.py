@@ -559,6 +559,33 @@ def test_precompute_routing_features_matches_full_route_candidates() -> None:
     assert res_full.rl_cluster_ids == res_light.rl_cluster_ids
 
 
+def test_cleanup_ephemeral_build_dirs_and_checkpoint_surrogate_safety(tmp_path: Path) -> None:
+    import threading
+
+    mod = _load_full_harvest_module()
+    mod_dir = tmp_path / "sample_mod"
+    (mod_dir / "_build" / "wasm").mkdir(parents=True)
+    (mod_dir / "_build" / "wasm" / "out.wasm").write_bytes(b"\x00asm")
+    (mod_dir / ".mooncakes" / "dep").mkdir(parents=True)
+    (mod_dir / ".mooncakes" / "dep" / "lib.mbt").write_text("pub fn d() -> Int { 1 }\n", encoding="utf-8")
+    (mod_dir / "lib.mbt").write_text("pub fn keep() -> Int { 2 }\n", encoding="utf-8")
+
+    mod._cleanup_ephemeral_build_dirs(mod_dir)
+    assert not (mod_dir / "_build").exists()
+    assert not (mod_dir / ".mooncakes").exists()
+    assert (mod_dir / "lib.mbt").is_file()
+
+    ckpt = tmp_path / "ckpt.jsonl"
+    mod._append_checkpoint_jsonl(
+        ckpt,
+        threading.Lock(),
+        {"candidate_id": "mc:acme/sur@0.1.0", "text": "safe_\udc00_text"},
+        retry_base_sec=0.0,
+    )
+    loaded = mod._load_checkpoint_jsonl(ckpt)
+    assert "mc:acme/sur@0.1.0" in loaded
+
+
 def test_full_harvest_touched_files_are_utf8_without_bom_and_strict_lf() -> None:
     for rel in (
         "src/mbcorpus/io_utils.py",

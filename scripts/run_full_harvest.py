@@ -281,13 +281,43 @@ def _load_checkpoint_jsonl(path: Path) -> dict[str, dict[str, Any]]:
     return records
 
 
-def _append_checkpoint_jsonl(path: Path, lock: threading.Lock, payload: Mapping[str, Any]) -> None:
-    line = json.dumps(payload, ensure_ascii=False) + "\n"
+def _append_checkpoint_jsonl(
+    path: Path,
+    lock: threading.Lock,
+    payload: Mapping[str, Any],
+    *,
+    max_retries: int = 5,
+    retry_base_sec: float = 0.5,
+) -> None:
+    line = json.dumps(payload, ensure_ascii=True) + "\n"
     with lock:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with open(path, "a", encoding="utf-8", newline="\n") as fh:
-            fh.write(line)
-            fh.flush()
+        last_exc: OSError | None = None
+        for attempt in range(max_retries):
+            try:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                with open(path, "a", encoding="utf-8", newline="\n") as fh:
+                    fh.write(line)
+                    fh.flush()
+                return
+            except OSError as exc:
+                last_exc = exc
+                if attempt + 1 < max_retries:
+                    time.sleep(retry_base_sec * (2**attempt))
+        if last_exc is not None:
+            raise last_exc
+
+
+def _cleanup_ephemeral_build_dirs(mod_dir: Path) -> None:
+    """Remove ephemeral `_build/` and `.mooncakes/` dirs created during offline compilation
+    so multi-thousand-module harvests never exhaust disk space.
+    """
+    for sub_name in ("_build", ".mooncakes"):
+        target = mod_dir / sub_name
+        if target.exists():
+            try:
+                force_rmtree(target)
+            except Exception:
+                pass
 
 
 # ---------------------------------------------------------------------------
@@ -1758,6 +1788,8 @@ def run_full_harvest(args: argparse.Namespace) -> dict[str, Any]:
             }
             _append_checkpoint_jsonl(s3_ckpt_path, s3_lock, payload)
             return payload
+        finally:
+            _cleanup_ephemeral_build_dirs(mdir)
 
         if not cls_res.accepted:
             payload = {
@@ -1789,29 +1821,41 @@ def run_full_harvest(args: argparse.Namespace) -> dict[str, Any]:
     if module_cpt_work:
         done_n = 0
         acc_n = 0
+        in_flight_limit = max(workers * 2, 4)
+        work_pos = 0
+        pending_map: dict[Any, tuple[dict[str, Any], dict[str, Any]]] = {}
         with ThreadPoolExecutor(max_workers=workers) as ex:
-            futs = {ex.submit(_process_cpt_module, item): item for item in module_cpt_work}
-            for fut in as_completed(futs):
-                row, info = futs[fut]
-                allowed = row.get("allowed_stages") or []
-                res = fut.result()
-                done_n += 1
-                cpt_tier_counts[str(res["quality_tier"])] += 1
-                if res["accepted"]:
-                    acc_n += 1
-                    for rdict in res["records"]:
-                        permissive_cpt_records.append(deserialize_cpt_record(rdict))
-                    if "sft" in allowed:
-                        accepted_sft_modules.append((row, Path(info["dir"])))
-                else:
-                    cpt_reject_reasons[str(res["rejection_reason"] or "unknown")] += 1
-                if done_n % 25 == 0 or done_n == len(module_cpt_work):
-                    print(
-                        f"  [Stage 3] {done_n}/{len(module_cpt_work)} done | "
-                        f"accepted={acc_n} | total_packs={len(permissive_cpt_records)} | "
-                        f"elapsed={time.perf_counter() - t_s3:.1f}s",
-                        flush=True,
-                    )
+            while work_pos < len(module_cpt_work) and len(pending_map) < in_flight_limit:
+                item = module_cpt_work[work_pos]
+                pending_map[ex.submit(_process_cpt_module, item)] = item
+                work_pos += 1
+            while pending_map:
+                completed, _ = wait(pending_map.keys(), return_when=FIRST_COMPLETED)
+                for fut in completed:
+                    row, info = pending_map.pop(fut)
+                    allowed = row.get("allowed_stages") or []
+                    res = fut.result()
+                    done_n += 1
+                    cpt_tier_counts[str(res["quality_tier"])] += 1
+                    if res["accepted"]:
+                        acc_n += 1
+                        for rdict in res["records"]:
+                            permissive_cpt_records.append(deserialize_cpt_record(rdict))
+                        if "sft" in allowed:
+                            accepted_sft_modules.append((row, Path(info["dir"])))
+                    else:
+                        cpt_reject_reasons[str(res["rejection_reason"] or "unknown")] += 1
+                    if done_n % 25 == 0 or done_n == len(module_cpt_work):
+                        print(
+                            f"  [Stage 3] {done_n}/{len(module_cpt_work)} done | "
+                            f"accepted={acc_n} | total_packs={len(permissive_cpt_records)} | "
+                            f"elapsed={time.perf_counter() - t_s3:.1f}s",
+                            flush=True,
+                        )
+                    if work_pos < len(module_cpt_work):
+                        item = module_cpt_work[work_pos]
+                        pending_map[ex.submit(_process_cpt_module, item)] = item
+                        work_pos += 1
 
     cpt_fin = main_cpt_builder.finalize_splits(
         permissive_cpt_records,
@@ -1914,22 +1958,32 @@ def run_full_harvest(args: argparse.Namespace) -> dict[str, Any]:
 
     if sft_work:
         done_n = 0
+        in_flight_limit = max(workers * 2, 4)
+        work_pos = 0
+        pending_sft: set[Any] = set()
         with ThreadPoolExecutor(max_workers=workers) as ex:
-            futs = [ex.submit(_process_sft_module, item) for item in sft_work]
-            for fut in as_completed(futs):
-                res = fut.result()
-                done_n += 1
-                for sdict in res.get("records") or ():
-                    sr = deserialize_sft_record(sdict)
-                    if sr.sha256 not in seen_sft_sha:
-                        seen_sft_sha.add(sr.sha256)
-                        all_sft_records.append(sr)
-                if done_n % 25 == 0 or done_n == len(sft_work):
-                    print(
-                        f"  [Stage 4] {done_n}/{len(sft_work)} modules | "
-                        f"sft_records={len(all_sft_records)} | elapsed={time.perf_counter() - t_s4:.1f}s",
-                        flush=True,
-                    )
+            while work_pos < len(sft_work) and len(pending_sft) < in_flight_limit:
+                pending_sft.add(ex.submit(_process_sft_module, sft_work[work_pos]))
+                work_pos += 1
+            while pending_sft:
+                completed, pending_sft = wait(pending_sft, return_when=FIRST_COMPLETED)
+                for fut in completed:
+                    res = fut.result()
+                    done_n += 1
+                    for sdict in res.get("records") or ():
+                        sr = deserialize_sft_record(sdict)
+                        if sr.sha256 not in seen_sft_sha:
+                            seen_sft_sha.add(sr.sha256)
+                            all_sft_records.append(sr)
+                    if done_n % 25 == 0 or done_n == len(sft_work):
+                        print(
+                            f"  [Stage 4] {done_n}/{len(sft_work)} modules | "
+                            f"sft_records={len(all_sft_records)} | elapsed={time.perf_counter() - t_s4:.1f}s",
+                            flush=True,
+                        )
+                    if work_pos < len(sft_work):
+                        pending_sft.add(ex.submit(_process_sft_module, sft_work[work_pos]))
+                        work_pos += 1
 
     sft_verify = verify_sft_records(all_sft_records, sft_pool)
     write_sft_parquet(all_sft_records, parquet_root / "sft_permissive" / "train-00000-of-00001.parquet")
@@ -2021,21 +2075,31 @@ def run_full_harvest(args: argparse.Namespace) -> dict[str, Any]:
 
     if rl_work:
         done_n = 0
+        in_flight_limit = max(workers * 2, 4)
+        work_pos = 0
+        pending_rl: set[Any] = set()
         with ThreadPoolExecutor(max_workers=workers) as ex:
-            futs = [ex.submit(_process_rl_module, item) for item in rl_work]
-            for fut in as_completed(futs):
-                res = fut.result()
-                done_n += 1
-                for tdict in res.get("tasks") or ():
-                    admitted_rl_tasks.append(deserialize_rlvr_record(tdict))
-                for rsn, cnt in (res.get("rejections") or {}).items():
-                    rl_reject_reasons[str(rsn)] += int(cnt)
-                if done_n % 20 == 0 or done_n == len(rl_work):
-                    print(
-                        f"  [Stage 5] {done_n}/{len(rl_work)} RL modules | "
-                        f"admitted_rl={len(admitted_rl_tasks)} | elapsed={time.perf_counter() - t_s5:.1f}s",
-                        flush=True,
-                    )
+            while work_pos < len(rl_work) and len(pending_rl) < in_flight_limit:
+                pending_rl.add(ex.submit(_process_rl_module, rl_work[work_pos]))
+                work_pos += 1
+            while pending_rl:
+                completed, pending_rl = wait(pending_rl, return_when=FIRST_COMPLETED)
+                for fut in completed:
+                    res = fut.result()
+                    done_n += 1
+                    for tdict in res.get("tasks") or ():
+                        admitted_rl_tasks.append(deserialize_rlvr_record(tdict))
+                    for rsn, cnt in (res.get("rejections") or {}).items():
+                        rl_reject_reasons[str(rsn)] += int(cnt)
+                    if done_n % 20 == 0 or done_n == len(rl_work):
+                        print(
+                            f"  [Stage 5] {done_n}/{len(rl_work)} RL modules | "
+                            f"admitted_rl={len(admitted_rl_tasks)} | elapsed={time.perf_counter() - t_s5:.1f}s",
+                            flush=True,
+                        )
+                    if work_pos < len(rl_work):
+                        pending_rl.add(ex.submit(_process_rl_module, rl_work[work_pos]))
+                        work_pos += 1
 
     write_rlvr_parquet(admitted_rl_tasks, parquet_root / "rl_verifiable" / "train-00000-of-00001.parquet")
 
