@@ -1,0 +1,1719 @@
+"""Reproducible, checkpoint-resumable full-scale MoonBit 1.0 corpus harvest (Stages 1-6).
+
+Orchestrates:
+  - Stage 1A: Official permissive repos + `moonbit-docs` full clone (`configs/sources.yaml`)
+  - Stage 1B: Full `mooncakes.io` registry sync (or `--max-mooncakes` subset) + dependency closure
+  - Stage 1C: Official org (`moonbitlang`, `moonbit-community`) & GitHub community MoonBit discovery
+              with automatic `SWE-AGI` holdout blocklist & URL deduplication
+  - Stage 1D: Physical `LICENSE` gate + dependency license propagation + `moonbit-docs` temporal audit
+  - Stage 2:  Locked holdout decontamination (`HumanEval`/`MBPP`/`McEval-Hard`/`SWE-AGI`) & cluster routing
+  - Stage 3:  Multi-threaded, JSONL-checkpointed CPT compilation/migration, dedup & 8% cluster cap
+  - Stage 4:  Multi-threaded, JSONL-checkpointed zero-warning SFT extraction (`docstring_to_code` + `compiler_repair`)
+  - Stage 5:  Multi-threaded, JSONL-checkpointed zero-privilege Wasm RLVR extraction + seam verification
+  - Stage 6:  Strict 5-Layer QA audit, local Hugging Face Parquet staging/verification, and optional upload
+"""
+
+from __future__ import annotations
+
+import argparse
+from collections import Counter, deque
+from concurrent.futures import ThreadPoolExecutor, as_completed
+import json
+import os
+from pathlib import Path
+import shutil
+import sys
+import tempfile
+import threading
+import time
+from typing import Any, Mapping
+import zipfile
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+SRC_DIR = REPO_ROOT / "src"
+if str(SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(SRC_DIR))
+
+from mbcorpus.builders.cpt_builder import (  # noqa: E402
+    CptCorpusBuilder,
+    CptCorpusRecord,
+)
+from mbcorpus.builders.rl_builder import (  # noqa: E402
+    RlvrTaskRecord,
+    build_rlvr_tasks_for_candidate,
+    write_rlvr_parquet,
+)
+from mbcorpus.builders.sft_builder import (  # noqa: E402
+    SftRecord,
+    build_compiler_repair_pairs,
+    build_docstring_to_code_pairs,
+    verify_sft_records,
+    write_sft_parquet,
+)
+from mbcorpus.export.eval_harness import (  # noqa: E402
+    download_and_load_hf_benchmarks,
+    extract_swe_agi_blocklist,
+)
+from mbcorpus.export.hf_exporter import (  # noqa: E402
+    HfStagingConfig,
+    publish_to_huggingface,
+    stage_huggingface_dataset,
+    verify_local_hf_staging,
+)
+from mbcorpus.ingest.docs_builder import build_moonbit_docs_corpus  # noqa: E402
+from mbcorpus.ingest.github_repos import (  # noqa: E402
+    OfficialRepoSpec,
+    SyncedRepoRecord,
+    _has_shallow_marker,
+    _repo_local_subdir_name,
+    discover_community_github_repos,
+    discover_org_permissive_repos,
+    get_head_sha,
+    load_official_repo_specs,
+    normalize_github_url,
+    verify_not_shallow,
+)
+from mbcorpus.ingest.mooncakes import (  # noqa: E402
+    fetch_api_modules,
+    parse_index_tree,
+    select_version_candidates,
+    sync_mooncakes_registry,
+)
+from mbcorpus.io_utils import (  # noqa: E402
+    force_rmtree,
+    iter_project_files,
+    read_text_bom_safe,
+    write_jsonl,
+    write_text_lf_nobom,
+)
+from mbcorpus.mbt_bridge import MbtCoreBridge  # noqa: E402
+from mbcorpus.quality.audit_report import (  # noqa: E402
+    QualityAuditConfig,
+    build_quality_report,
+    write_quality_report,
+    write_spot_check_markdown,
+)
+from mbcorpus.quality.decontaminate import (  # noqa: E402
+    CandidateFileInput,
+    HoldoutDecontamIndex,
+    load_decontam_policy,
+)
+from mbcorpus.quality.license_gate import (  # noqa: E402
+    ModuleLicenseAudit,
+    audit_module_directory,
+    propagate_dependency_licenses,
+    write_license_audit_report,
+)
+from mbcorpus.quality.split_router import (  # noqa: E402
+    RoutableCandidate,
+    decontaminate_and_route,
+    load_split_router_config,
+    verify_cluster_isolation,
+)
+from mbcorpus.rl_verifier.reward_server import (  # noqa: E402
+    RewardVerifierConfig,
+    RlvrRewardVerifier,
+    compute_score,
+)
+from mbcorpus.toolchain.migrator import SafeSyntaxMigrator  # noqa: E402
+from mbcorpus.toolchain.module_runner import ModuleWorkspaceRunner  # noqa: E402
+from mbcorpus.toolchain.snippet_pool import SnippetSandboxPool  # noqa: E402
+from mbcorpus.toolchain.win_job import run_bounded_subprocess  # noqa: E402
+
+
+# ---------------------------------------------------------------------------
+# Checkpoint JSON Serialization Helpers (Lossless Roundtrip)
+# ---------------------------------------------------------------------------
+
+
+def serialize_cpt_record(rec: CptCorpusRecord) -> dict[str, Any]:
+    return {
+        "id": rec.id,
+        "repo_cluster_id": rec.repo_cluster_id,
+        "assigned_stage": rec.assigned_stage,
+        "source_repo": rec.source_repo,
+        "source_version_or_sha": rec.source_version_or_sha,
+        "spdx_license": rec.spdx_license,
+        "moonc_version": rec.moonc_version,
+        "quality_tier": rec.quality_tier,
+        "sha256": rec.sha256,
+        "text": rec.text,
+        "doc_type": rec.doc_type,
+        "fim_spans": list(rec.fim_spans),
+        "token_count": int(rec.token_count),
+        "packed_units": [[k, v] for k, v in rec.packed_units],
+    }
+
+
+def deserialize_cpt_record(data: Mapping[str, Any]) -> CptCorpusRecord:
+    return CptCorpusRecord(
+        id=str(data["id"]),
+        repo_cluster_id=str(data["repo_cluster_id"]),
+        assigned_stage=str(data["assigned_stage"]),
+        source_repo=str(data["source_repo"]),
+        source_version_or_sha=str(data["source_version_or_sha"]),
+        spdx_license=str(data["spdx_license"]),
+        moonc_version=str(data["moonc_version"]),
+        quality_tier=data["quality_tier"],
+        sha256=str(data["sha256"]),
+        text=str(data["text"]),
+        doc_type=data["doc_type"],
+        fim_spans=tuple(dict(s) for s in (data.get("fim_spans") or ())),
+        token_count=int(data["token_count"]),
+        packed_units=tuple((str(pair[0]), str(pair[1])) for pair in (data.get("packed_units") or ())),
+    )
+
+
+def serialize_sft_record(rec: SftRecord) -> dict[str, Any]:
+    return {
+        "id": rec.id,
+        "repo_cluster_id": rec.repo_cluster_id,
+        "assigned_stage": rec.assigned_stage,
+        "source_repo": rec.source_repo,
+        "source_version_or_sha": rec.source_version_or_sha,
+        "spdx_license": rec.spdx_license,
+        "moonc_version": rec.moonc_version,
+        "quality_tier": rec.quality_tier,
+        "sha256": rec.sha256,
+        "messages": [dict(m) for m in rec.messages],
+        "task_type": rec.task_type,
+        "compile_verified": bool(rec.compile_verified),
+        "test_verified": bool(rec.test_verified),
+    }
+
+
+def deserialize_sft_record(data: Mapping[str, Any]) -> SftRecord:
+    return SftRecord(
+        id=str(data["id"]),
+        repo_cluster_id=str(data["repo_cluster_id"]),
+        assigned_stage="sft",
+        source_repo=str(data["source_repo"]),
+        source_version_or_sha=str(data["source_version_or_sha"]),
+        spdx_license=str(data["spdx_license"]),
+        moonc_version=str(data["moonc_version"]),
+        quality_tier=str(data["quality_tier"]),
+        sha256=str(data["sha256"]),
+        messages=[{"role": str(m["role"]), "content": str(m["content"])} for m in data["messages"]],
+        task_type=data["task_type"],
+        compile_verified=bool(data["compile_verified"]),
+        test_verified=bool(data["test_verified"]),
+    )
+
+
+def serialize_rlvr_record(rec: RlvrTaskRecord) -> dict[str, Any]:
+    return {
+        "id": rec.id,
+        "repo_cluster_id": rec.repo_cluster_id,
+        "assigned_stage": rec.assigned_stage,
+        "source_repo": rec.source_repo,
+        "source_version_or_sha": rec.source_version_or_sha,
+        "spdx_license": rec.spdx_license,
+        "moonc_version": rec.moonc_version,
+        "quality_tier": rec.quality_tier,
+        "sha256": rec.sha256,
+        "data_source": rec.data_source,
+        "rl_subsplit": rec.rl_subsplit,
+        "prompt": [dict(m) for m in rec.prompt],
+        "reward_model": dict(rec.reward_model),
+        "scaffold_files": dict(rec.scaffold_files),
+        "target_file": rec.target_file,
+        "public_tests": rec.public_tests,
+        "hidden_tests": rec.hidden_tests,
+        "expected_test_count": int(rec.expected_test_count),
+        "reference_solution": rec.reference_solution,
+    }
+
+
+def deserialize_rlvr_record(data: Mapping[str, Any]) -> RlvrTaskRecord:
+    return RlvrTaskRecord(
+        id=str(data["id"]),
+        repo_cluster_id=str(data["repo_cluster_id"]),
+        assigned_stage="rl",
+        source_repo=str(data["source_repo"]),
+        source_version_or_sha=str(data["source_version_or_sha"]),
+        spdx_license=str(data["spdx_license"]),
+        moonc_version=str(data["moonc_version"]),
+        quality_tier=str(data["quality_tier"]),
+        sha256=str(data["sha256"]),
+        data_source=str(data["data_source"]),
+        rl_subsplit=data["rl_subsplit"],
+        prompt=[{"role": str(m["role"]), "content": str(m["content"])} for m in data["prompt"]],
+        reward_model=dict(data["reward_model"]),
+        scaffold_files={str(k): str(v) for k, v in dict(data["scaffold_files"]).items()},
+        target_file=str(data["target_file"]),
+        public_tests=str(data["public_tests"]),
+        hidden_tests=str(data["hidden_tests"]),
+        expected_test_count=int(data["expected_test_count"]),
+        reference_solution=str(data["reference_solution"]),
+    )
+
+
+def _load_checkpoint_jsonl(path: Path) -> dict[str, dict[str, Any]]:
+    records: dict[str, dict[str, Any]] = {}
+    if not path.is_file():
+        return records
+    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        cid = obj.get("candidate_id")
+        if isinstance(cid, str) and cid:
+            records[cid] = obj
+    return records
+
+
+def _append_checkpoint_jsonl(path: Path, lock: threading.Lock, payload: Mapping[str, Any]) -> None:
+    line = json.dumps(payload, ensure_ascii=False) + "\n"
+    with lock:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, "a", encoding="utf-8", newline="\n") as fh:
+            fh.write(line)
+            fh.flush()
+
+
+# ---------------------------------------------------------------------------
+# Upstream Cloning, Zip Extraction & File Collection Helpers
+# ---------------------------------------------------------------------------
+
+
+def _git_proxy_args() -> list[str]:
+    proxy = os.environ.get("HTTPS_PROXY") or os.environ.get("HTTP_PROXY") or ""
+    if not proxy:
+        return []
+    return ["-c", f"http.proxy={proxy}", "-c", f"https.proxy={proxy}"]
+
+
+def _clone_or_reuse_repo(
+    spec: OfficialRepoSpec,
+    dest_root: Path,
+    *,
+    reuse_roots: list[Path] = [],
+    timeout_sec: float = 300.0,
+) -> SyncedRepoRecord | None:
+    slug = _repo_local_subdir_name(spec.repo)
+    repo_dir = (dest_root / slug).resolve()
+
+    # Check reusable cache roots first (e.g. `data/pilot/raw/official_repos`)
+    for r_root in reuse_roots:
+        cand = (r_root / slug).resolve()
+        if cand != repo_dir and (cand / ".git").exists() and not (repo_dir / ".git").exists():
+            try:
+                sha = get_head_sha(cand)
+                if spec.is_docs:
+                    verify_not_shallow(cand, auto_unshallow=False)
+                return SyncedRepoRecord(
+                    repo=spec.repo,
+                    url=spec.url,
+                    normalized_url=spec.normalized_url,
+                    local_dir=str(cand),
+                    head_sha=sha,
+                    spdx=spec.spdx,
+                    stage_lock=spec.stage_lock,
+                    is_docs=spec.is_docs,
+                    is_shallow=_has_shallow_marker(cand),
+                    skipped_duplicate=False,
+                )
+            except Exception:
+                pass
+
+    if (repo_dir / ".git").exists():
+        try:
+            sha = get_head_sha(repo_dir)
+            non_git = [x for x in repo_dir.iterdir() if x.name != ".git"]
+            if not non_git:
+                raise RuntimeError("Empty checkout")
+            if spec.is_docs:
+                verify_not_shallow(repo_dir, auto_unshallow=True)
+            return SyncedRepoRecord(
+                repo=spec.repo,
+                url=spec.url,
+                normalized_url=spec.normalized_url,
+                local_dir=str(repo_dir),
+                head_sha=sha,
+                spdx=spec.spdx,
+                stage_lock=spec.stage_lock,
+                is_docs=spec.is_docs,
+                is_shallow=_has_shallow_marker(repo_dir),
+                skipped_duplicate=False,
+            )
+        except Exception:
+            force_rmtree(repo_dir)
+    elif repo_dir.exists():
+        force_rmtree(repo_dir)
+
+    repo_dir.parent.mkdir(parents=True, exist_ok=True)
+    proxy_args = _git_proxy_args()
+    if spec.is_docs or spec.require_full_clone:
+        args = [
+            "git",
+            "clone",
+            *proxy_args,
+            "-c",
+            "core.symlinks=false",
+            "-c",
+            "core.autocrlf=false",
+            "--single-branch",
+            spec.url,
+            str(repo_dir),
+        ]
+    else:
+        args = [
+            "git",
+            "clone",
+            *proxy_args,
+            "-c",
+            "core.symlinks=false",
+            "-c",
+            "core.autocrlf=false",
+            "--depth",
+            "1",
+            "--single-branch",
+            spec.url,
+            str(repo_dir),
+        ]
+
+    res = run_bounded_subprocess(args, timeout_sec=timeout_sec, scrub_sensitive_env=True)
+    if res.returncode != 0:
+        force_rmtree(repo_dir)
+        return None
+
+    try:
+        if spec.is_docs:
+            verify_not_shallow(repo_dir, auto_unshallow=False)
+        sha = get_head_sha(repo_dir)
+    except Exception:
+        force_rmtree(repo_dir)
+        return None
+
+    return SyncedRepoRecord(
+        repo=spec.repo,
+        url=spec.url,
+        normalized_url=spec.normalized_url,
+        local_dir=str(repo_dir),
+        head_sha=sha,
+        spdx=spec.spdx,
+        stage_lock=spec.stage_lock,
+        is_docs=spec.is_docs,
+        is_shallow=_has_shallow_marker(repo_dir),
+        skipped_duplicate=False,
+    )
+
+
+def _safe_extract_zip(zip_path: Path, dest_dir: Path) -> int:
+    marker = dest_dir / ".mbcorpus_unpacked_ok"
+    if marker.is_file():
+        return sum(1 for _ in dest_dir.rglob("*") if _.is_file())
+    if dest_dir.exists():
+        force_rmtree(dest_dir)
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    dest_resolved = dest_dir.resolve()
+    extracted = 0
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        infos = [i for i in zf.infolist() if not i.is_dir()]
+        top_parts = {
+            Path(i.filename.replace("\\", "/").lstrip("/")).parts[0]
+            for i in infos
+            if Path(i.filename.replace("\\", "/").lstrip("/")).parts
+        }
+        has_root_mod = any(
+            i.filename.replace("\\", "/").lstrip("/") in ("moon.mod", "moon.mod.json")
+            for i in infos
+        )
+        strip_prefix = ""
+        if not has_root_mod and len(top_parts) == 1:
+            only_top = next(iter(top_parts))
+            if any(
+                i.filename.replace("\\", "/").lstrip("/")
+                in (f"{only_top}/moon.mod", f"{only_top}/moon.mod.json")
+                for i in infos
+            ):
+                strip_prefix = f"{only_top}/"
+
+        for info in infos:
+            rel_str = info.filename.replace("\\", "/").lstrip("/")
+            if strip_prefix and rel_str.startswith(strip_prefix):
+                rel_str = rel_str[len(strip_prefix) :]
+            if not rel_str or ".." in rel_str.split("/"):
+                continue
+            try:
+                out_fp = (dest_resolved / rel_str).resolve()
+                if dest_resolved not in out_fp.parents:
+                    continue
+                out_fp.parent.mkdir(parents=True, exist_ok=True)
+                with zf.open(info, "r") as src_f, open(out_fp, "wb") as dst_f:
+                    shutil.copyfileobj(src_f, dst_f)
+                extracted += 1
+            except OSError:
+                continue
+    marker.write_text(f"{extracted}\n", encoding="utf-8")
+    return extracted
+
+
+def _discover_moon_modules_in_repo(repo_dir: Path) -> list[Path]:
+    if (repo_dir / "moon.mod").is_file() or (repo_dir / "moon.mod.json").is_file():
+        return [repo_dir]
+    found = [fp.parent for fp in iter_project_files(repo_dir, filenames=("moon.mod", "moon.mod.json"))]
+    found_sorted = sorted(set(found), key=lambda p: len(p.parts))
+    top_mods: list[Path] = []
+    for p in found_sorted:
+        if not any(parent in p.parents for parent in top_mods):
+            top_mods.append(p)
+    return top_mods
+
+
+def _collect_candidate_files(mod_dir: Path) -> tuple[CandidateFileInput, ...]:
+    files: list[CandidateFileInput] = []
+    for fp in iter_project_files(
+        mod_dir,
+        suffixes=(".mbt", ".mbti", ".md"),
+        filenames=("moon.mod", "moon.pkg", "moon.mod.json", "moon.pkg.json"),
+    ):
+        try:
+            rel = fp.resolve().relative_to(mod_dir.resolve()).as_posix()
+            txt = read_text_bom_safe(fp)
+        except Exception:
+            continue
+        files.append(CandidateFileInput(rel_path=rel, content=txt))
+    return tuple(files)
+
+
+def _populate_offline_mooncakes_deps(
+    mod_dir: Path,
+    root_mod_name: str,
+    all_unpacked_by_name: Mapping[str, Path],
+    deps_by_name: Mapping[str, dict[str, str]],
+) -> int:
+    direct = list((deps_by_name.get(root_mod_name) or {}).keys())
+    if not direct:
+        return 0
+    visited: set[str] = set()
+    queue = list(direct)
+    copied = 0
+    mc_dir = mod_dir / ".mooncakes"
+    while queue:
+        dep = queue.pop(0)
+        if dep in visited or dep == root_mod_name:
+            continue
+        visited.add(dep)
+        src_dir = all_unpacked_by_name.get(dep)
+        if src_dir is None or not src_dir.is_dir():
+            continue
+        target_dir = mc_dir / dep
+        if not target_dir.exists():
+            try:
+                target_dir.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copytree(src_dir, target_dir, dirs_exist_ok=True)
+                copied += 1
+            except OSError:
+                continue
+        for sub_dep in (deps_by_name.get(dep) or {}).keys():
+            if sub_dep not in visited:
+                queue.append(sub_dep)
+    return copied
+
+
+def _collect_bounded_sft_files(
+    mod_dir: Path,
+    dirty_rels: set[str],
+    max_mbt_files: int = 12,
+) -> list[CandidateFileInput]:
+    mbti_files: list[CandidateFileInput] = []
+    mbt_files: list[CandidateFileInput] = []
+    for fp in sorted(iter_project_files(mod_dir, suffixes=(".mbt", ".mbti"))):
+        try:
+            rel = fp.resolve().relative_to(mod_dir.resolve()).as_posix()
+        except Exception:
+            continue
+        if rel in dirty_rels:
+            continue
+        low = rel.lower()
+        try:
+            txt = read_text_bom_safe(fp)
+        except Exception:
+            continue
+        if low.endswith(".mbti"):
+            mbti_files.append(CandidateFileInput(rel_path=rel, content=txt))
+        elif low.endswith(("_test.mbt", "_wbtest.mbt", "_bench.mbt")):
+            continue
+        else:
+            mbt_files.append(CandidateFileInput(rel_path=rel, content=txt))
+    return [*mbti_files, *mbt_files[:max_mbt_files]]
+
+
+# ---------------------------------------------------------------------------
+# Main Full-Scale Harvest Orchestrator
+# ---------------------------------------------------------------------------
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        description="Run reproducible, resumable full-scale MoonBit 1.0 corpus harvest (Stages 1-6)."
+    )
+    p.add_argument(
+        "--output-dir",
+        type=Path,
+        default=REPO_ROOT / "data" / "full_scale",
+        help="Root output directory for raw caches, checkpoints, Parquets, reports, and HF staging.",
+    )
+    p.add_argument(
+        "--sources-config",
+        type=Path,
+        default=REPO_ROOT / "configs" / "sources.yaml",
+        help="Path to configs/sources.yaml.",
+    )
+    p.add_argument(
+        "--holdout-config",
+        type=Path,
+        default=REPO_ROOT / "configs" / "holdout_benchmarks.yaml",
+        help="Path to configs/holdout_benchmarks.yaml.",
+    )
+    p.add_argument(
+        "--reuse-raw-dir",
+        type=Path,
+        default=None,
+        help="Optional existing raw cache dir (e.g. data/pilot/raw) to reuse cloned repos & zips.",
+    )
+    p.add_argument(
+        "--workers",
+        type=int,
+        default=min(8, max(2, (os.cpu_count() or 4) // 2)),
+        help="Concurrent worker threads for downloads, compilation, SFT, and RLVR verification.",
+    )
+    p.add_argument(
+        "--max-mooncakes",
+        type=int,
+        default=0,
+        help="Cap number of primary mooncakes.io modules (0 = ALL non-yanked indexed modules).",
+    )
+    p.add_argument(
+        "--max-community-repos",
+        type=int,
+        default=500,
+        help="Max community GitHub MoonBit repos to discover via GitHub Search API (0 = skip).",
+    )
+    p.add_argument(
+        "--skip-github-discovery",
+        action="store_true",
+        help="Skip GitHub org (moonbitlang/moonbit-community) and community Search API discovery.",
+    )
+    p.add_argument(
+        "--sft-max-files-per-module",
+        type=int,
+        default=12,
+        help="Max non-test .mbt files per verified module entered into SFT extraction.",
+    )
+    p.add_argument(
+        "--sft-max-mutations-per-file",
+        type=int,
+        default=3,
+        help="Max compiler_repair mutations per file during SFT synthesis.",
+    )
+    p.add_argument(
+        "--rl-max-tasks-per-candidate",
+        type=int,
+        default=8,
+        help="Max admitted RLVR tasks per RL-exclusive module.",
+    )
+    p.add_argument(
+        "--no-resume",
+        action="store_true",
+        help="Ignore existing JSONL stage checkpoints and recompute Stages 3-5 from scratch.",
+    )
+    p.add_argument(
+        "--hf-repo-id",
+        type=str,
+        default=None,
+        help="Optional Hugging Face dataset repo_id (e.g. 'org/moonbit-corpus') to publish after QA passes.",
+    )
+    p.add_argument(
+        "--public",
+        action="store_true",
+        help="Publish Hugging Face repository as public (default is private=True).",
+    )
+    return p
+
+
+def run_full_harvest(args: argparse.Namespace) -> dict[str, Any]:
+    t0 = time.perf_counter()
+    out_root = Path(args.output_dir).resolve()
+    raw_dir = out_root / "raw"
+    manifests_dir = out_root / "manifests"
+    checkpoints_dir = out_root / "checkpoints"
+    parquet_root = out_root / "parquet"
+    reports_dir = out_root / "reports"
+    staging_dir = out_root / "hf_staging"
+    for d in (raw_dir, manifests_dir, checkpoints_dir, parquet_root, reports_dir):
+        d.mkdir(parents=True, exist_ok=True)
+
+    reuse_raw = Path(args.reuse_raw_dir).resolve() if args.reuse_raw_dir else None
+    workers = max(1, int(args.workers))
+    resume = not bool(args.no_resume)
+
+    report: dict[str, Any] = {
+        "config": {
+            "output_dir": str(out_root),
+            "workers": workers,
+            "max_mooncakes": int(args.max_mooncakes),
+            "max_community_repos": int(args.max_community_repos),
+            "skip_github_discovery": bool(args.skip_github_discovery),
+            "resume": resume,
+        }
+    }
+
+    # Ensure mbt_core Wasm binary is built once on main thread before spawning worker threads
+    main_bridge = MbtCoreBridge(repo_root=REPO_ROOT)
+    main_bridge.ensure_built()
+
+    # =========================================================================
+    # Stage 1A: Official repos + moonbit-docs
+    # =========================================================================
+    print("[Stage 1A] Syncing official repos + moonbit-docs...", flush=True)
+    t_s1a = time.perf_counter()
+    permissive_specs, docs_spec, excluded_urls = load_official_repo_specs(args.sources_config)
+    swe_blocklist = extract_swe_agi_blocklist(args.holdout_config)
+    all_excluded_urls = set(excluded_urls)
+    for blocked_repo in swe_blocklist.blocked_repos:
+        norm_b = normalize_github_url(blocked_repo)
+        if norm_b:
+            all_excluded_urls.add(norm_b)
+
+    official_specs = list(permissive_specs)
+    if docs_spec is not None:
+        official_specs.append(docs_spec)
+
+    official_dest = raw_dir / "official_repos"
+    reuse_official_roots = [reuse_raw / "official_repos"] if (reuse_raw and (reuse_raw / "official_repos").is_dir()) else []
+
+    official_records: list[SyncedRepoRecord] = []
+    with ThreadPoolExecutor(max_workers=min(6, workers)) as ex:
+        futs = {
+            ex.submit(_clone_or_reuse_repo, sp, official_dest, reuse_roots=reuse_official_roots, timeout_sec=600.0): sp
+            for sp in official_specs
+        }
+        for fut in as_completed(futs):
+            rec = fut.result()
+            if rec is not None:
+                official_records.append(rec)
+
+    official_records.sort(key=lambda r: (r.is_docs, r.repo))
+    write_jsonl(manifests_dir / "official_repos.jsonl", (r.to_dict() for r in official_records))
+    print(f"  -> Synced {len(official_records)}/{len(official_specs)} official repos in {time.perf_counter() - t_s1a:.1f}s", flush=True)
+
+    # =========================================================================
+    # Stage 1B: Full mooncakes.io registry sync + dependency closure + unpack
+    # =========================================================================
+    print("[Stage 1B] Syncing mooncakes.io registry index + archives...", flush=True)
+    t_s1b = time.perf_counter()
+    index_dir = raw_dir / "mooncakes_index"
+    if not (index_dir / ".git").exists() and reuse_raw and (reuse_raw / "mooncakes_index" / ".git").exists():
+        shutil.copytree(reuse_raw / "mooncakes_index", index_dir, dirs_exist_ok=True)
+    if not (index_dir / ".git").exists():
+        if index_dir.exists():
+            force_rmtree(index_dir)
+        res_idx = run_bounded_subprocess(
+            [
+                "git",
+                "clone",
+                *_git_proxy_args(),
+                "-c",
+                "core.symlinks=false",
+                "-c",
+                "core.autocrlf=false",
+                "--depth",
+                "1",
+                "https://mooncakes.io/git/index",
+                str(index_dir),
+            ],
+            timeout_sec=300.0,
+            scrub_sensitive_env=True,
+        )
+        if res_idx.returncode != 0:
+            raise RuntimeError(f"mooncakes index clone failed: {res_idx.stderr}")
+    else:
+        run_bounded_subprocess(
+            ["git", "-C", str(index_dir), *_git_proxy_args(), "pull", "--ff-only"],
+            timeout_sec=120.0,
+            scrub_sensitive_env=True,
+        )
+
+    index_sha = get_head_sha(index_dir)
+    index_tree = parse_index_tree(index_dir)
+    try:
+        api_modules = fetch_api_modules(timeout_sec=60.0)
+    except Exception:
+        api_modules = {}
+
+    eligible_mc_names: list[str] = []
+    for mod_name, entries in sorted(index_tree.items()):
+        if swe_blocklist.is_module_blocked(mod_name):
+            continue
+        chosen = select_version_candidates(entries, api_meta=api_modules.get(mod_name), max_major_fallbacks=0)
+        if chosen:
+            eligible_mc_names.append(mod_name)
+
+    if args.max_mooncakes > 0:
+        primary_mc_names = eligible_mc_names[: args.max_mooncakes]
+    else:
+        primary_mc_names = eligible_mc_names
+
+    # Build transitive dependency closure for offline compilation
+    closure: set[str] = set(primary_mc_names)
+    q: deque[str] = deque(primary_mc_names)
+    while q:
+        cur = q.popleft()
+        entries = index_tree.get(cur) or []
+        chosen = select_version_candidates(entries, api_meta=api_modules.get(cur), max_major_fallbacks=0)
+        if not chosen:
+            continue
+        for dep_name in (chosen[0].deps or {}).keys():
+            if dep_name in index_tree and dep_name not in closure:
+                closure.add(dep_name)
+                q.append(dep_name)
+
+    zips_dir = raw_dir / "zips"
+    zips_dir.mkdir(parents=True, exist_ok=True)
+    if reuse_raw and (reuse_raw / "zips").is_dir():
+        for zf in (reuse_raw / "zips").rglob("*.zip"):
+            rel_z = zf.relative_to(reuse_raw / "zips")
+            dst_z = zips_dir / rel_z
+            if not dst_z.exists():
+                dst_z.parent.mkdir(parents=True, exist_ok=True)
+                try:
+                    os.link(zf, dst_z)
+                except OSError:
+                    shutil.copy2(zf, dst_z)
+
+    print(
+        f"  -> Index HEAD={index_sha[:10]}, indexed={len(index_tree)}, "
+        f"primary_selected={len(primary_mc_names)}, closure_total={len(closure)}",
+        flush=True,
+    )
+    user_moon_home = Path.home() / ".moon"
+    mc_summary = sync_mooncakes_registry(
+        raw_dir=raw_dir,
+        manifests_dir=manifests_dir,
+        moon_home=user_moon_home,
+        index_dir=index_dir,
+        max_major_fallbacks=0,
+        max_workers=max(8, workers),
+        module_filter=closure,
+        skip_git_sync=True,
+        skip_api_fetch=True,
+    )
+
+    unpacked_root = raw_dir / "mooncakes_unpacked"
+    unpacked_root.mkdir(parents=True, exist_ok=True)
+    mc_by_name: dict[str, dict[str, Any]] = {}
+    all_unpacked_by_name: dict[str, Path] = {}
+    deps_by_name: dict[str, dict[str, str]] = {}
+    ingested_repo_urls: set[str] = {r.normalized_url for r in official_records if r.normalized_url}
+
+    def _unpack_one(res: Any) -> dict[str, Any] | None:
+        if not res.ok or not res.zip_path or not res.zip_path.is_file():
+            return None
+        mod_name = res.entry.name
+        ver = res.entry.version
+        slug = f"{mod_name.replace('/', '__')}__{ver}"
+        dest = unpacked_root / slug
+        try:
+            fcnt = _safe_extract_zip(res.zip_path, dest)
+        except Exception:
+            return None
+        repo_url = res.entry.repository or (api_modules.get(mod_name) or {}).get("repository") or ""
+        return {
+            "module_name": mod_name,
+            "version": ver,
+            "unpacked_dir": str(dest),
+            "file_count": fcnt,
+            "declared_license": res.entry.license or "",
+            "repository": repo_url,
+            "deps": dict(res.entry.deps or {}),
+        }
+
+    with ThreadPoolExecutor(max_workers=max(8, workers)) as ex:
+        for rec in ex.map(_unpack_one, mc_summary.results):
+            if rec is None:
+                continue
+            mname = rec["module_name"]
+            mc_by_name[mname] = rec
+            all_unpacked_by_name[mname] = Path(rec["unpacked_dir"])
+            deps_by_name[mname] = rec["deps"]
+            norm_u = normalize_github_url(rec["repository"])
+            if norm_u:
+                ingested_repo_urls.add(norm_u)
+
+    print(
+        f"  -> Mooncakes ready in {time.perf_counter() - t_s1b:.1f}s: "
+        f"downloaded={mc_summary.downloaded_count}, cached={mc_summary.cached_count}, "
+        f"failed={mc_summary.failed_count}, unpacked={len(mc_by_name)}",
+        flush=True,
+    )
+
+    # =========================================================================
+    # Stage 1C: Official Org (`moonbitlang`, `moonbit-community`) & Community GitHub Discovery
+    # =========================================================================
+    community_records: list[SyncedRepoRecord] = []
+    if not args.skip_github_discovery:
+        print("[Stage 1C] Discovering moonbitlang/moonbit-community & GitHub community MoonBit repos...", flush=True)
+        t_s1c = time.perf_counter()
+        discovered_specs: list[OfficialRepoSpec] = []
+        try:
+            org_specs = discover_org_permissive_repos(
+                orgs=("moonbitlang", "moonbit-community"),
+                excluded_urls=all_excluded_urls,
+                already_ingested_urls=ingested_repo_urls,
+            )
+            discovered_specs.extend(org_specs)
+            for sp in org_specs:
+                ingested_repo_urls.add(sp.normalized_url)
+            print(f"  -> Discovered {len(org_specs)} additional org permissive repos", flush=True)
+        except Exception as exc:
+            print(f"  -> Org discovery skipped/warning: {exc}", flush=True)
+
+        if args.max_community_repos > 0:
+            try:
+                comm_specs = discover_community_github_repos(
+                    max_repos=int(args.max_community_repos),
+                    excluded_urls=all_excluded_urls,
+                    already_ingested_urls=ingested_repo_urls,
+                )
+                discovered_specs.extend(comm_specs)
+                print(f"  -> Discovered {len(comm_specs)} additional community GitHub repos", flush=True)
+            except Exception as exc:
+                print(f"  -> Community GitHub search skipped/warning: {exc}", flush=True)
+
+        community_dest = raw_dir / "community_repos"
+        if discovered_specs:
+            with ThreadPoolExecutor(max_workers=min(8, workers)) as ex:
+                futs = {
+                    ex.submit(_clone_or_reuse_repo, sp, community_dest, timeout_sec=180.0): sp
+                    for sp in discovered_specs
+                }
+                done_cnt = 0
+                for fut in as_completed(futs):
+                    done_cnt += 1
+                    rec = fut.result()
+                    if rec is not None:
+                        community_records.append(rec)
+                    if done_cnt % 50 == 0 or done_cnt == len(discovered_specs):
+                        print(
+                            f"  -> Cloned {done_cnt}/{len(discovered_specs)} discovered repos (ok={len(community_records)})",
+                            flush=True,
+                        )
+        community_records.sort(key=lambda r: r.repo)
+        write_jsonl(manifests_dir / "community_repos.jsonl", (r.to_dict() for r in community_records))
+        print(f"  -> Stage 1C finished in {time.perf_counter() - t_s1c:.1f}s (cloned={len(community_records)})", flush=True)
+
+    # =========================================================================
+    # Stage 1D: Strict Physical License Gate & Verified Docs Extraction
+    # =========================================================================
+    print("[Stage 1D] Running physical License Gate & moonbit-docs temporal audit...", flush=True)
+    t_s1d = time.perf_counter()
+    official_audits: dict[str, ModuleLicenseAudit] = {}
+    for rec in official_records:
+        if rec.is_docs:
+            continue
+        official_audits[rec.repo] = audit_module_directory(
+            Path(rec.local_dir),
+            module_name=rec.repo,
+            version=rec.head_sha[:12],
+            declared_spdx=rec.spdx,
+            repository=rec.url,
+            trusted_official_override=True,
+        )
+
+    community_audits: dict[str, ModuleLicenseAudit] = {}
+    for rec in community_records:
+        community_audits[rec.repo] = audit_module_directory(
+            Path(rec.local_dir),
+            module_name=rec.repo,
+            version=rec.head_sha[:12],
+            declared_spdx=rec.spdx,
+            repository=rec.url,
+            trusted_official_override=False,
+        )
+
+    mc_audits_raw: dict[str, ModuleLicenseAudit] = {}
+    for mname, mrec in mc_by_name.items():
+        mc_audits_raw[mname] = audit_module_directory(
+            Path(mrec["unpacked_dir"]),
+            module_name=mname,
+            version=str(mrec["version"]),
+            declared_spdx=str(mrec["declared_license"]),
+            deps=list(mrec["deps"].keys()),
+            repository=str(mrec["repository"]),
+            trusted_official_override=mname.lower().startswith("moonbitlang/"),
+        )
+    mc_audits = propagate_dependency_licenses(mc_audits_raw)
+
+    all_license_audits = [
+        *official_audits.values(),
+        *community_audits.values(),
+        *mc_audits.values(),
+    ]
+    write_license_audit_report(reports_dir / "license_audit.json", all_license_audits)
+
+    # Verified moonbit-docs extraction (cached to manifests/docs_verified.json on resume)
+    docs_cache_path = manifests_dir / "docs_verified.json"
+    docs_rec = next((r for r in official_records if r.is_docs), None)
+    verified_docs_list: list[dict[str, Any]] = []
+    if resume and docs_cache_path.is_file():
+        verified_docs_list = json.loads(read_text_bom_safe(docs_cache_path))
+    elif docs_rec is not None:
+        docs_pool = SnippetSandboxPool(
+            pool_dir=out_root / "docs_pool",
+            bridge=main_bridge,
+            pool_size=min(4, workers),
+            test_timeout_sec=15.0,
+        )
+        docs_res = build_moonbit_docs_corpus(
+            Path(docs_rec.local_dir),
+            pool=docs_pool,
+            bridge=main_bridge,
+        )
+        for d in docs_res.cc_by_sa_docs:
+            verified_docs_list.append(
+                {
+                    "rel_path": d.rel_path,
+                    "expanded_markdown": d.expanded_markdown,
+                }
+            )
+        write_text_lf_nobom(
+            docs_cache_path,
+            json.dumps(verified_docs_list, ensure_ascii=False, indent=2) + "\n",
+        )
+
+    primary_mc_set = set(primary_mc_names)
+    report["stage1"] = {
+        "elapsed_sec": round(time.perf_counter() - t_s1a, 2),
+        "official_repos_synced": len(official_records),
+        "mooncakes_total_indexed": len(index_tree),
+        "mooncakes_primary_selected": len(primary_mc_names),
+        "mooncakes_unpacked_closure": len(mc_by_name),
+        "mooncakes_primary_license_counts": dict(
+            Counter(mc_audits[n].status for n in primary_mc_set if n in mc_audits)
+        ),
+        "community_repos_cloned": len(community_records),
+        "community_license_counts": dict(Counter(a.status for a in community_audits.values())),
+        "verified_docs_cc_by_sa": len(verified_docs_list),
+    }
+    print(
+        f"  -> Stage 1D done in {time.perf_counter() - t_s1d:.1f}s | "
+        f"mc_primary_lic={report['stage1']['mooncakes_primary_license_counts']} | "
+        f"comm_lic={report['stage1']['community_license_counts']} | docs={len(verified_docs_list)}",
+        flush=True,
+    )
+
+    # =========================================================================
+    # Stage 2: Locked Holdout Decontamination & Cluster-Exclusive Routing
+    # =========================================================================
+    print("[Stage 2] Building HoldoutDecontamIndex and routing clusters...", flush=True)
+    t_s2 = time.perf_counter()
+    holdout_tasks = download_and_load_hf_benchmarks(args.holdout_config)
+    decontam_policy = load_decontam_policy(args.holdout_config, args.sources_config)
+    decontam_idx = HoldoutDecontamIndex.build(holdout_tasks, policy=decontam_policy, run_moon_fmt=False)
+    main_runner = ModuleWorkspaceRunner(bridge=main_bridge, timeout_sec=60.0)
+
+    routable_list: list[RoutableCandidate] = []
+    cand_dir_map: dict[str, dict[str, Any]] = {}
+
+    def _register_git_repo_candidates(
+        rec: SyncedRepoRecord,
+        aud: ModuleLicenseAudit,
+        *,
+        source_type: str,
+        prefix: str,
+        allow_markdown_only: bool,
+    ) -> None:
+        rdir = Path(rec.local_dir)
+        sub_mods = _discover_moon_modules_in_repo(rdir)
+        has_any_mbt = any(True for _ in iter_project_files(rdir, suffixes=(".mbt",)))
+        if not sub_mods or not has_any_mbt:
+            if not allow_markdown_only:
+                return
+            cid = f"{prefix}:{rec.repo}"
+            routable_list.append(
+                RoutableCandidate(
+                    candidate_id=cid,
+                    module_or_repo=rec.repo,
+                    source_type=source_type,
+                    version_or_sha=rec.head_sha,
+                    repo_url=rec.url,
+                    author=rec.repo.split("/", 1)[0],
+                    license_status=aud.status,
+                    spdx_license=aud.normalized_spdx or rec.spdx,
+                    contaminated=False,
+                    has_dangerous_hooks=False,
+                    stage_lock=rec.stage_lock,
+                    quality_tier="tier1_verified",
+                    files=_collect_candidate_files(rdir),
+                )
+            )
+            cand_dir_map[cid] = {"kind": "markdown_repo", "dir": str(rdir), "repo": rec.repo}
+            return
+
+        for mdir in sub_mods:
+            rel_sub = "" if mdir == rdir else mdir.relative_to(rdir).as_posix()
+            cid = f"{prefix}:{rec.repo}" if not rel_sub else f"{prefix}:{rec.repo}#{rel_sub}"
+            quarantined, _, _ = main_runner.inspect_security_and_metadata(mdir)
+            routable_list.append(
+                RoutableCandidate(
+                    candidate_id=cid,
+                    module_or_repo=rec.repo,
+                    source_type=source_type,
+                    version_or_sha=rec.head_sha,
+                    repo_url=rec.url,
+                    author=rec.repo.split("/", 1)[0],
+                    license_status=aud.status,
+                    spdx_license=aud.normalized_spdx or rec.spdx,
+                    contaminated=False,
+                    has_dangerous_hooks=bool(quarantined),
+                    stage_lock=rec.stage_lock,
+                    quality_tier="tier1_verified",
+                    files=_collect_candidate_files(mdir),
+                )
+            )
+            cand_dir_map[cid] = {"kind": "module", "dir": str(mdir), "repo": rec.repo}
+
+    for rec in official_records:
+        if rec.is_docs or rec.repo not in official_audits:
+            continue
+        _register_git_repo_candidates(
+            rec,
+            official_audits[rec.repo],
+            source_type="official_repo",
+            prefix="official",
+            allow_markdown_only=True,
+        )
+
+    for rec in community_records:
+        aud = community_audits.get(rec.repo)
+        if aud is None or aud.status != "permissive":
+            continue
+        _register_git_repo_candidates(
+            rec,
+            aud,
+            source_type="github_community",
+            prefix="gh",
+            allow_markdown_only=False,
+        )
+
+    for mname in sorted(primary_mc_set):
+        aud = mc_audits.get(mname)
+        mrec = mc_by_name.get(mname)
+        if aud is None or mrec is None:
+            continue
+        udir = Path(mrec["unpacked_dir"])
+        cid = f"mc:{mname}@{mrec['version']}"
+        quarantined, _, _ = main_runner.inspect_security_and_metadata(udir)
+        routable_list.append(
+            RoutableCandidate(
+                candidate_id=cid,
+                module_or_repo=mname,
+                source_type="mooncakes",
+                version_or_sha=str(mrec["version"]),
+                repo_url=str(mrec["repository"]),
+                author=mname.split("/", 1)[0],
+                license_status=aud.status,
+                spdx_license=aud.normalized_spdx or aud.declared_spdx or "",
+                contaminated=False,
+                has_dangerous_hooks=bool(quarantined),
+                stage_lock="auto",
+                quality_tier="tier1_verified",
+                files=_collect_candidate_files(udir),
+            )
+        )
+        cand_dir_map[cid] = {"kind": "module", "dir": str(udir), "repo": mname}
+
+    if verified_docs_list and docs_rec is not None:
+        cid_docs = "docs:moonbitlang/moonbit-docs"
+        routable_list.append(
+            RoutableCandidate(
+                candidate_id=cid_docs,
+                module_or_repo="moonbitlang/moonbit-docs",
+                source_type="official_docs",
+                version_or_sha=docs_rec.head_sha,
+                repo_url=docs_rec.url,
+                author="moonbitlang",
+                license_status="share_alike",
+                spdx_license="CC-BY-SA-4.0",
+                contaminated=False,
+                has_dangerous_hooks=False,
+                stage_lock="docs_cc_by_sa",
+                quality_tier="tier1_verified",
+                files=tuple(
+                    CandidateFileInput(rel_path=d["rel_path"], content=d["expanded_markdown"])
+                    for d in verified_docs_list
+                ),
+            )
+        )
+        cand_dir_map[cid_docs] = {"kind": "docs", "docs": verified_docs_list}
+
+    router_cfg = load_split_router_config()
+    decontam_results, routing_res = decontaminate_and_route(
+        routable_list,
+        decontam_idx,
+        router_config=router_cfg,
+        quarantine_whole_package_on_file_hit=False,
+        parquet_output_path=manifests_dir / "cluster_routing.parquet",
+        decontam_report_path=reports_dir / "decontam_report.json",
+        routing_summary_path=reports_dir / "routing_summary.json",
+    )
+    iso_stats = verify_cluster_isolation(routing_res)
+    dirty_paths_by_cid = {
+        dr.candidate_id: set(dr.contaminated_rel_paths) for dr in decontam_results
+    }
+    report["stage2"] = {
+        "elapsed_sec": round(time.perf_counter() - t_s2, 2),
+        "total_candidates_evaluated": len(routable_list),
+        "candidates_with_any_dirty_file": sum(1 for dr in decontam_results if dr.contaminated),
+        "excluded_by_router_count": len(routing_res.excluded),
+        "excluded_by_router_reasons": dict(Counter(e.reason for e in routing_res.excluded)),
+        "isolation_stats": iso_stats,
+    }
+    print(
+        f"  -> Stage 2 done in {report['stage2']['elapsed_sec']}s: "
+        f"routed={iso_stats['total_routed_candidates']}, clusters={iso_stats['total_clusters']}, "
+        f"rl_exclusive={iso_stats['rl_exclusive_cluster_count']}, excluded={len(routing_res.excluded)}",
+        flush=True,
+    )
+
+    # =========================================================================
+    # Stage 3: Multi-Threaded, Checkpointed CPT Corpus Builder
+    # =========================================================================
+    print(f"[Stage 3] Running multi-threaded CPT Builder (workers={workers})...", flush=True)
+    t_s3 = time.perf_counter()
+    routed_rows = [r.to_row_dict() for r in routing_res.records]
+    s3_ckpt_path = checkpoints_dir / "stage3_cpt.jsonl"
+    if not resume and s3_ckpt_path.exists():
+        s3_ckpt_path.unlink()
+    s3_done = _load_checkpoint_jsonl(s3_ckpt_path)
+    s3_lock = threading.Lock()
+    tls = threading.local()
+
+    def _get_thread_cpt_builder() -> CptCorpusBuilder:
+        b = getattr(tls, "cpt_builder", None)
+        if b is None:
+            t_bridge = MbtCoreBridge(repo_root=REPO_ROOT)
+            t_runner = ModuleWorkspaceRunner(bridge=t_bridge, timeout_sec=60.0)
+            t_migrator = SafeSyntaxMigrator(bridge=t_bridge)
+            b = CptCorpusBuilder(bridge=t_bridge, runner=t_runner, migrator=t_migrator)
+            tls.cpt_builder = b
+        return b
+
+    permissive_cpt_records: list[CptCorpusRecord] = []
+    docs_cpt_records: list[CptCorpusRecord] = []
+    cpt_tier_counts: Counter[str] = Counter()
+    cpt_reject_reasons: Counter[str] = Counter()
+    md_doc_outcomes: Counter[str] = Counter()
+    accepted_sft_modules: list[tuple[dict[str, Any], Path]] = []
+
+    module_cpt_work: list[tuple[dict[str, Any], dict[str, Any]]] = []
+    main_cpt_builder = CptCorpusBuilder(
+        bridge=main_bridge,
+        runner=main_runner,
+        migrator=SafeSyntaxMigrator(bridge=main_bridge),
+    )
+
+    for row in routed_rows:
+        cid = str(row["candidate_id"])
+        allowed = row.get("allowed_stages") or []
+        info = cand_dir_map.get(cid)
+        if not info:
+            continue
+        dirty_set = dirty_paths_by_cid.get(cid, set())
+        kind = info["kind"]
+
+        if kind == "docs":
+            for ditem in info["docs"]:
+                if ditem["rel_path"] in dirty_set:
+                    continue
+                _cfg, drec, drej = main_cpt_builder.build_markdown_document(
+                    ditem["rel_path"],
+                    ditem["expanded_markdown"],
+                    row,
+                    doc_type="doc_markdown",
+                )
+                if drec is not None:
+                    docs_cpt_records.append(drec)
+                    md_doc_outcomes["docs_cc_by_sa_accepted"] += 1
+                else:
+                    md_doc_outcomes[f"docs_cc_by_sa_rejected:{drej}"] += 1
+            continue
+
+        if "cpt" not in allowed:
+            continue
+
+        if kind == "markdown_repo":
+            rdir = Path(info["dir"])
+            for fp in sorted(iter_project_files(rdir, suffixes=(".mbt.md", ".md"))):
+                try:
+                    rel_p = fp.resolve().relative_to(rdir.resolve()).as_posix()
+                    if rel_p in dirty_set:
+                        continue
+                    _cfg, mrec, mrej = main_cpt_builder.build_markdown_document(
+                        rel_p, read_text_bom_safe(fp), row
+                    )
+                except Exception:
+                    continue
+                if mrec is not None:
+                    permissive_cpt_records.append(mrec)
+                    md_doc_outcomes["permissive_md_accepted"] += 1
+                else:
+                    md_doc_outcomes[f"permissive_md_rejected:{mrej}"] += 1
+            continue
+
+        if kind == "module":
+            if cid in s3_done:
+                cached = s3_done[cid]
+                cpt_tier_counts[str(cached.get("quality_tier") or "rejected")] += 1
+                if cached.get("accepted"):
+                    for rdict in cached.get("records") or ():
+                        permissive_cpt_records.append(deserialize_cpt_record(rdict))
+                    if "sft" in allowed:
+                        accepted_sft_modules.append((row, Path(info["dir"])))
+                else:
+                    cpt_reject_reasons[str(cached.get("rejection_reason") or "unknown")] += 1
+            else:
+                module_cpt_work.append((row, info))
+
+    print(
+        f"  -> CPT modules to process: {len(module_cpt_work)} (resumed from checkpoint: {len(s3_done)})",
+        flush=True,
+    )
+
+    def _process_cpt_module(item: tuple[dict[str, Any], dict[str, Any]]) -> dict[str, Any]:
+        row, info = item
+        cid = str(row["candidate_id"])
+        mdir = Path(info["dir"])
+        mname = str(row.get("module_or_repo") or "")
+        is_official = str(row.get("source_type") or "") == "official_repo"
+        dirty_set = dirty_paths_by_cid.get(cid, set())
+        builder = _get_thread_cpt_builder()
+
+        try:
+            if str(row.get("source_type") or "") == "mooncakes" and deps_by_name.get(mname):
+                _populate_offline_mooncakes_deps(mdir, mname, all_unpacked_by_name, deps_by_name)
+
+            if dirty_set:
+                with tempfile.TemporaryDirectory(prefix="mbcorpus_clean_mod_") as tmp_clean:
+                    clean_mdir = Path(tmp_clean) / "mod"
+                    shutil.copytree(mdir, clean_mdir, dirs_exist_ok=True)
+                    for d_rel in dirty_set:
+                        dp = clean_mdir / d_rel
+                        if dp.is_file():
+                            dp.unlink()
+                    recs, cls_res, mod_audit = builder.build_module_from_dir(
+                        clean_mdir, row, allow_small_curated=is_official
+                    )
+            else:
+                recs, cls_res, mod_audit = builder.build_module_from_dir(
+                    mdir, row, allow_small_curated=is_official
+                )
+        except Exception as exc:
+            payload = {
+                "candidate_id": cid,
+                "accepted": False,
+                "quality_tier": "rejected",
+                "rejection_reason": f"exception:{type(exc).__name__}",
+                "records": [],
+            }
+            _append_checkpoint_jsonl(s3_ckpt_path, s3_lock, payload)
+            return payload
+
+        if not cls_res.accepted:
+            payload = {
+                "candidate_id": cid,
+                "accepted": False,
+                "quality_tier": cls_res.quality_tier,
+                "rejection_reason": cls_res.rejection_reason or "unknown",
+                "records": [],
+            }
+        elif mod_audit is not None and not mod_audit.accepted:
+            payload = {
+                "candidate_id": cid,
+                "accepted": False,
+                "quality_tier": cls_res.quality_tier,
+                "rejection_reason": f"module_heuristic:{mod_audit.reason}",
+                "records": [],
+            }
+        else:
+            payload = {
+                "candidate_id": cid,
+                "accepted": True,
+                "quality_tier": cls_res.quality_tier,
+                "rejection_reason": None,
+                "records": [serialize_cpt_record(r) for r in recs],
+            }
+        _append_checkpoint_jsonl(s3_ckpt_path, s3_lock, payload)
+        return payload
+
+    if module_cpt_work:
+        done_n = 0
+        acc_n = 0
+        with ThreadPoolExecutor(max_workers=workers) as ex:
+            futs = {ex.submit(_process_cpt_module, item): item for item in module_cpt_work}
+            for fut in as_completed(futs):
+                row, info = futs[fut]
+                allowed = row.get("allowed_stages") or []
+                res = fut.result()
+                done_n += 1
+                cpt_tier_counts[str(res["quality_tier"])] += 1
+                if res["accepted"]:
+                    acc_n += 1
+                    for rdict in res["records"]:
+                        permissive_cpt_records.append(deserialize_cpt_record(rdict))
+                    if "sft" in allowed:
+                        accepted_sft_modules.append((row, Path(info["dir"])))
+                else:
+                    cpt_reject_reasons[str(res["rejection_reason"] or "unknown")] += 1
+                if done_n % 25 == 0 or done_n == len(module_cpt_work):
+                    print(
+                        f"  [Stage 3] {done_n}/{len(module_cpt_work)} done | "
+                        f"accepted={acc_n} | total_packs={len(permissive_cpt_records)} | "
+                        f"elapsed={time.perf_counter() - t_s3:.1f}s",
+                        flush=True,
+                    )
+
+    cpt_fin = main_cpt_builder.finalize_splits(
+        permissive_cpt_records,
+        docs_cpt_records,
+        parquet_root_dir=parquet_root,
+    )
+    report["stage3_cpt"] = {
+        "elapsed_sec": round(time.perf_counter() - t_s3, 2),
+        "module_tier_counts": dict(cpt_tier_counts),
+        "module_rejection_reasons": dict(cpt_reject_reasons.most_common(30)),
+        "markdown_documents": dict(md_doc_outcomes),
+        "pre_cap_permissive_packs": len(cpt_fin.permissive_dedup.kept),
+        "tokens_before_cap": cpt_fin.permissive_cap.total_tokens_before,
+        "tokens_after_cap": cpt_fin.permissive_cap.total_tokens_after,
+        "active_clusters": len(cpt_fin.permissive_cap.cluster_shares_after),
+        "max_cluster_share_after": round(
+            max(cpt_fin.permissive_cap.cluster_shares_after.values(), default=0.0), 6
+        ),
+        "final_cpt_permissive_records": len(cpt_fin.cpt_permissive),
+        "final_cpt_docs_cc_by_sa_records": len(cpt_fin.cpt_docs_cc_by_sa),
+        "final_cpt_docs_tokens": sum(r.token_count for r in cpt_fin.cpt_docs_cc_by_sa),
+    }
+    print(
+        f"  -> Stage 3 done in {report['stage3_cpt']['elapsed_sec']}s: "
+        f"cpt_permissive={len(cpt_fin.cpt_permissive)} packs ({cpt_fin.permissive_cap.total_tokens_after} toks "
+        f"across {len(cpt_fin.permissive_cap.cluster_shares_after)} clusters, max_share={report['stage3_cpt']['max_cluster_share_after']}), "
+        f"cpt_docs={len(cpt_fin.cpt_docs_cc_by_sa)}",
+        flush=True,
+    )
+
+    # =========================================================================
+    # Stage 4: Multi-Threaded, Checkpointed SFT Builder
+    # =========================================================================
+    print(f"[Stage 4] Running multi-threaded SFT Builder on {len(accepted_sft_modules)} verified modules...", flush=True)
+    t_s4 = time.perf_counter()
+    s4_ckpt_path = checkpoints_dir / "stage4_sft.jsonl"
+    if not resume and s4_ckpt_path.exists():
+        s4_ckpt_path.unlink()
+    s4_done = _load_checkpoint_jsonl(s4_ckpt_path)
+    s4_lock = threading.Lock()
+
+    sft_pool = SnippetSandboxPool(
+        pool_dir=out_root / "sft_pool",
+        bridge=main_bridge,
+        pool_size=workers,
+        test_timeout_sec=15.0,
+    )
+    all_sft_records: list[SftRecord] = []
+    seen_sft_sha: set[str] = set()
+    sft_work: list[tuple[dict[str, Any], Path]] = []
+
+    for row, mdir in accepted_sft_modules:
+        cid = str(row["candidate_id"])
+        if cid in s4_done:
+            for sdict in s4_done[cid].get("records") or ():
+                sr = deserialize_sft_record(sdict)
+                if sr.sha256 not in seen_sft_sha:
+                    seen_sft_sha.add(sr.sha256)
+                    all_sft_records.append(sr)
+        else:
+            sft_work.append((row, mdir))
+
+    print(f"  -> SFT modules to process: {len(sft_work)} (resumed: {len(s4_done)})", flush=True)
+
+    def _get_thread_bridge() -> MbtCoreBridge:
+        tb = getattr(tls, "bridge", None)
+        if tb is None:
+            tb = MbtCoreBridge(repo_root=REPO_ROOT)
+            tls.bridge = tb
+        return tb
+
+    def _process_sft_module(item: tuple[dict[str, Any], Path]) -> dict[str, Any]:
+        row, mdir = item
+        cid = str(row["candidate_id"])
+        dirty_set = dirty_paths_by_cid.get(cid, set())
+        t_bridge = _get_thread_bridge()
+        try:
+            bounded_files = _collect_bounded_sft_files(
+                mdir, dirty_set, max_mbt_files=int(args.sft_max_files_per_module)
+            )
+            doc_recs = build_docstring_to_code_pairs(
+                row, bounded_files, pool=sft_pool, bridge=t_bridge, decontam_index=decontam_idx
+            )
+            rep_recs = build_compiler_repair_pairs(
+                row,
+                bounded_files,
+                pool=sft_pool,
+                bridge=t_bridge,
+                decontam_index=decontam_idx,
+                max_mutations_per_file=int(args.sft_max_mutations_per_file),
+            )
+            payload = {
+                "candidate_id": cid,
+                "records": [serialize_sft_record(sr) for sr in (*doc_recs, *rep_recs)],
+            }
+        except Exception as exc:
+            payload = {"candidate_id": cid, "error": f"{type(exc).__name__}: {exc}", "records": []}
+        _append_checkpoint_jsonl(s4_ckpt_path, s4_lock, payload)
+        return payload
+
+    if sft_work:
+        done_n = 0
+        with ThreadPoolExecutor(max_workers=workers) as ex:
+            futs = [ex.submit(_process_sft_module, item) for item in sft_work]
+            for fut in as_completed(futs):
+                res = fut.result()
+                done_n += 1
+                for sdict in res.get("records") or ():
+                    sr = deserialize_sft_record(sdict)
+                    if sr.sha256 not in seen_sft_sha:
+                        seen_sft_sha.add(sr.sha256)
+                        all_sft_records.append(sr)
+                if done_n % 25 == 0 or done_n == len(sft_work):
+                    print(
+                        f"  [Stage 4] {done_n}/{len(sft_work)} modules | "
+                        f"sft_records={len(all_sft_records)} | elapsed={time.perf_counter() - t_s4:.1f}s",
+                        flush=True,
+                    )
+
+    sft_verify = verify_sft_records(all_sft_records, sft_pool)
+    write_sft_parquet(all_sft_records, parquet_root / "sft_permissive" / "train-00000-of-00001.parquet")
+    report["stage4_sft"] = {
+        "elapsed_sec": round(time.perf_counter() - t_s4, 2),
+        "eligible_modules_entered": len(accepted_sft_modules),
+        "total_sft_records": len(all_sft_records),
+        "verify_summary": sft_verify,
+    }
+    print(
+        f"  -> Stage 4 done in {report['stage4_sft']['elapsed_sec']}s: "
+        f"sft_records={len(all_sft_records)} ({sft_verify['task_type_counts']})",
+        flush=True,
+    )
+
+    # =========================================================================
+    # Stage 5: Multi-Threaded, Checkpointed RLVR Task Builder
+    # =========================================================================
+    rl_rows = [
+        r
+        for r in routed_rows
+        if str(r.get("assigned_cluster") or "") == "rl_exclusive_cluster"
+        and "rl" in (r.get("allowed_stages") or [])
+    ]
+    print(f"[Stage 5] Running multi-threaded RLVR Builder on {len(rl_rows)} RL-exclusive modules...", flush=True)
+    t_s5 = time.perf_counter()
+    s5_ckpt_path = checkpoints_dir / "stage5_rlvr.jsonl"
+    if not resume and s5_ckpt_path.exists():
+        s5_ckpt_path.unlink()
+    s5_done = _load_checkpoint_jsonl(s5_ckpt_path)
+    s5_lock = threading.Lock()
+
+    rl_pool = SnippetSandboxPool(
+        pool_dir=out_root / "rl_pool",
+        bridge=main_bridge,
+        pool_size=workers,
+        test_timeout_sec=15.0,
+    )
+    admitted_rl_tasks: list[RlvrTaskRecord] = []
+    rl_reject_reasons: Counter[str] = Counter()
+    rl_work: list[tuple[dict[str, Any], dict[str, Any]]] = []
+
+    for r_row in rl_rows:
+        cid = str(r_row["candidate_id"])
+        info = cand_dir_map.get(cid)
+        if not info or info["kind"] != "module":
+            continue
+        if cid in s5_done:
+            cached = s5_done[cid]
+            for tdict in cached.get("tasks") or ():
+                admitted_rl_tasks.append(deserialize_rlvr_record(tdict))
+            for rsn, cnt in (cached.get("rejections") or {}).items():
+                rl_reject_reasons[str(rsn)] += int(cnt)
+        else:
+            rl_work.append((r_row, info))
+
+    print(f"  -> RLVR modules to process: {len(rl_work)} (resumed: {len(s5_done)})", flush=True)
+
+    def _process_rl_module(item: tuple[dict[str, Any], dict[str, Any]]) -> dict[str, Any]:
+        r_row, info = item
+        cid = str(r_row["candidate_id"])
+        dirty_set = dirty_paths_by_cid.get(cid, set())
+        t_bridge = _get_thread_bridge()
+        try:
+            clean_cfiles = [
+                cf for cf in _collect_candidate_files(Path(info["dir"])) if cf.rel_path not in dirty_set
+            ]
+            b_res = build_rlvr_tasks_for_candidate(
+                r_row,
+                clean_cfiles,
+                pool=rl_pool,
+                bridge=t_bridge,
+                max_tasks_per_candidate=int(args.rl_max_tasks_per_candidate),
+            )
+            rej_counts = dict(Counter(rej.reason for rej in b_res.rejected))
+            payload = {
+                "candidate_id": cid,
+                "tasks": [serialize_rlvr_record(t) for t in b_res.tasks],
+                "rejections": rej_counts,
+            }
+        except Exception as exc:
+            payload = {
+                "candidate_id": cid,
+                "tasks": [],
+                "rejections": {f"exception:{type(exc).__name__}": 1},
+            }
+        _append_checkpoint_jsonl(s5_ckpt_path, s5_lock, payload)
+        return payload
+
+    if rl_work:
+        done_n = 0
+        with ThreadPoolExecutor(max_workers=workers) as ex:
+            futs = [ex.submit(_process_rl_module, item) for item in rl_work]
+            for fut in as_completed(futs):
+                res = fut.result()
+                done_n += 1
+                for tdict in res.get("tasks") or ():
+                    admitted_rl_tasks.append(deserialize_rlvr_record(tdict))
+                for rsn, cnt in (res.get("rejections") or {}).items():
+                    rl_reject_reasons[str(rsn)] += int(cnt)
+                if done_n % 20 == 0 or done_n == len(rl_work):
+                    print(
+                        f"  [Stage 5] {done_n}/{len(rl_work)} RL modules | "
+                        f"admitted_rl={len(admitted_rl_tasks)} | elapsed={time.perf_counter() - t_s5:.1f}s",
+                        flush=True,
+                    )
+
+    write_rlvr_parquet(admitted_rl_tasks, parquet_root / "rl_verifiable" / "train-00000-of-00001.parquet")
+
+    verifier = RlvrRewardVerifier(config=RewardVerifierConfig(pool_size=min(4, workers), test_timeout_sec=15.0))
+    seam_checks: list[dict[str, Any]] = []
+    for task in admitted_rl_tasks[:5]:
+        gt = task.reward_model["ground_truth"]
+        ref_score = compute_score(
+            task.data_source, f"```moonbit\n{task.reference_solution}\n```", gt, verifier=verifier
+        )
+        cheat_score = compute_score(
+            task.data_source, '```moonbit\npub fn x() -> Unit { abort("cheat") }\n```', gt, verifier=verifier
+        )
+        seam_checks.append(
+            {
+                "task_id": task.id,
+                "rl_subsplit": task.rl_subsplit,
+                "ref_score": ref_score,
+                "cheat_score": cheat_score,
+            }
+        )
+
+    rl_subsplits = Counter(t.rl_subsplit for t in admitted_rl_tasks)
+    report["stage5_rlvr"] = {
+        "elapsed_sec": round(time.perf_counter() - t_s5, 2),
+        "rl_exclusive_modules_entered": len(rl_rows),
+        "admitted_rlvr_tasks_total": len(admitted_rl_tasks),
+        "admitted_by_subsplit": dict(rl_subsplits),
+        "rejection_reason_counts": dict(rl_reject_reasons.most_common(20)),
+        "reward_server_seam_checks": seam_checks,
+    }
+    print(
+        f"  -> Stage 5 done in {report['stage5_rlvr']['elapsed_sec']}s: "
+        f"admitted_rl={len(admitted_rl_tasks)} ({dict(rl_subsplits)})",
+        flush=True,
+    )
+
+    # =========================================================================
+    # Stage 6: Strict 5-Layer QA Audit, HF Staging & Optional Private Upload
+    # =========================================================================
+    print("[Stage 6] Running strict 5-Layer QA Audit & HF Staging...", flush=True)
+    t_s6 = time.perf_counter()
+    prod_qa = build_quality_report(
+        cpt_permissive=cpt_fin.cpt_permissive,
+        cpt_docs_cc_by_sa=cpt_fin.cpt_docs_cc_by_sa,
+        sft_permissive=all_sft_records,
+        rl_verifiable=admitted_rl_tasks,
+        decontam_index=decontam_idx,
+        config=QualityAuditConfig(),
+    )
+    write_quality_report(reports_dir / "quality_report.json", prod_qa)
+    write_spot_check_markdown(
+        reports_dir / "spot_check_samples.md",
+        cpt_permissive=cpt_fin.cpt_permissive,
+        cpt_docs_cc_by_sa=cpt_fin.cpt_docs_cc_by_sa,
+        sft_permissive=all_sft_records,
+        rl_verifiable=admitted_rl_tasks,
+    )
+
+    if staging_dir.exists():
+        force_rmtree(staging_dir)
+    stage_huggingface_dataset(
+        staging_dir,
+        cpt_permissive=cpt_fin.cpt_permissive,
+        cpt_docs_cc_by_sa=cpt_fin.cpt_docs_cc_by_sa,
+        sft_permissive=all_sft_records,
+        rl_verifiable=admitted_rl_tasks,
+        license_audits=all_license_audits,
+        decontam_index=decontam_idx,
+        external_reports_dir=reports_dir,
+        config=HfStagingConfig(verify_after_write=True),
+    )
+    ver = verify_local_hf_staging(staging_dir)
+
+    pub_info: dict[str, Any] | None = None
+    if args.hf_repo_id:
+        pub = publish_to_huggingface(
+            staging_dir,
+            args.hf_repo_id,
+            private=not bool(args.public),
+            commit_message="Upload full-scale verified MoonBit 1.0 training corpus",
+        )
+        pub_info = pub.to_dict()
+
+    report["stage6_qa_and_staging"] = {
+        "elapsed_sec": round(time.perf_counter() - t_s6, 2),
+        "passed_static_gates": prod_qa.passed_static_gates,
+        "violations": list(prod_qa.violations),
+        "polars_row_counts": ver.polars_row_counts,
+        "hf_datasets_row_counts": ver.hf_row_counts,
+        "publish_result": pub_info,
+    }
+    report["total_elapsed_sec"] = round(time.perf_counter() - t0, 2)
+
+    write_text_lf_nobom(
+        out_root / "harvest_report.json",
+        json.dumps(report, ensure_ascii=False, indent=2) + "\n",
+    )
+    print(
+        f"[DONE Full Harvest] Total={report['total_elapsed_sec']}s | "
+        f"passed_static_gates={prod_qa.passed_static_gates} | rows={ver.hf_row_counts}",
+        flush=True,
+    )
+    return report
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_arg_parser()
+    args = parser.parse_args(argv)
+    run_full_harvest(args)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
