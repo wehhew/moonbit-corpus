@@ -291,14 +291,14 @@ def _clone_or_reuse_repo(
     spec: OfficialRepoSpec,
     dest_root: Path,
     *,
-    reuse_roots: list[Path] = [],
+    reuse_roots: list[Path] | None = None,
     timeout_sec: float = 300.0,
 ) -> SyncedRepoRecord | None:
     slug = _repo_local_subdir_name(spec.repo)
     repo_dir = (dest_root / slug).resolve()
 
     # Check reusable cache roots first (e.g. `data/pilot/raw/official_repos`)
-    for r_root in reuse_roots:
+    for r_root in reuse_roots or ():
         cand = (r_root / slug).resolve()
         if cand != repo_dir and (cand / ".git").exists() and not (repo_dir / ".git").exists():
             try:
@@ -793,6 +793,16 @@ def run_full_harvest(args: argparse.Namespace) -> dict[str, Any]:
         flush=True,
     )
     user_moon_home = Path.home() / ".moon"
+    t_dl_start = time.perf_counter()
+
+    def _on_mc_progress(done_cnt: int, total_cnt: int, _res: Any) -> None:
+        if done_cnt % 250 == 0 or done_cnt == total_cnt:
+            print(
+                f"  [Stage 1B] mooncakes archives {done_cnt}/{total_cnt} "
+                f"({time.perf_counter() - t_dl_start:.1f}s)",
+                flush=True,
+            )
+
     mc_summary = sync_mooncakes_registry(
         raw_dir=raw_dir,
         manifests_dir=manifests_dir,
@@ -803,6 +813,9 @@ def run_full_harvest(args: argparse.Namespace) -> dict[str, Any]:
         module_filter=closure,
         skip_git_sync=True,
         skip_api_fetch=True,
+        timeout_sec=30.0,
+        max_retries=2,
+        progress_callback=_on_mc_progress,
     )
 
     unpacked_root = raw_dir / "mooncakes_unpacked"
