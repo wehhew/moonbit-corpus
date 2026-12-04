@@ -22,13 +22,11 @@ from mbcorpus.toolchain.migrator import SafeSyntaxMigrator
 from mbcorpus.toolchain.snippet_pool import SnippetSandboxPool
 
 WORKTREE_ROOT = Path(__file__).resolve().parents[1]
-PARENT_REPO_ROOT = Path(r"F:\继续预训练强化学习")
 
 
 @pytest.fixture(scope="session")
 def bridge() -> MbtCoreBridge:
-    root = PARENT_REPO_ROOT if (PARENT_REPO_ROOT / "mbt_core").is_dir() else WORKTREE_ROOT
-    b = MbtCoreBridge(repo_root=root)
+    b = MbtCoreBridge(repo_root=WORKTREE_ROOT)
     b.ensure_built()
     return b
 
