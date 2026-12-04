@@ -269,6 +269,36 @@ def test_full_harvest_checkpoint_roundtrip_and_cli_help() -> None:
     )
     assert mod.deserialize_rlvr_record(mod.serialize_rlvr_record(rl)) == rl
 
+    impl_c, test_fc, test_bc, is_wasm, packed_mh = precompute_routing_features(
+        (CandidateFileInput(rel_path="lib.mbt", content="pub fn f(x : Int) -> Int { x + 1 }\n"),)
+    )
+    s2_orig = {
+        "candidate_id": "mc:acme/demo@0.1.0",
+        "routable": RoutableCandidate(
+            candidate_id="mc:acme/demo@0.1.0",
+            module_or_repo="acme/demo",
+            source_type="mooncakes",
+            version_or_sha="0.1.0",
+            files=(),
+            impl_file_count=impl_c,
+            test_file_count=test_fc,
+            test_block_count=test_bc,
+            is_wasm_self_contained=is_wasm,
+            precomputed_minhash=packed_mh,
+        ),
+        "contaminated": False,
+        "contaminated_rel_paths": [],
+        "reasons": [],
+        "decontam_dict": {"candidate_id": "mc:acme/demo@0.1.0", "contaminated": False},
+    }
+    s2_rt = mod.deserialize_stage2_result(mod.serialize_stage2_result(s2_orig))
+    assert s2_rt["candidate_id"] == s2_orig["candidate_id"]
+    assert s2_rt["routable"].impl_file_count == impl_c
+    assert s2_rt["routable"].is_wasm_self_contained == is_wasm
+    assert packed_mh is not None and s2_rt["routable"].precomputed_minhash is not None
+    assert (s2_rt["routable"].precomputed_minhash[0] == packed_mh[0]).all()
+    assert s2_rt["routable"].precomputed_minhash[1] == packed_mh[1]
+
 
 def test_inference_mode_context_restores_use_cache_flags() -> None:
     class _Cfg:
