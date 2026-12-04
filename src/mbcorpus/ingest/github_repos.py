@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
+import json
 from pathlib import Path
 import re
-from typing import Any, Iterable, Sequence
+from typing import Any, Callable, Iterable, Mapping, Sequence
 from urllib.parse import urlparse
 
 import yaml
@@ -493,3 +494,180 @@ def sync_official_repos(
         write_jsonl(manifest_out, (r.to_dict() for r in records))
 
     return records
+
+
+PERMISSIVE_GITHUB_SPDX: frozenset[str] = frozenset(
+    {
+        "Apache-2.0",
+        "MIT",
+        "BSD-2-Clause",
+        "BSD-3-Clause",
+        "ISC",
+        "0BSD",
+        "Unlicense",
+        "CC0-1.0",
+        "MIT-0",
+        "Zlib",
+        "BSL-1.0",
+    }
+)
+
+GhApiRunner = Callable[[str, bool], Any]
+
+
+def _default_gh_api_runner(endpoint: str, paginate: bool = False) -> Any:
+    """Invoke `gh api` to query GitHub REST/Search endpoints using authenticated CLI credentials."""
+    cmd = ["gh", "api"]
+    if paginate:
+        cmd.extend(["--paginate", "--slurp"])
+    cmd.append(endpoint)
+    res = run_bounded_subprocess(cmd, timeout_sec=90.0, scrub_sensitive_env=False)
+    if res.returncode != 0:
+        raise RuntimeError(f"gh api failed for {endpoint!r} (rc={res.returncode}): {res.stderr.strip()}")
+    parsed = json.loads(res.stdout)
+    if paginate and isinstance(parsed, list):
+        flattened: list[Any] = []
+        for page in parsed:
+            if isinstance(page, list):
+                flattened.extend(page)
+            elif isinstance(page, dict):
+                flattened.append(page)
+        return flattened
+    return parsed
+
+
+def _spec_from_github_repo_payload(
+    item: Mapping[str, Any],
+    *,
+    allowed_spdx: frozenset[str],
+    excluded_norm: set[str],
+    seen_norm: set[str],
+    min_stars: int = 0,
+    stage_lock: str = "auto",
+) -> OfficialRepoSpec | None:
+    if not isinstance(item, Mapping):
+        return None
+    if item.get("archived") or item.get("fork") or item.get("disabled") or item.get("private"):
+        return None
+    if int(item.get("stargazers_count") or 0) < min_stars:
+        return None
+    full_name = str(item.get("full_name") or "").strip()
+    if not full_name or "/" not in full_name:
+        return None
+    lic_obj = item.get("license")
+    spdx = str(lic_obj.get("spdx_id") or "").strip() if isinstance(lic_obj, Mapping) else ""
+    if spdx not in allowed_spdx:
+        return None
+    clone_url = str(item.get("clone_url") or f"https://github.com/{full_name}.git").strip()
+    norm = normalize_github_url(clone_url) or normalize_github_url(full_name)
+    if not norm or norm in excluded_norm or norm in seen_norm:
+        return None
+    seen_norm.add(norm)
+    return OfficialRepoSpec(
+        repo=full_name,
+        url=clone_url,
+        normalized_url=norm,
+        spdx=spdx,
+        stage_lock=stage_lock,
+        is_docs=False,
+        require_full_clone=False,
+    )
+
+
+def discover_org_permissive_repos(
+    orgs: Sequence[str] = ("moonbitlang", "moonbit-community"),
+    *,
+    excluded_urls: Iterable[str] = (),
+    already_ingested_urls: Iterable[str] = (),
+    allowed_spdx: frozenset[str] = PERMISSIVE_GITHUB_SPDX,
+    gh_runner: GhApiRunner | None = None,
+) -> list[OfficialRepoSpec]:
+    """Enumerate active, non-fork permissive repositories from official/community GitHub orgs.
+
+    Automatically filters out archived/forked repos, non-permissive licenses, `excluded_urls`
+    (such as `explicitly_excluded_repos` and `SWE-AGI` holdout repos), and any repository URL
+    already ingested from `configs/sources.yaml` or `mooncakes.io`.
+    """
+    runner = gh_runner or _default_gh_api_runner
+    excluded_norm = {
+        norm for u in excluded_urls if (norm := normalize_github_url(u))
+    }
+    seen_norm = {
+        norm for u in already_ingested_urls if (norm := normalize_github_url(u))
+    }
+    discovered: list[OfficialRepoSpec] = []
+    for org in orgs:
+        org_slug = org.strip()
+        if not org_slug:
+            continue
+        payload = runner(f"orgs/{org_slug}/repos?type=public&per_page=100", True)
+        if not isinstance(payload, list):
+            continue
+        for item in payload:
+            spec = _spec_from_github_repo_payload(
+                item,
+                allowed_spdx=allowed_spdx,
+                excluded_norm=excluded_norm,
+                seen_norm=seen_norm,
+                stage_lock="auto",
+            )
+            if spec is not None:
+                discovered.append(spec)
+    return discovered
+
+
+def discover_community_github_repos(
+    *,
+    max_repos: int = 500,
+    min_stars: int = 0,
+    excluded_urls: Iterable[str] = (),
+    already_ingested_urls: Iterable[str] = (),
+    allowed_spdx: frozenset[str] = PERMISSIVE_GITHUB_SPDX,
+    max_pages: int = 10,
+    gh_runner: GhApiRunner | None = None,
+) -> list[OfficialRepoSpec]:
+    """Search GitHub for active, non-fork permissive MoonBit repositories not yet in `mooncakes.io`.
+
+    Paginates `search/repositories?q=language:MoonBit+fork:false+archived:false&sort=stars&order=desc`
+    up to `max_pages` (GitHub caps Search API at 1,000 results per query) and deduplicates via
+    `normalize_github_url`. All discovered repositories still undergo physical `LICENSE` verification
+    and holdout decontamination downstream.
+    """
+    if max_repos <= 0 or max_pages <= 0:
+        return []
+    runner = gh_runner or _default_gh_api_runner
+    excluded_norm = {
+        norm for u in excluded_urls if (norm := normalize_github_url(u))
+    }
+    seen_norm = {
+        norm for u in already_ingested_urls if (norm := normalize_github_url(u))
+    }
+    discovered: list[OfficialRepoSpec] = []
+    clamped_pages = min(max_pages, 10)
+    for page in range(1, clamped_pages + 1):
+        if len(discovered) >= max_repos:
+            break
+        endpoint = (
+            "search/repositories"
+            f"?q=language:MoonBit+fork:false+archived:false&sort=stars&order=desc&per_page=100&page={page}"
+        )
+        payload = runner(endpoint, False)
+        items = payload.get("items") if isinstance(payload, Mapping) else None
+        if not isinstance(items, list) or not items:
+            break
+        for item in items:
+            if len(discovered) >= max_repos:
+                break
+            spec = _spec_from_github_repo_payload(
+                item,
+                allowed_spdx=allowed_spdx,
+                excluded_norm=excluded_norm,
+                seen_norm=seen_norm,
+                min_stars=min_stars,
+                stage_lock="auto",
+            )
+            if spec is not None:
+                discovered.append(spec)
+        if len(items) < 100:
+            break
+    return discovered

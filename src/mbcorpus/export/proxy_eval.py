@@ -1072,15 +1072,21 @@ class HfPeftTrlProxyRunner:
         """
         was_training = bool(getattr(model, "training", False))
         was_gc = bool(getattr(model, "is_gradient_checkpointing", False))
+        has_cfg = hasattr(model, "config")
+        prev_use_cache = getattr(model.config, "use_cache", None) if has_cfg else None
+        has_base_cfg = hasattr(model, "base_model") and hasattr(model.base_model, "config")
+        prev_base_use_cache = (
+            getattr(model.base_model.config, "use_cache", None) if has_base_cfg else None
+        )
         did_merge = False
 
         if was_gc and hasattr(model, "gradient_checkpointing_disable"):
             model.gradient_checkpointing_disable()
         if hasattr(model, "eval"):
             model.eval()
-        if hasattr(model, "config"):
+        if has_cfg:
             model.config.use_cache = True
-        if hasattr(model, "base_model") and hasattr(model.base_model, "config"):
+        if has_base_cfg:
             model.base_model.config.use_cache = True
         if hasattr(model, "merge_adapter") and hasattr(model, "unmerge_adapter"):
             already_merged = bool(getattr(getattr(model, "base_model", None), "merged", False))
@@ -1092,6 +1098,10 @@ class HfPeftTrlProxyRunner:
         finally:
             if did_merge:
                 model.unmerge_adapter()
+            if has_cfg:
+                model.config.use_cache = prev_use_cache
+            if has_base_cfg:
+                model.base_model.config.use_cache = prev_base_use_cache
             if was_gc and hasattr(model, "gradient_checkpointing_enable"):
                 model.gradient_checkpointing_enable()
             if was_training and hasattr(model, "train"):
@@ -1636,7 +1646,11 @@ class HfPeftTrlProxyRunner:
                     if low_vram_gpu
                     else self.config.max_new_tokens
                 )
-                effective_rl_grad_accum = max(2, self.config.gradient_accumulation_steps // 2)
+                effective_rl_grad_accum = (
+                    max(2, self.config.gradient_accumulation_steps // 2)
+                    if low_vram_gpu
+                    else 1
+                )
                 max_rl_prompt_chars = max(
                     1024, (self.config.max_seq_length - effective_rl_max_comp) * 3
                 )
