@@ -675,12 +675,69 @@ def deserialize_stage2_result(d: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
+def _evaluate_stage2_spec_resilient(
+    spec: Mapping[str, Any],
+    decontam_idx: HoldoutDecontamIndex,
+    router_cfg: SplitRouterConfig,
+    runner: ModuleWorkspaceRunner,
+    *,
+    max_io_retries: int = 3,
+    retry_base_sec: float = 0.5,
+) -> dict[str, Any]:
+    last_err: OSError | None = None
+    for attempt in range(max_io_retries):
+        try:
+            return _evaluate_stage2_spec(spec, decontam_idx, router_cfg, runner)
+        except OSError as exc:
+            last_err = exc
+            if attempt + 1 < max_io_retries:
+                time.sleep(retry_base_sec * (2**attempt))
+
+    cid = str(spec["candidate_id"])
+    routable = RoutableCandidate(
+        candidate_id=cid,
+        module_or_repo=str(spec["module_or_repo"]),
+        source_type=str(spec["source_type"]),  # type: ignore[arg-type]
+        version_or_sha=str(spec["version_or_sha"]),
+        repo_url=str(spec["repo_url"]),
+        author=str(spec["author"]),
+        license_status=str(spec["license_status"]),
+        spdx_license=str(spec["spdx_license"]),
+        contaminated=False,
+        has_dangerous_hooks=True,
+        stage_lock=str(spec["stage_lock"]),
+        quality_tier="tier1_verified",
+        files=(),
+        impl_file_count=0,
+        test_file_count=0,
+        test_block_count=0,
+        is_wasm_self_contained=False,
+        precomputed_minhash=None,
+    )
+    err_tag = f"io_error:{type(last_err).__name__}" if last_err is not None else "io_error"
+    return {
+        "candidate_id": cid,
+        "routable": routable,
+        "contaminated": False,
+        "contaminated_rel_paths": [],
+        "reasons": [err_tag],
+        "decontam_dict": {
+            "candidate_id": cid,
+            "contaminated": False,
+            "reasons": [err_tag],
+            "clean_file_count": 0,
+            "contaminated_rel_paths": [],
+            "hits": [],
+        },
+    }
+
+
 def _run_stage2_stream_worker(item: tuple[int, dict[str, Any]]) -> tuple[int, dict[str, Any]]:
     idx, spec = item
     assert _S2_WORKER_INDEX is not None
     assert _S2_WORKER_ROUTER_CFG is not None
     assert _S2_WORKER_RUNNER is not None
-    return idx, _evaluate_stage2_spec(
+    return idx, _evaluate_stage2_spec_resilient(
         spec,
         _S2_WORKER_INDEX,
         _S2_WORKER_ROUTER_CFG,
@@ -789,6 +846,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=int,
         default=min(8, max(2, (os.cpu_count() or 4) // 2)),
         help="Concurrent worker threads for downloads, compilation, SFT, and RLVR verification.",
+    )
+    p.add_argument(
+        "--stage2-workers",
+        type=int,
+        default=2,
+        help="Concurrent worker processes for Stage 2 streaming disk->decontam->MinHash (default 2).",
     )
     p.add_argument(
         "--max-mooncakes",
@@ -1422,7 +1485,7 @@ def run_full_harvest(args: argparse.Namespace) -> dict[str, Any]:
             cand_dir_map[cid_docs] = {"kind": "docs", "docs": verified_docs_list}
 
         router_cfg = load_split_router_config()
-        s2_workers = min(4, max(1, workers))
+        s2_workers = min(max(1, int(getattr(args, "stage2_workers", 2) or 2)), max(1, workers))
         total_specs = len(stage2_specs)
         s2_ckpt_path = checkpoints_dir / "stage2_stream.jsonl"
         if not resume and s2_ckpt_path.exists():
@@ -1478,7 +1541,7 @@ def run_full_harvest(args: argparse.Namespace) -> dict[str, Any]:
         else:
             done_cnt = resumed_s2_count
             for idx, spec in s2_pending_work:
-                r_val = _evaluate_stage2_spec(spec, decontam_idx, router_cfg, main_runner)
+                r_val = _evaluate_stage2_spec_resilient(spec, decontam_idx, router_cfg, main_runner)
                 ordered_s2[idx] = r_val
                 _append_checkpoint_jsonl(s2_ckpt_path, s2_ckpt_lock, serialize_stage2_result(r_val))
                 done_cnt += 1

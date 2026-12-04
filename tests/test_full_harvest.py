@@ -299,6 +299,51 @@ def test_full_harvest_checkpoint_roundtrip_and_cli_help() -> None:
     assert (s2_rt["routable"].precomputed_minhash[0] == packed_mh[0]).all()
     assert s2_rt["routable"].precomputed_minhash[1] == packed_mh[1]
 
+    # Verify Stage 2 resilient wrapper retries transient OSError and fails closed on persistent OSError
+    attempts = {"n": 0}
+
+    def _flaky_eval(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        attempts["n"] += 1
+        if attempts["n"] < 2:
+            raise OSError("transient exFAT EINVAL")
+        return s2_orig
+
+    orig_eval = mod._evaluate_stage2_spec
+    try:
+        mod._evaluate_stage2_spec = _flaky_eval
+        ok_res = mod._evaluate_stage2_spec_resilient(
+            {"candidate_id": "mc:acme/demo@0.1.0"}, None, None, None, max_io_retries=3, retry_base_sec=0.0
+        )
+        assert ok_res["candidate_id"] == "mc:acme/demo@0.1.0"
+        assert attempts["n"] == 2
+
+        def _always_fail(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+            raise OSError("persistent unreadable file")
+
+        mod._evaluate_stage2_spec = _always_fail
+        fail_res = mod._evaluate_stage2_spec_resilient(
+            {
+                "candidate_id": "mc:acme/bad@0.1.0",
+                "module_or_repo": "acme/bad",
+                "source_type": "mooncakes",
+                "version_or_sha": "0.1.0",
+                "repo_url": "",
+                "author": "acme",
+                "license_status": "permissive",
+                "spdx_license": "MIT",
+                "stage_lock": "auto",
+            },
+            None,
+            None,
+            None,
+            max_io_retries=2,
+            retry_base_sec=0.0,
+        )
+        assert fail_res["routable"].has_dangerous_hooks is True
+        assert fail_res["reasons"] == ["io_error:OSError"]
+    finally:
+        mod._evaluate_stage2_spec = orig_eval
+
 
 def test_inference_mode_context_restores_use_cache_flags() -> None:
     class _Cfg:
