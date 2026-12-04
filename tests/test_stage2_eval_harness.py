@@ -502,3 +502,41 @@ def test_extract_swe_agi_blocklist_scans_mock_toml_and_yaml_tasks(tmp_path: Path
     assert "tonyfettes/yaml" in blocklist.blocked_modules
     assert "tonyfettes/yaml_core" in blocklist.blocked_modules
     assert blocklist.is_module_blocked("tonyfettes/yaml@0.1.4")
+
+
+def test_glued_closing_fence_fallback_rescues_base_model_post_fence_repetition() -> None:
+    prompt = (
+        "/// Add two numbers x and y\n"
+        "fn add(x : Int32, y : Int32) -> Int32 {"
+    )
+    glued_method_visitor = (
+        "```moonbit\n"
+        "///|\n"
+        "fn add(x : Int32, y : Int32) -> Int32 {\n"
+        "  x + y\n"
+        "}\n"
+        "```methodVisitor\n"
+        "```moonbit\n"
+        "///|\n"
+        "fn add(x : Int32, y : Int32) -> Int"
+    )
+    assembled_mv = assemble_prompt_and_completion(prompt, glued_method_visitor)
+    assert "methodVisitor" not in assembled_mv
+    assert "```" not in assembled_mv
+    assert "x + y" in assembled_mv
+    assert assembled_mv.count("fn add(") == 1
+
+    glued_fim_plus = (
+        "```moonbit\n"
+        "fn add(x : Int32, y : Int32) -> Int32 {\n"
+        "  x + y\n"
+        "}\n"
+        "```+\n"
+        "```moonbit\n"
+        "fn add(x : Int32"
+    )
+    assembled_fim = assemble_prompt_and_completion(prompt, glued_fim_plus)
+    assert "```" not in assembled_fim
+    assert assembled_fim.count("fn add(") == 1
+    assert "x + y" in assembled_fim
+

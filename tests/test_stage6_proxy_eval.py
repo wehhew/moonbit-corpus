@@ -955,12 +955,174 @@ def test_colab_t4_fp16_fallback_lora_upcast_and_stratified_eval_cap() -> None:
     assert {t.benchmark for t in sub} == {"humaneval", "mbpp", "mceval_hard"}
 
 
+def test_colab_t4_sm75_emulated_bf16_merged_inference_and_rl_prompt_bounding() -> None:
+    """Verify real-hardware Colab Tesla T4 (`sm_75`) invariants:
+      1. `is_bf16_supported() == True` (PyTorch 2.14 software emulation) on `sm_75` selects `fp16=True`,
+         while Ampere+ (`sm_80+`, e.g. L4 `(8, 9)`) selects `bf16=True`.
+      2. `_inference_mode_with_merged_adapter` merges unmerged PEFT adapters, enables `use_cache=True`,
+         disables gradient checkpointing, and cleanly restores all flags even on exceptions.
+      3. `_collect_stop_token_ids` and `_resolve_tokenizer_fim_tokens` handle Qwen2.5-Coder vs fallback vocabs.
+      4. `_bound_rl_prompt_scaffold_preview` bounds 100k-char `Workspace Scaffold Files` while preserving
+         `### Target Interface` and `### Public Black-Box Tests` verbatim.
+    """
+
+    class _CapCuda:
+        def __init__(self, cap: tuple[int, int], bf16_ok: bool = True) -> None:
+            self._cap = cap
+            self._bf16_ok = bf16_ok
+
+        def is_available(self) -> bool:
+            return True
+
+        def is_bf16_supported(self) -> bool:
+            return self._bf16_ok
+
+        def get_device_capability(self, _idx: int = 0) -> tuple[int, int]:
+            return self._cap
+
+    class _CapTorch:
+        float16 = "fp16"
+        bfloat16 = "bf16"
+        float32 = "fp32"
+
+        def __init__(self, cap: tuple[int, int]) -> None:
+            self.cuda = _CapCuda(cap, bf16_ok=True)
+
+    cfg = ProxyTrainingConfig()
+    # Turing Tesla T4 `(7, 5)` with emulated `is_bf16_supported()=True` -> MUST select native `fp16`!
+    assert HfPeftTrlProxyRunner._resolve_cuda_amp_and_dtype(cfg, _CapTorch((7, 5))) == (
+        False,
+        True,
+        "fp16",
+    )
+    # Ada L4 `(8, 9)` -> native `bf16`!
+    assert HfPeftTrlProxyRunner._resolve_cuda_amp_and_dtype(cfg, _CapTorch((8, 9))) == (
+        True,
+        False,
+        "bf16",
+    )
+
+    class _DummyCfg:
+        use_cache = False
+
+    class _DummyBase:
+        def __init__(self) -> None:
+            self.merged = False
+            self.config = _DummyCfg()
+
+    class _DummyPeftModel:
+        def __init__(self) -> None:
+            self.training = True
+            self.is_gradient_checkpointing = True
+            self.config = _DummyCfg()
+            self.base_model = _DummyBase()
+            self.events: list[str] = []
+
+        def gradient_checkpointing_disable(self) -> None:
+            self.is_gradient_checkpointing = False
+            self.events.append("gc_disable")
+
+        def gradient_checkpointing_enable(self) -> None:
+            self.is_gradient_checkpointing = True
+            self.events.append("gc_enable")
+
+        def eval(self) -> None:
+            self.training = False
+            self.events.append("eval")
+
+        def train(self) -> None:
+            self.training = True
+            self.events.append("train")
+
+        def merge_adapter(self) -> None:
+            self.base_model.merged = True
+            self.events.append("merge")
+
+        def unmerge_adapter(self) -> None:
+            self.base_model.merged = False
+            self.events.append("unmerge")
+
+    dm = _DummyPeftModel()
+    with pytest.raises(RuntimeError, match="boom"):
+        with HfPeftTrlProxyRunner._inference_mode_with_merged_adapter(dm):
+            assert dm.training is False
+            assert dm.is_gradient_checkpointing is False
+            assert dm.config.use_cache is True
+            assert dm.base_model.config.use_cache is True
+            assert dm.base_model.merged is True
+            raise RuntimeError("boom")
+
+    assert dm.base_model.merged is False
+    assert dm.is_gradient_checkpointing is True
+    assert dm.training is True
+    assert dm.events == ["gc_disable", "eval", "merge", "unmerge", "gc_enable", "train"]
+
+    class _QwenLikeTok:
+        eos_token_id = 151643
+        unk_token_id = None
+        _vocab = {
+            "<|endoftext|>": 151643,
+            "<|im_end|>": 151645,
+            "<|fim_prefix|>": 151659,
+            "<|fim_middle|>": 151660,
+            "<|fim_suffix|>": 151661,
+        }
+
+        def convert_tokens_to_ids(self, tok: str) -> int | None:
+            return self._vocab.get(tok)
+
+    assert HfPeftTrlProxyRunner._collect_stop_token_ids(_QwenLikeTok()) == [151643, 151645]
+    assert HfPeftTrlProxyRunner._resolve_tokenizer_fim_tokens(_QwenLikeTok()) == (
+        "<|fim_prefix|>",
+        "<|fim_suffix|>",
+        "<|fim_middle|>",
+    )
+
+    class _FallbackTok:
+        eos_token_id = 2
+        unk_token_id = 0
+
+        def convert_tokens_to_ids(self, _tok: str) -> int:
+            return 0
+
+    assert HfPeftTrlProxyRunner._collect_stop_token_ids(_FallbackTok()) == [2]
+    assert HfPeftTrlProxyRunner._resolve_tokenizer_fim_tokens(_FallbackTok()) == (
+        "<FIM_PREFIX>",
+        "<FIM_SUFFIX>",
+        "<FIM_MIDDLE>",
+    )
+
+    huge_scaffold = "pub let table : Array[Int] = [1, 2, 3]\n" * 2600  # ~101,400 chars
+    conv_prompt = [
+        {"role": "system", "content": "Solve cleanly."},
+        {
+            "role": "user",
+            "content": (
+                "Implement the target file.\n\n"
+                f"### Workspace Scaffold Files\n{huge_scaffold}\n"
+                "### Target Interface\npub fn compute_optics(n : Double) -> Double\n\n"
+                "### Public Black-Box Tests\ntest { assert_eq(compute_optics(1.0), 1.0) }\n"
+            ),
+        },
+    ]
+    bounded = HfPeftTrlProxyRunner._bound_rl_prompt_scaffold_preview(conv_prompt, max_prompt_chars=3000)
+    user_bounded = bounded[1]["content"]
+    assert len(user_bounded) <= 3100
+    assert "### Workspace Scaffold Files" in user_bounded
+    assert "### Target Interface\npub fn compute_optics(n : Double) -> Double" in user_bounded
+    assert "### Public Black-Box Tests\ntest { assert_eq(compute_optics(1.0), 1.0) }" in user_bounded
+
+
 def test_touched_stage6_files_are_utf8_without_bom_and_strict_lf() -> None:
     touched_rel_paths = (
         "src/mbcorpus/toolchain/win_job.py",
+        "src/mbcorpus/export/eval_harness.py",
         "src/mbcorpus/export/proxy_eval.py",
+        "src/mbcorpus/rl_verifier/reward_server.py",
         "scripts/run_proxy_ablation.py",
         "src/mbcorpus/cli.py",
+        "tests/test_stage2_eval_harness.py",
+        "tests/test_stage5_rl_verifier.py",
         "tests/test_stage6_proxy_eval.py",
     )
     for rel in touched_rel_paths:
