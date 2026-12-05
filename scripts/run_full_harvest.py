@@ -72,7 +72,10 @@ from mbcorpus.export.hf_exporter import (  # noqa: E402
     stage_huggingface_dataset,
     verify_local_hf_staging,
 )
-from mbcorpus.ingest.docs_builder import build_moonbit_docs_corpus  # noqa: E402
+from mbcorpus.ingest.docs_builder import (  # noqa: E402
+    build_moonbit_docs_corpus,
+    extract_moonbit_fences,
+)
 from mbcorpus.ingest.github_repos import (  # noqa: E402
     OfficialRepoSpec,
     SyncedRepoRecord,
@@ -101,6 +104,8 @@ from mbcorpus.io_utils import (  # noqa: E402
 from mbcorpus.mbt_bridge import MbtCoreBridge  # noqa: E402
 from mbcorpus.quality.audit_report import (  # noqa: E402
     QualityAuditConfig,
+    _audit_sft_record_layer4,
+    _parse_cpt_module_pack_segments,
     build_quality_report,
     write_quality_report,
     write_spot_check_markdown,
@@ -305,6 +310,46 @@ def _append_checkpoint_jsonl(
                     time.sleep(retry_base_sec * (2**attempt))
         if last_exc is not None:
             raise last_exc
+
+
+def _filter_cpt_records_for_qa(
+    records: list[CptCorpusRecord],
+    decontam_idx: HoldoutDecontamIndex,
+    *,
+    max_single_line_chars: int = 1000,
+) -> tuple[list[CptCorpusRecord], dict[str, int]]:
+    """Fail-closed pre-finalize sanitation for CPT packs:
+      1. Drop any pack whose packed segment or Markdown MoonBit fence has a line > `max_single_line_chars`
+         (e.g. auto-generated single-line `.mbti` / `moon.mod` files).
+      2. Drop any pack whose concatenated packed text triggers `decontam_idx.audit_code_text`
+         (cross-file pack-level holdout decontamination).
+    """
+    kept: list[CptCorpusRecord] = []
+    stats = {"dropped_oversized_line": 0, "dropped_pack_decontam": 0}
+    for rec in records:
+        text = rec.text
+        oversized = False
+        if rec.doc_type == "module_pack":
+            for _rel_p, seg_body in _parse_cpt_module_pack_segments(text):
+                if any(len(ln) > max_single_line_chars for ln in seg_body.splitlines()):
+                    oversized = True
+                    break
+        else:
+            for _start_ln, _info_str, fence_code in extract_moonbit_fences(text):
+                if any(len(ln) > max_single_line_chars for ln in fence_code.splitlines()):
+                    oversized = True
+                    break
+        if oversized:
+            stats["dropped_oversized_line"] += 1
+            continue
+
+        rel_ext = "doc.md" if rec.doc_type != "module_pack" else "pack.mbt"
+        if decontam_idx.audit_code_text(text, rel_path=rel_ext):
+            stats["dropped_pack_decontam"] += 1
+            continue
+
+        kept.append(rec)
+    return kept, stats
 
 
 def _cleanup_ephemeral_build_dirs(mod_dir: Path) -> None:
@@ -1857,6 +1902,18 @@ def run_full_harvest(args: argparse.Namespace) -> dict[str, Any]:
                         pending_map[ex.submit(_process_cpt_module, item)] = item
                         work_pos += 1
 
+    qa_cfg = QualityAuditConfig()
+    permissive_cpt_records, cpt_perm_qa_drops = _filter_cpt_records_for_qa(
+        permissive_cpt_records,
+        decontam_idx,
+        max_single_line_chars=qa_cfg.max_single_line_chars,
+    )
+    docs_cpt_records, cpt_docs_qa_drops = _filter_cpt_records_for_qa(
+        docs_cpt_records,
+        decontam_idx,
+        max_single_line_chars=qa_cfg.max_single_line_chars,
+    )
+
     cpt_fin = main_cpt_builder.finalize_splits(
         permissive_cpt_records,
         docs_cpt_records,
@@ -1867,6 +1924,8 @@ def run_full_harvest(args: argparse.Namespace) -> dict[str, Any]:
         "module_tier_counts": dict(cpt_tier_counts),
         "module_rejection_reasons": dict(cpt_reject_reasons.most_common(30)),
         "markdown_documents": dict(md_doc_outcomes),
+        "pre_finalize_qa_drops_permissive": cpt_perm_qa_drops,
+        "pre_finalize_qa_drops_docs": cpt_docs_qa_drops,
         "pre_cap_permissive_packs": len(cpt_fin.permissive_dedup.kept),
         "tokens_before_cap": cpt_fin.permissive_cap.total_tokens_before,
         "tokens_after_cap": cpt_fin.permissive_cap.total_tokens_after,
@@ -1985,11 +2044,22 @@ def run_full_harvest(args: argparse.Namespace) -> dict[str, Any]:
                         pending_sft.add(ex.submit(_process_sft_module, sft_work[work_pos]))
                         work_pos += 1
 
-    sft_verify = verify_sft_records(all_sft_records, sft_pool)
+    clean_sft_records: list[SftRecord] = []
+    sft_dropped_l4 = 0
+    for sr in all_sft_records:
+        l4_issues = _audit_sft_record_layer4(sr.to_dict())
+        if any(l4_issues.values()):
+            sft_dropped_l4 += 1
+            continue
+        clean_sft_records.append(sr)
+    all_sft_records = clean_sft_records
+
+    sft_verify = verify_sft_records(all_sft_records, sft_pool, max_workers=workers)
     write_sft_parquet(all_sft_records, parquet_root / "sft_permissive" / "train-00000-of-00001.parquet")
     report["stage4_sft"] = {
         "elapsed_sec": round(time.perf_counter() - t_s4, 2),
         "eligible_modules_entered": len(accepted_sft_modules),
+        "dropped_layer4_antipattern": sft_dropped_l4,
         "total_sft_records": len(all_sft_records),
         "verify_summary": sft_verify,
     }
@@ -2023,8 +2093,20 @@ def run_full_harvest(args: argparse.Namespace) -> dict[str, Any]:
         test_timeout_sec=15.0,
     )
     admitted_rl_tasks: list[RlvrTaskRecord] = []
+    seen_rl_sha: set[str] = set()
+    seen_rl_id: set[str] = set()
+    rl_dropped_dups = 0
     rl_reject_reasons: Counter[str] = Counter()
     rl_work: list[tuple[dict[str, Any], dict[str, Any]]] = []
+
+    def _add_rl_task_dedup(task: RlvrTaskRecord) -> None:
+        nonlocal rl_dropped_dups
+        if task.sha256 in seen_rl_sha or task.id in seen_rl_id:
+            rl_dropped_dups += 1
+            return
+        seen_rl_sha.add(task.sha256)
+        seen_rl_id.add(task.id)
+        admitted_rl_tasks.append(task)
 
     for r_row in rl_rows:
         cid = str(r_row["candidate_id"])
@@ -2034,7 +2116,7 @@ def run_full_harvest(args: argparse.Namespace) -> dict[str, Any]:
         if cid in s5_done:
             cached = s5_done[cid]
             for tdict in cached.get("tasks") or ():
-                admitted_rl_tasks.append(deserialize_rlvr_record(tdict))
+                _add_rl_task_dedup(deserialize_rlvr_record(tdict))
             for rsn, cnt in (cached.get("rejections") or {}).items():
                 rl_reject_reasons[str(rsn)] += int(cnt)
         else:
@@ -2088,7 +2170,7 @@ def run_full_harvest(args: argparse.Namespace) -> dict[str, Any]:
                     res = fut.result()
                     done_n += 1
                     for tdict in res.get("tasks") or ():
-                        admitted_rl_tasks.append(deserialize_rlvr_record(tdict))
+                        _add_rl_task_dedup(deserialize_rlvr_record(tdict))
                     for rsn, cnt in (res.get("rejections") or {}).items():
                         rl_reject_reasons[str(rsn)] += int(cnt)
                     if done_n % 20 == 0 or done_n == len(rl_work):
@@ -2126,6 +2208,7 @@ def run_full_harvest(args: argparse.Namespace) -> dict[str, Any]:
     report["stage5_rlvr"] = {
         "elapsed_sec": round(time.perf_counter() - t_s5, 2),
         "rl_exclusive_modules_entered": len(rl_rows),
+        "dropped_duplicate_sha256": rl_dropped_dups,
         "admitted_rlvr_tasks_total": len(admitted_rl_tasks),
         "admitted_by_subsplit": dict(rl_subsplits),
         "rejection_reason_counts": dict(rl_reject_reasons.most_common(20)),

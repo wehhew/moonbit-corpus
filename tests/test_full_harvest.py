@@ -586,10 +586,53 @@ def test_cleanup_ephemeral_build_dirs_and_checkpoint_surrogate_safety(tmp_path: 
     assert "mc:acme/sur@0.1.0" in loaded
 
 
+def test_filter_cpt_records_for_qa_drops_oversized_and_pack_leaks() -> None:
+    mod = _load_full_harvest_module()
+    holdout = HoldoutCodeSnippet(
+        benchmark="demo",
+        task_id="demo/pack_leak",
+        code=(
+            "pub fn secret_algo(xs : Array[Int]) -> Int {\n"
+            "  let mut acc = 918273\n"
+            "  for x in xs { if x > 13 { acc = acc + x * 5 } }\n"
+            "  acc\n"
+            "}\n"
+        ),
+        tests="",
+    )
+    idx = HoldoutDecontamIndex.build(extra_snippets=[holdout], run_moon_fmt=False)
+
+    def _mk(rid: str, txt: str) -> CptCorpusRecord:
+        return CptCorpusRecord(
+            id=rid,
+            repo_cluster_id="cl_1",
+            assigned_stage="cpt",
+            source_repo="acme/demo",
+            source_version_or_sha="0.1.0",
+            spdx_license="Apache-2.0",
+            moonc_version="v1.0.0-rc1",
+            quality_tier="tier1_verified",
+            sha256="a" * 64,
+            text=txt,
+            doc_type="module_pack",
+            fim_spans=(),
+            token_count=20,
+        )
+
+    clean = _mk("cpt_clean", "// === File: lib.mbt ===\npub fn add(a : Int, b : Int) -> Int { a + b }\n")
+    oversized = _mk("cpt_over", "// === File: pkg.generated.mbti ===\n" + ("x" * 1200) + "\n")
+    leaked = _mk("cpt_leak", "// === File: lib.mbt ===\n" + holdout.code)
+
+    kept, stats = mod._filter_cpt_records_for_qa([clean, oversized, leaked], idx, max_single_line_chars=1000)
+    assert [r.id for r in kept] == ["cpt_clean"]
+    assert stats == {"dropped_oversized_line": 1, "dropped_pack_decontam": 1}
+
+
 def test_full_harvest_touched_files_are_utf8_without_bom_and_strict_lf() -> None:
     for rel in (
         "src/mbcorpus/io_utils.py",
         "src/mbcorpus/toolchain/module_runner.py",
+        "src/mbcorpus/builders/sft_builder.py",
         "src/mbcorpus/ingest/github_repos.py",
         "src/mbcorpus/export/proxy_eval.py",
         "src/mbcorpus/quality/decontaminate.py",

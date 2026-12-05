@@ -17,6 +17,7 @@ strict repository-cluster isolation (`cpt_cluster` only) and permissive license 
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 import hashlib
 import json
@@ -1575,6 +1576,12 @@ def build_docstring_to_code_pairs(
             )
 
             user_content = "\n\n".join(prompt_sections)
+            prompt_mbt_blocks = extract_moonbit_code_blocks(user_content)
+            if any(
+                has_legacy_bang_call(blk) or has_double_option_antipattern(blk)
+                for blk in prompt_mbt_blocks
+            ):
+                continue
             assistant_content = f"```moonbit\n{assistant_code.strip()}\n```"
             messages = [
                 {"role": "system", "content": SYSTEM_PROMPT_DOCSTRING_TO_CODE},
@@ -2208,6 +2215,8 @@ def build_verified_translation_pairs(
 def verify_sft_records(
     records: Sequence[SftRecord | Mapping[str, Any]],
     pool: SnippetSandboxPool,
+    *,
+    max_workers: int = 1,
 ) -> dict[str, Any]:
     """Audit every admitted SFT record:
       1. Schema & provenance completeness (`assigned_stage == "sft"`, `compile_verified == True`,
@@ -2227,9 +2236,9 @@ def verify_sft_records(
         "compiler_repair": 0,
         "verified_translation": 0,
     }
-    total_blocks = 0
 
-    for idx, item in enumerate(records):
+    def _verify_one(idx_item: tuple[int, SftRecord | Mapping[str, Any]]) -> tuple[str, int]:
+        idx, item = idx_item
         row = item.to_dict() if isinstance(item, SftRecord) else dict(item)
         missing = required_keys - set(row.keys())
         if missing:
@@ -2295,7 +2304,6 @@ def verify_sft_records(
 
         allow_tests_in_block = task_type == "compiler_repair"
         for b_idx, code_block in enumerate(assistant_blocks):
-            total_blocks += 1
             scan = scan_sft_antipatterns(
                 code_block,
                 filename="impl.mbt",
@@ -2341,7 +2349,20 @@ def verify_sft_records(
                     f"Test-bearing SFT record {rec_id} block #{b_idx} failed `moon test`: {raw_out.strip()}"
                 )
 
-        task_counts[task_type] += 1
+        return task_type, len(assistant_blocks)
+
+    total_blocks = 0
+    indexed_records = list(enumerate(records))
+    if max_workers > 1 and len(indexed_records) >= 8:
+        with ThreadPoolExecutor(max_workers=min(max_workers, len(indexed_records))) as ex:
+            for t_type, n_blocks in ex.map(_verify_one, indexed_records):
+                task_counts[t_type] += 1
+                total_blocks += n_blocks
+    else:
+        for pair in indexed_records:
+            t_type, n_blocks = _verify_one(pair)
+            task_counts[t_type] += 1
+            total_blocks += n_blocks
 
     return {
         "total_records": len(records),
