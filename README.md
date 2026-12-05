@@ -1,5 +1,7 @@
 # moonbit-corpus
 
+**English** | [简体中文](README.zh-CN.md)
+
 > Compiler- and Wasm-sandbox-verified **MoonBit 1.0** LLM training corpus pipeline (**CPT**, **SFT**, and verifiable **RLVR**), built strictly from official and community permissive open-source MoonBit repositories.
 
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
@@ -33,7 +35,25 @@ All four Parquet configurations share 9 provenance columns (`id`, `repo_cluster_
 
 ---
 
-## 3. Pilot Verification Results (`Qwen/Qwen2.5-Coder-1.5B` on Tesla T4)
+## 3. Full-Scale v1 Corpus Statistics
+
+The first full-scale harvest (`scripts/run_full_harvest.py`) covered all `mooncakes.io` modules (`4,106` unpacked), the configured official repositories, `moonbit-docs`, and `339` additional `moonbitlang` / `moonbit-community` / GitHub community repositories. After the physical license gate, `~3,320` permissive modules and repositories entered the pipeline.
+
+| Config | Rows | Notes |
+| :--- | ---: | :--- |
+| `cpt_permissive` | 2,037 | **47.63M tokens** across 849 repo clusters (max single-cluster share `1.11%`); 767 `tier1_verified` + 1,270 `tier2_migrated` |
+| `cpt_docs_cc_by_sa` | 23 | Official docs, isolated from all permissive configs |
+| `sft_permissive` | 3,607 | 3,213 `docstring_to_code` + 394 `compiler_repair`, 100% `moon check --deny-warn` |
+| `rl_verifiable` | 252 train + 23 validation | 64 RL-exclusive clusters; reward seam check `ref_score = 1.0`, `cheat_score = 0.0` |
+
+Stage 6 static QA: `passed_static_gates = true`, `violations = []`, holdout leaks `0`, exact SHA-256 duplicates `0`, cross-stage cluster overlap `0`.
+
+> [!NOTE]
+> Layer-5 small-model proxy ablation on the full-scale v1 corpus has not been run yet; the results below are from the pilot.
+
+---
+
+## 4. Pilot Verification Results (`Qwen/Qwen2.5-Coder-1.5B` on Tesla T4)
 
 Even on a small initial pilot sample (`52` CPT packs / `997k` tokens, `50` SFT rows, `12` RLVR tasks — just `1.2%` of the `mooncakes.io` registry), real-GPU 4-stage ablation on Google Colab Tesla T4 passed all 5 Layer-5 QA gates (`leaked_training_docs = 0`):
 
@@ -46,7 +66,7 @@ Even on a small initial pilot sample (`52` CPT packs / `997k` tokens, `50` SFT r
 
 ---
 
-## 4. Quickstart
+## 5. Quickstart
 
 ```bash
 # 1. Install dependencies & build the MoonBit Wasm core
@@ -64,14 +84,19 @@ uv run mbcorpus proxy-eval --demo-sandbox --output-dir ./demo_ablation_out
 
 # 4. Stage and dry-run Hugging Face export with full 5-layer QA checks
 uv run mbcorpus export-hf --parquet-dir ./data/parquet --staging-dir ./data/hf_staging --dry-run
+
+# 5. Reproduce the full-scale, checkpoint-resumable harvest (Stages 1-6)
+uv run python scripts/run_full_harvest.py --output-dir ./data/full_scale --workers 4 --stage2-workers 2
 ```
 
 ---
 
-## 5. Documentation Index
+## 6. Documentation Index
 
-- [`docs/TECHNICAL_DESIGN.md`](docs/TECHNICAL_DESIGN.md) — Hybrid architecture, security isolation, Parquet schemas, and 6-stage pipeline design.
-- [`docs/QUALITY_ASSURANCE.md`](docs/QUALITY_ASSURANCE.md) — Five-layer automated QA gates, anti-cheat probes, and small-model proxy validation criteria.
-- [`docs/WORKFLOW.md`](docs/WORKFLOW.md) — Branch protection (`main` / `dev`), parallel task DAG, and development conventions.
+> The design documents under `docs/` are currently written in Chinese.
+
+- [`docs/TECHNICAL_DESIGN.md`](docs/TECHNICAL_DESIGN.md) — Hybrid architecture, security isolation, Parquet schemas, and 6-stage pipeline design (Chinese).
+- [`docs/QUALITY_ASSURANCE.md`](docs/QUALITY_ASSURANCE.md) — Five-layer automated QA gates, anti-cheat probes, and small-model proxy validation criteria (Chinese).
+- [`docs/WORKFLOW.md`](docs/WORKFLOW.md) — Branch protection (`main` / `dev`), parallel task DAG, and development conventions (Chinese).
 - [`CONTRIBUTING.md`](CONTRIBUTING.md) — Contributor guide, local test instructions, and licensing/decontamination rules.
 - [`LICENSE`](LICENSE) — Apache License 2.0 (pipeline source code).
