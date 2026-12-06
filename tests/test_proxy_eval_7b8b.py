@@ -1077,4 +1077,168 @@ def test_bound_rl_prompt_hard_cap_with_huge_public_tests() -> None:
     assert "pub fn serial_to_date" in trimmed_msgs[1]["content"]
 
 
+def test_gemma4_softcapping_val_ppl_and_text_only_lora_targets(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify chunked val_ppl applies `final_logit_softcapping` and multimodal Gemma 4 LoRA targets text layers only."""
+    import re
+
+    # 1. LoRA target module scoping: multimodal vs pure CausalLM
+    pure_lm = SimpleNamespace(model=SimpleNamespace(layers=[]))
+    mm_gemma4 = SimpleNamespace(
+        model=SimpleNamespace(language_model=SimpleNamespace(layers=[]), vision_tower=object(), audio_tower=object())
+    )
+    assert isinstance(HfPeftTrlProxyRunner._resolve_lora_target_modules(pure_lm), list)
+    mm_pat = HfPeftTrlProxyRunner._resolve_lora_target_modules(mm_gemma4)
+    assert isinstance(mm_pat, str)
+    assert re.search(mm_pat, "model.language_model.layers.0.self_attn.q_proj")
+    assert re.search(mm_pat, "model.language_model.layers.41.mlp.down_proj")
+    assert not re.search(mm_pat, "model.vision_tower.encoder.layers.0.self_attn.q_proj")
+    assert not re.search(mm_pat, "model.audio_tower.layers.0.self_attn.k_proj")
+
+    # 2. Chunked val_ppl applies final_logit_softcapping = 30.0 accurately
+    class _SoftTensor:
+        def __init__(self, data: Any) -> None:
+            self._data = data
+
+        @property
+        def shape(self) -> tuple[int, ...]:
+            dims: list[int] = []
+            cur = self._data
+            while isinstance(cur, list):
+                dims.append(len(cur))
+                cur = cur[0] if cur else None
+            return tuple(dims)
+
+        def size(self, dim: int) -> int:
+            return self.shape[dim]
+
+        def float(self) -> "_SoftTensor":
+            return self
+
+        def item(self) -> Any:
+            return self._data
+
+        def sum(self) -> "_SoftTensor":
+            def _s(x: Any) -> int | float:
+                return sum(_s(v) for v in x) if isinstance(x, list) else (int(x) if isinstance(x, bool) else x)
+
+            return _SoftTensor(_s(self._data))
+
+        def __ne__(self, other: Any) -> "_SoftTensor":  # type: ignore[override]
+            def _m(x: Any) -> Any:
+                return [_m(v) for v in x] if isinstance(x, list) else (x != other)
+
+            return _SoftTensor(_m(self._data))
+
+        def __truediv__(self, scalar: float) -> "_SoftTensor":
+            def _d(x: Any) -> Any:
+                return [_d(v) for v in x] if isinstance(x, list) else (x / scalar)
+
+            return _SoftTensor(_d(self._data))
+
+        def __mul__(self, scalar: float) -> "_SoftTensor":
+            def _p(x: Any) -> Any:
+                return [_p(v) for v in x] if isinstance(x, list) else (x * scalar)
+
+            return _SoftTensor(_p(self._data))
+
+        def reshape(self, *shape: int) -> "_SoftTensor":
+            flat: list[Any] = []
+
+            def _f(x: Any) -> None:
+                if isinstance(x, list):
+                    for v in x:
+                        _f(v)
+                else:
+                    flat.append(x)
+
+            _f(self._data)
+            if len(shape) == 1:
+                return _SoftTensor(flat)
+            cols = shape[1]
+            rows = len(flat) // cols
+            return _SoftTensor([flat[r * cols : (r + 1) * cols] for r in range(rows)])
+
+        def __getitem__(self, idx: Any) -> "_SoftTensor":
+            if isinstance(idx, _SoftTensor):
+                return _SoftTensor([v for v, m in zip(self._data, idx._data) if m])
+            if isinstance(idx, tuple):
+                cur = self._data
+                if len(idx) == 2:
+                    s0, s1 = idx
+                    return _SoftTensor([row[s1] for row in cur[s0]])
+                if len(idx) == 3:
+                    s0, s1, s2 = idx
+                    return _SoftTensor([[vec[s2] for vec in seq[s1]] for seq in cur[s0]])
+            return _SoftTensor(self._data[idx])
+
+    def _tanh(t: _SoftTensor) -> _SoftTensor:
+        def _apply(x: Any) -> Any:
+            return [_apply(v) for v in x] if isinstance(x, list) else math.tanh(x)
+
+        return _SoftTensor(_apply(t._data))
+
+    class _NoGrad:
+        def __enter__(self) -> None:
+            return None
+
+        def __exit__(self, *a: Any) -> None:
+            return None
+
+    def _ce(logits: _SoftTensor, targets: _SoftTensor, reduction: str = "mean") -> _SoftTensor:
+        total = 0.0
+        for row, tgt in zip(logits._data, targets._data):
+            m = max(row)
+            lse = m + math.log(sum(math.exp(v - m) for v in row))
+            total += lse - row[int(tgt)]
+        return _SoftTensor(total if reduction == "sum" else total / len(targets._data))
+
+    fake_torch = SimpleNamespace(
+        long="long",
+        no_grad=lambda: _NoGrad(),
+        tensor=lambda data, dtype=None, device=None: _SoftTensor(data),
+        tanh=_tanh,
+        nn=SimpleNamespace(functional=SimpleNamespace(cross_entropy=_ce)),
+    )
+    monkeypatch.setattr(
+        proxy_eval_mod,
+        "_require_gpu_ml_stack",
+        lambda need_trl=False: {"torch": fake_torch},
+    )
+
+    # Large raw logits (60.0) so softcapping at 30.0 makes a huge measurable difference!
+    raw_row = [60.0, 0.0, -30.0, 15.0]
+
+    class _FakeGemma4:
+        config = SimpleNamespace(get_text_config=lambda: SimpleNamespace(final_logit_softcapping=30.0))
+
+        def __init__(self) -> None:
+            self.model = lambda *, input_ids, use_cache=False: SimpleNamespace(
+                last_hidden_state=_SoftTensor([[[0.0] for _ in seq] for seq in input_ids._data])
+            )
+
+        def parameters(self) -> Any:
+            return iter([SimpleNamespace(device="cpu")])
+
+        def get_output_embeddings(self) -> Any:
+            return lambda h: _SoftTensor([list(raw_row) for _ in h._data])
+
+    class _Tok:
+        eos_token_id = 3
+
+        def encode(self, text: str, *, add_special_tokens: bool = True) -> list[int]:
+            return [int(x) for x in text.split()]
+
+    runner = HfPeftTrlProxyRunner(ProxyTrainingConfig(max_seq_length=128))
+    got_ppl = runner.compute_conditional_val_ppl(_FakeGemma4(), _Tok(), [("0 1", "1")])
+    # Expected softcapped CE on targets [1, 3]
+    capped = [math.tanh(v / 30.0) * 30.0 for v in raw_row]
+    m = max(capped)
+    lse = m + math.log(sum(math.exp(v - m) for v in capped))
+    expected_ppl = math.exp(((lse - capped[1]) + (lse - capped[3])) / 2.0)
+    assert math.isclose(got_ppl, expected_ppl, rel_tol=1e-9, abs_tol=1e-9)
+
+
+
 
