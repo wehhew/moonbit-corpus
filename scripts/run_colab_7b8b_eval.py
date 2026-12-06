@@ -1,0 +1,394 @@
+#!/usr/bin/env python3
+"""Turnkey Google Colab A100 orchestrator for 7B/8B/12B MoonBit 1.0 corpus validation.
+
+Supports three modes across multiple base models (default: `ByteDance-Seed/Seed-Coder-8B-Base`
+and `Qwen/Qwen2.5-Coder-7B`, plus optional `google/gemma-4-12B`):
+  - `smoke`: verify GPU, MoonBit 1.0 toolchain, `mbt_core`, `vllm`, `trl`, download the private
+    `wehhew/moonbit-corpus` Parquet splits, and run a 12-task vLLM + Wasm sandbox smoke check.
+  - `baseline`: measure exact pre-training Baseline scores across all 736 holdout tasks
+    (`HumanEval` 154, `MBPP` 355, `McEval-Hard` 227) and `rl_val` perplexity for every model,
+    writing per-model caches (reused automatically by `full --resume`) and `multi_model_baseline.md`.
+  - `full`: execute full 4-stage `Baseline -> +CPT -> +SFT -> +RLVR` training & evaluation with
+    windowed FIM, token-level CPT packing, isolated vLLM eval, and `multi_model_comparison.md`.
+"""
+
+from __future__ import annotations
+
+import argparse
+import importlib
+import importlib.util
+import inspect
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import sys
+import time
+from typing import Any, Sequence
+
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+_SRC_DIR = _REPO_ROOT / "src"
+if str(_SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(_SRC_DIR))
+
+from mbcorpus.export.proxy_eval import (  # noqa: E402
+    HfPeftTrlProxyRunner,
+    ProxyAblationVerdict,
+    ProxyTrainingConfig,
+    StageProxyMetrics,
+    render_baseline_summary_markdown,
+    render_multi_model_comparison_markdown,
+)
+from mbcorpus.io_utils import write_text_lf_nobom  # noqa: E402
+from mbcorpus.mbt_bridge import MbtCoreBridge, find_moon_binaries  # noqa: E402
+
+DEFAULT_MODELS: tuple[str, ...] = (
+    "ByteDance-Seed/Seed-Coder-8B-Base",
+    "Qwen/Qwen2.5-Coder-7B",
+)
+
+
+def _model_slug(model_id: str) -> str:
+    return re.sub(r"[^A-Za-z0-9._-]+", "__", model_id.strip()).strip("_")
+
+
+def download_hf_corpus_staging(
+    repo_id: str,
+    staging_dir: Path,
+    *,
+    token: str | None = None,
+) -> Path:
+    """Download the 4-config Parquet splits of `repo_id` into `staging_dir` if not already staged."""
+    from huggingface_hub import snapshot_download
+
+    target = Path(staging_dir).resolve()
+    required = (
+        target / "cpt_permissive",
+        target / "sft_permissive",
+        target / "rl_verifiable",
+    )
+    if all(d.is_dir() and any(d.rglob("*.parquet")) for d in required):
+        return target
+
+    target.mkdir(parents=True, exist_ok=True)
+    snapshot_download(
+        repo_id=repo_id,
+        repo_type="dataset",
+        local_dir=str(target),
+        allow_patterns=[
+            "cpt_permissive/*.parquet",
+            "cpt_docs_cc_by_sa/*.parquet",
+            "sft_permissive/*.parquet",
+            "rl_verifiable/*.parquet",
+            "quality_report.json",
+        ],
+        token=token or os.environ.get("HF_TOKEN") or None,
+    )
+    return target
+
+
+def collect_environment_report() -> dict[str, Any]:
+    """Inspect GPU, MoonBit toolchain, mbt_core Wasm bridge, vLLM, transformers, peft, and trl."""
+    report: dict[str, Any] = {
+        "python": sys.version.split()[0],
+        "cpu_count": os.cpu_count() or 1,
+        "cuda_available": False,
+        "gpu_name": None,
+        "gpu_vram_gb": None,
+        "bf16_hardware_supported": False,
+        "packages": {},
+        "trl_grpo_supports_vllm": False,
+        "moon_bin": None,
+        "mbt_core_wasm": None,
+    }
+
+    for pkg in ("torch", "transformers", "peft", "trl", "datasets", "vllm", "bitsandbytes"):
+        spec = importlib.util.find_spec(pkg)
+        if spec is None:
+            report["packages"][pkg] = None
+            continue
+        try:
+            mod = importlib.import_module(pkg)
+            report["packages"][pkg] = getattr(mod, "__version__", "installed")
+        except Exception as exc:
+            report["packages"][pkg] = f"import_error: {exc}"
+
+    if report["packages"].get("torch"):
+        import torch
+
+        report["cuda_available"] = bool(torch.cuda.is_available())
+        if torch.cuda.is_available():
+            props = torch.cuda.get_device_properties(0)
+            cap = torch.cuda.get_device_capability(0)
+            report["gpu_name"] = props.name
+            report["gpu_vram_gb"] = round(props.total_memory / (1024**3), 2)
+            report["gpu_compute_capability"] = f"{cap[0]}.{cap[1]}"
+            report["bf16_hardware_supported"] = bool(cap[0] >= 8 and torch.cuda.is_bf16_supported())
+
+    if report["packages"].get("trl") and not str(report["packages"]["trl"]).startswith("import_error"):
+        import trl
+
+        sig = inspect.signature(trl.GRPOConfig.__init__).parameters
+        report["trl_grpo_supports_vllm"] = "use_vllm" in sig
+
+    moon_bin, moonrun_bin = find_moon_binaries()
+    report["moon_bin"] = str(moon_bin)
+    report["moonrun_bin"] = str(moonrun_bin)
+    bridge = MbtCoreBridge(repo_root=_REPO_ROOT)
+    report["mbt_core_wasm"] = str(bridge.ensure_built())
+    return report
+
+
+def _mirror_to_drive(src_dir: Path, drive_dir: Path | None) -> None:
+    if drive_dir is None:
+        return
+    dst = Path(drive_dir).resolve()
+    dst.mkdir(parents=True, exist_ok=True)
+    shutil.copytree(src_dir, dst, dirs_exist_ok=True)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="run_colab_7b8b_eval.py",
+        description="Colab A100 orchestrator for 7B/8B/12B MoonBit 1.0 corpus validation",
+    )
+    parser.add_argument(
+        "--mode",
+        choices=("smoke", "baseline", "full"),
+        default="baseline",
+        help="Execution mode: smoke (12-task check), baseline (all 736 tasks), or full (4-stage)",
+    )
+    parser.add_argument(
+        "--models",
+        nargs="+",
+        default=list(DEFAULT_MODELS),
+        help="One or more Hugging Face model IDs to evaluate/train",
+    )
+    parser.add_argument(
+        "--dataset-repo",
+        default="wehhew/moonbit-corpus",
+        help="Hugging Face dataset repository ID to download when --staging-dir is empty",
+    )
+    parser.add_argument(
+        "--staging-dir",
+        default="/content/moonbit_corpus_staging",
+        help="Local fast-disk staging directory for the 4-config Parquet splits",
+    )
+    parser.add_argument(
+        "--output-dir",
+        default="/content/moonbit_7b8b_runs",
+        help="Root output directory (per-model subdirs + combined Markdown/JSON summaries)",
+    )
+    parser.add_argument(
+        "--drive-dir",
+        default="",
+        help="Optional Google Drive directory to mirror reports & checkpoints after each model",
+    )
+    parser.add_argument(
+        "--holdout-config",
+        default=str(_REPO_ROOT / "configs" / "holdout_benchmarks.yaml"),
+        help="Path to holdout_benchmarks.yaml",
+    )
+    parser.add_argument("--max-eval-tasks", type=int, default=None, help="Override holdout task count (default: 12 for smoke, all 736 for baseline/full)")
+    parser.add_argument("--max-seq-length", type=int, default=4096, help="Sequence length for CPT packing, SFT, and vLLM eval")
+    parser.add_argument("--max-new-tokens", type=int, default=512, help="Max generated tokens for holdout eval and GRPO")
+    parser.add_argument("--lora-r", type=int, default=32, help="LoRA rank r for 7B/8B training")
+    parser.add_argument("--lora-alpha", type=int, default=64, help="LoRA alpha for 7B/8B training")
+    parser.add_argument("--learning-rate", type=float, default=1e-4, help="CPT LoRA learning rate (SFT uses 0.5x)")
+    parser.add_argument("--rlvr-learning-rate", type=float, default=5e-6, help="GRPO learning rate")
+    parser.add_argument("--per-device-train-batch-size", type=int, default=2, help="Per-device micro-batch size")
+    parser.add_argument("--gradient-accumulation-steps", type=int, default=8, help="Gradient accumulation steps")
+    parser.add_argument("--cpt-max-steps", type=int, default=800, help="CPT optimization steps (full mode)")
+    parser.add_argument("--sft-max-steps", type=int, default=400, help="SFT optimization steps (full mode)")
+    parser.add_argument("--rlvr-max-steps", type=int, default=80, help="GRPO optimization steps (full mode)")
+    parser.add_argument("--grpo-num-generations", type=int, default=4, help="GRPO group size G")
+    parser.add_argument("--fim-rate", type=float, default=0.50, help="CPT FIM probability (auto-disabled if tokenizer lacks native FIM tokens)")
+    parser.add_argument("--eval-batch-size", type=int, default=16, help="HF fallback eval batch size")
+    parser.add_argument("--vllm-gpu-memory-utilization", type=float, default=0.80, help="GPU memory fraction for vLLM eval worker")
+    parser.add_argument("--vllm-enforce-eager", action="store_true", help="Pass --enforce-eager to vLLM eval worker")
+    parser.add_argument("--no-vllm-eval", action="store_true", help="Disable vLLM eval worker and force HF batched generate")
+    parser.add_argument("--use-vllm-grpo", action="store_true", help="Enable TRL GRPOConfig(use_vllm=True)")
+    parser.add_argument("--load-in-4bit", action="store_true", help="Enable 4-bit NF4 QLoRA loading (recommended for 12B on 40GB A100)")
+    parser.add_argument("--sandbox-pool-size", type=int, default=0, help="Parallel Wasm sandbox workers (0 = auto up to 8)")
+    parser.add_argument("--no-resume", action="store_true", help="Ignore cached stage metrics/checkpoints")
+    parser.add_argument("--seed", type=int, default=42, help="Random seed")
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(list(argv) if argv is not None else None)
+
+    t0 = time.monotonic()
+    out_root = Path(args.output_dir).resolve()
+    out_root.mkdir(parents=True, exist_ok=True)
+    drive_dir = Path(args.drive_dir).resolve() if str(args.drive_dir).strip() else None
+
+    env_report = collect_environment_report()
+    write_text_lf_nobom(
+        out_root / "env_report.json",
+        json.dumps(env_report, ensure_ascii=False, indent=2) + "\n",
+    )
+    print("=== Environment Check ===", flush=True)
+    print(json.dumps(env_report, ensure_ascii=False, indent=2), flush=True)
+
+    staging_path = download_hf_corpus_staging(
+        args.dataset_repo,
+        Path(args.staging_dir),
+    )
+    print(f"Staging corpus ready at: {staging_path}", flush=True)
+
+    models_to_run = list(args.models)
+    if args.mode == "smoke":
+        models_to_run = models_to_run[:1]
+        effective_eval_tasks = args.max_eval_tasks if args.max_eval_tasks is not None else 12
+    else:
+        effective_eval_tasks = args.max_eval_tasks
+
+    if args.mode in ("smoke", "baseline"):
+        baselines: list[StageProxyMetrics] = []
+        timings: dict[str, float] = {}
+        for model_id in models_to_run:
+            m_start = time.monotonic()
+            model_out = out_root / _model_slug(model_id)
+            cfg = ProxyTrainingConfig(
+                base_model=model_id,
+                max_seq_length=args.max_seq_length,
+                max_new_tokens=args.max_new_tokens,
+                max_eval_tasks=effective_eval_tasks,
+                eval_batch_size=args.eval_batch_size,
+                use_vllm_eval=not bool(args.no_vllm_eval),
+                vllm_gpu_memory_utilization=args.vllm_gpu_memory_utilization,
+                vllm_enforce_eager=bool(args.vllm_enforce_eager),
+                load_in_4bit=bool(args.load_in_4bit),
+                resume=not bool(args.no_resume),
+                sandbox_pool_size=args.sandbox_pool_size,
+                seed=args.seed,
+            )
+            print(
+                f"\n>>> [{args.mode.upper()}] Evaluating baseline for {model_id} "
+                f"(max_eval_tasks={effective_eval_tasks or 'ALL 736'}) ...",
+                flush=True,
+            )
+            runner = HfPeftTrlProxyRunner(config=cfg)
+            metrics = runner.run_baseline(
+                staging_dir=staging_path,
+                output_dir=model_out,
+                holdout_config_path=Path(args.holdout_config),
+            )
+            elapsed = round(time.monotonic() - m_start, 2)
+            timings[model_id] = elapsed
+            baselines.append(metrics)
+            print(
+                f"<<< Finished {model_id} in {elapsed}s: "
+                f"val_ppl={metrics.val_ppl:.2f} | "
+                f"compile@1={metrics.compile_at_1 * 100:.2f}% | "
+                f"strict_compile@1={metrics.strict_compile_at_1 * 100:.2f}% | "
+                f"pass@1={metrics.pass_at_1 * 100:.2f}%",
+                flush=True,
+            )
+            _mirror_to_drive(out_root, drive_dir)
+
+        md_title = (
+            "MoonBit 1.0 Smoke Baseline Check"
+            if args.mode == "smoke"
+            else "MoonBit 1.0 Full 736-Task Holdout Baseline Evaluation"
+        )
+        md_name = "smoke_baseline.md" if args.mode == "smoke" else "multi_model_baseline.md"
+        json_name = "smoke_baseline.json" if args.mode == "smoke" else "multi_model_baseline.json"
+        md_text = render_baseline_summary_markdown(baselines, title=md_title)
+        write_text_lf_nobom(out_root / md_name, md_text)
+        write_text_lf_nobom(
+            out_root / json_name,
+            json.dumps(
+                {
+                    "mode": args.mode,
+                    "total_elapsed_sec": round(time.monotonic() - t0, 2),
+                    "model_elapsed_sec": timings,
+                    "baselines": [b.to_dict() for b in baselines],
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+            + "\n",
+        )
+        _mirror_to_drive(out_root, drive_dir)
+        print("\n" + md_text, flush=True)
+        return 0
+
+    # Full 4-stage ablation across models
+    verdicts: dict[str, ProxyAblationVerdict] = {}
+    timings_full: dict[str, float] = {}
+    for model_id in models_to_run:
+        m_start = time.monotonic()
+        model_out = out_root / _model_slug(model_id)
+        cfg = ProxyTrainingConfig(
+            base_model=model_id,
+            lora_r=args.lora_r,
+            lora_alpha=args.lora_alpha,
+            cpt_max_steps=args.cpt_max_steps,
+            sft_max_steps=args.sft_max_steps,
+            rlvr_max_steps=args.rlvr_max_steps,
+            learning_rate=args.learning_rate,
+            rlvr_learning_rate=args.rlvr_learning_rate,
+            per_device_train_batch_size=args.per_device_train_batch_size,
+            gradient_accumulation_steps=args.gradient_accumulation_steps,
+            max_seq_length=args.max_seq_length,
+            max_new_tokens=args.max_new_tokens,
+            fim_rate=args.fim_rate,
+            grpo_num_generations=args.grpo_num_generations,
+            gradient_checkpointing=True,
+            load_in_4bit=bool(args.load_in_4bit),
+            max_eval_tasks=effective_eval_tasks,
+            eval_batch_size=args.eval_batch_size,
+            use_vllm_eval=not bool(args.no_vllm_eval),
+            vllm_gpu_memory_utilization=args.vllm_gpu_memory_utilization,
+            vllm_enforce_eager=bool(args.vllm_enforce_eager),
+            use_vllm_grpo=bool(args.use_vllm_grpo),
+            resume=not bool(args.no_resume),
+            skip_post_train_decontam=True,
+            sandbox_pool_size=args.sandbox_pool_size,
+            seed=args.seed,
+        )
+        print(f"\n>>> [FULL] Running 4-stage ablation for {model_id} ...", flush=True)
+        runner = HfPeftTrlProxyRunner(config=cfg)
+        verdict = runner.run(
+            staging_dir=staging_path,
+            output_dir=model_out,
+            holdout_config_path=Path(args.holdout_config),
+        )
+        elapsed = round(time.monotonic() - m_start, 2)
+        timings_full[model_id] = elapsed
+        verdicts[model_id] = verdict
+        print(
+            f"<<< Finished {model_id} in {elapsed}s: passed={verdict.passed}, "
+            f"net_compile_gain={verdict.net_compile_at_1_gain * 100:+.2f}pp, "
+            f"net_pass_gain={verdict.net_pass_at_1_gain * 100:+.2f}pp",
+            flush=True,
+        )
+        _mirror_to_drive(out_root, drive_dir)
+
+    cmp_md = render_multi_model_comparison_markdown(verdicts)
+    write_text_lf_nobom(out_root / "multi_model_comparison.md", cmp_md)
+    write_text_lf_nobom(
+        out_root / "multi_model_comparison.json",
+        json.dumps(
+            {
+                "mode": "full",
+                "total_elapsed_sec": round(time.monotonic() - t0, 2),
+                "model_elapsed_sec": timings_full,
+                "models": {k: v.to_dict() for k, v in verdicts.items()},
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+        + "\n",
+    )
+    _mirror_to_drive(out_root, drive_dir)
+    print("\n" + cmp_md, flush=True)
+    return 0 if all(v.passed for v in verdicts.values()) else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

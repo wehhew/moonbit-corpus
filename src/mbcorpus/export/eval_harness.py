@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 import json
 import math
@@ -705,9 +706,8 @@ def evaluate_predictions(
         raise ValueError(f"ks must contain positive integers, got {ks!r}")
 
     pred_by_task = _normalize_predictions_map(tasks, predictions)
-    task_reports: list[TaskEvalReport] = []
 
-    for task in tasks:
+    def _eval_single_task(task: HoldoutBenchmarkTask) -> TaskEvalReport:
         raw_samples = pred_by_task.get(task.task_id, [])
         target_fn, _ = _extract_prompt_target_fn_and_preamble(
             _upgrade_legacy_generic_fn_headers(task.raw_prompt)
@@ -780,22 +780,30 @@ def evaluate_predictions(
             }
             p_at_1 = p_at_k.get(1, estimate_pass_at_k(n_samples, num_passed, 1))
 
-        task_reports.append(
-            TaskEvalReport(
-                benchmark=task.benchmark,
-                task_id=task.task_id,
-                original_id=task.original_id,
-                num_samples=n_samples,
-                num_compiled=num_compiled,
-                num_strict_compiled=num_strict_compiled,
-                num_passed=num_passed,
-                compile_at_1=c_at_1,
-                strict_compile_at_1=sc_at_1,
-                pass_at_1=p_at_1,
-                pass_at_k=p_at_k,
-                samples=sample_records,
-            )
+        return TaskEvalReport(
+            benchmark=task.benchmark,
+            task_id=task.task_id,
+            original_id=task.original_id,
+            num_samples=n_samples,
+            num_compiled=num_compiled,
+            num_strict_compiled=num_strict_compiled,
+            num_passed=num_passed,
+            compile_at_1=c_at_1,
+            strict_compile_at_1=sc_at_1,
+            pass_at_1=p_at_1,
+            pass_at_k=p_at_k,
+            samples=sample_records,
         )
+
+    pool_workers = max(1, int(getattr(pool, "pool_size", 1)))
+    if pool_workers > 1 and len(tasks) > 1:
+        bridge_obj = getattr(pool, "bridge", None)
+        if bridge_obj is not None and hasattr(bridge_obj, "ensure_built"):
+            bridge_obj.ensure_built()
+        with ThreadPoolExecutor(max_workers=min(pool_workers, len(tasks))) as executor:
+            task_reports = list(executor.map(_eval_single_task, tasks))
+    else:
+        task_reports = [_eval_single_task(task) for task in tasks]
 
     def _summarize(subset: Sequence[TaskEvalReport]) -> tuple[float, float, float, dict[int, float]]:
         if not subset:

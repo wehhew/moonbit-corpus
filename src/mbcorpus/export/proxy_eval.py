@@ -23,12 +23,16 @@ from __future__ import annotations
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 import gc
+import importlib.util
+import inspect
 import json
 import math
 import os
 from pathlib import Path
 import random
 import re
+import subprocess
+import sys
 import tempfile
 from typing import Any, Callable, Iterator, Literal, Mapping, Sequence
 
@@ -40,7 +44,7 @@ from mbcorpus.export.eval_harness import (
     download_and_load_hf_benchmarks,
     evaluate_predictions,
 )
-from mbcorpus.io_utils import read_jsonl, write_text_lf_nobom
+from mbcorpus.io_utils import read_jsonl, write_jsonl, write_text_lf_nobom
 from mbcorpus.mbt_bridge import MbtCoreBridge
 from mbcorpus.quality.decontaminate import HoldoutDecontamIndex
 from mbcorpus.rl_verifier.reward_server import _coerce_scaffold_files, trl_reward_func
@@ -236,6 +240,140 @@ def mix_cpt_with_replay(
             rep_idx += 1
 
     return mixed
+
+
+_CPT_FILE_BOUNDARY_BYTES = b"\n// === File: "
+
+
+def slice_cpt_document_windows(
+    text: str,
+    fim_spans: Sequence[Mapping[str, Any]],
+    *,
+    max_window_bytes: int = 12288,
+) -> list[tuple[str, list[dict[str, Any]]]]:
+    """Split oversized multi-file CPT repository packs into UTF-8-safe windows of at most
+    `max_window_bytes` bytes while re-indexing AST `fim_spans` contained inside each window.
+
+    Preserves 100% of bytes in `text` (`"".join(w for w, _ in windows) == text`) and ensures
+    subsequent `format_cpt_fim_example` keeps `<fim_prefix>`, `<fim_suffix>`, and `<fim_middle>`
+    within a single `max_seq_length` training window instead of splitting them across blocks.
+    """
+    if max_window_bytes < 128:
+        raise ValueError(f"max_window_bytes must be >= 128, got {max_window_bytes}")
+
+    raw_bytes = text.encode("utf-8")
+    total_bytes = len(raw_bytes)
+    norm_spans = [dict(s) for s in fim_spans if isinstance(s, Mapping)]
+    if total_bytes <= max_window_bytes:
+        return [(text, norm_spans)]
+
+    windows: list[tuple[str, list[dict[str, Any]]]] = []
+    pos = 0
+    while pos < total_bytes:
+        target_end = min(total_bytes, pos + max_window_bytes)
+        if target_end < total_bytes:
+            min_split = pos + max(1, max_window_bytes // 2)
+            # 1. Prefer a clean multi-file boundary `// === File: ...` in the upper half of the window.
+            file_cut = raw_bytes.rfind(_CPT_FILE_BOUNDARY_BYTES, min_split, target_end)
+            if file_cut != -1:
+                cut = file_cut + 1  # Keep `\n` at end of previous window, start next on `// === File: `
+            else:
+                # 2. Fall back to the latest newline boundary inside the window.
+                nl_cut = raw_bytes.rfind(b"\n", min_split, target_end)
+                if nl_cut != -1:
+                    cut = nl_cut + 1
+                else:
+                    # 3. Back off to the nearest valid UTF-8 codepoint boundary.
+                    cut = target_end
+                    while cut > pos and not _is_valid_utf8_boundary(raw_bytes, cut):
+                        cut -= 1
+                    if cut <= pos:
+                        cut = target_end
+                        while cut < total_bytes and not _is_valid_utf8_boundary(raw_bytes, cut):
+                            cut += 1
+        else:
+            cut = total_bytes
+
+        win_text = raw_bytes[pos:cut].decode("utf-8", errors="strict")
+        win_spans: list[dict[str, Any]] = []
+        for sp in norm_spans:
+            sb = sp.get("start_byte")
+            eb = sp.get("end_byte")
+            if _is_strict_int(sb) and _is_strict_int(eb) and pos <= int(sb) < int(eb) <= cut:
+                reindexed = dict(sp)
+                reindexed["start_byte"] = int(sb) - pos
+                reindexed["end_byte"] = int(eb) - pos
+                win_spans.append(reindexed)
+        windows.append((win_text, win_spans))
+        pos = cut
+
+    return windows
+
+
+def pack_cpt_token_chunks(
+    texts: Sequence[str],
+    tokenizer: Any,
+    *,
+    max_seq_length: int,
+    min_chunk_tokens: int = 32,
+    append_eos: bool = True,
+) -> list[dict[str, list[int]]]:
+    """Pack tokenized CPT documents into fixed-size `max_seq_length` causal-LM chunks with zero truncation loss.
+
+    Every document is tokenized in full (`add_special_tokens=False`), separated by `eos_token_id`
+    when `append_eos=True`, and sliced into contiguous blocks of length `max_seq_length`.
+    """
+    if max_seq_length < 2:
+        raise ValueError(f"max_seq_length must be >= 2, got {max_seq_length}")
+
+    raw_eos = getattr(tokenizer, "eos_token_id", None)
+    eos_id: int | None
+    if _is_strict_int(raw_eos):
+        eos_id = int(raw_eos)
+    elif _is_seq_like(raw_eos):
+        eos_list = [int(x) for x in _to_list(raw_eos) if _is_strict_int(x)]
+        eos_id = eos_list[0] if eos_list else None
+    else:
+        eos_id = None
+
+    chunks: list[dict[str, list[int]]] = []
+    token_buf: list[int] = []
+
+    for doc in texts:
+        if not doc:
+            continue
+        if hasattr(tokenizer, "encode"):
+            ids = list(tokenizer.encode(str(doc), add_special_tokens=False))
+        else:
+            enc = tokenizer(str(doc), add_special_tokens=False)
+            ids = list(enc["input_ids"])
+        if not ids:
+            continue
+        token_buf.extend(int(t) for t in ids)
+        if append_eos and eos_id is not None:
+            token_buf.append(eos_id)
+
+        while len(token_buf) >= max_seq_length:
+            block = token_buf[:max_seq_length]
+            del token_buf[:max_seq_length]
+            chunks.append(
+                {
+                    "input_ids": block,
+                    "attention_mask": [1] * len(block),
+                    "labels": list(block),
+                }
+            )
+
+    if token_buf and (len(token_buf) >= min_chunk_tokens or not chunks):
+        chunks.append(
+            {
+                "input_ids": list(token_buf),
+                "attention_mask": [1] * len(token_buf),
+                "labels": list(token_buf),
+            }
+        )
+
+    return chunks
 
 
 def prepare_sft_chat_examples(
@@ -469,6 +607,42 @@ class StageProxyMetrics:
             "rl_reward_collapsed": self.rl_reward_collapsed,
         }
 
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> "StageProxyMetrics":
+        raw_pk = data.get("pass_at_k") or {}
+        parsed_pk: dict[int, float] = {}
+        if isinstance(raw_pk, Mapping):
+            for k_raw, v_raw in raw_pk.items():
+                k_str = str(k_raw).strip()
+                if k_str.startswith("pass@"):
+                    k_str = k_str[len("pass@") :]
+                try:
+                    parsed_pk[int(k_str)] = float(v_raw)
+                except (TypeError, ValueError):
+                    continue
+        raw_by_bench = data.get("by_benchmark") or {}
+        by_bench: dict[str, dict[str, Any]] = {}
+        if isinstance(raw_by_bench, Mapping):
+            for bname, bmetrics in raw_by_bench.items():
+                if isinstance(bmetrics, Mapping):
+                    by_bench[str(bname)] = dict(bmetrics)
+        return cls(
+            stage=data["stage"],
+            checkpoint_id=str(data.get("checkpoint_id") or data["stage"]),
+            val_ppl=float(data["val_ppl"]) if data.get("val_ppl") is not None else None,
+            compile_at_1=float(data["compile_at_1"]),
+            strict_compile_at_1=float(data["strict_compile_at_1"]),
+            pass_at_1=float(data["pass_at_1"]),
+            pass_at_k=parsed_pk,
+            by_benchmark=by_bench,
+            rl_train_reward_mean=(
+                float(data["rl_train_reward_mean"])
+                if data.get("rl_train_reward_mean") is not None
+                else None
+            ),
+            rl_reward_collapsed=bool(data.get("rl_reward_collapsed", False)),
+        )
+
 
 @dataclass(frozen=True)
 class ProxyAblationVerdict:
@@ -519,22 +693,61 @@ class ProxyAblationVerdict:
 def evaluate_stage_on_holdouts(
     stage: ProxyStageName,
     tasks: Sequence[HoldoutBenchmarkTask],
-    completion_fn: Callable[[HoldoutBenchmarkTask], Sequence[str] | str],
+    completion_fn: Callable[[HoldoutBenchmarkTask], Sequence[str] | str] | None,
     pool: SnippetSandboxPool,
     *,
+    batch_completion_fn: Callable[
+        [Sequence[HoldoutBenchmarkTask]],
+        Sequence[Sequence[str] | str] | Mapping[str, Sequence[str] | str],
+    ]
+    | None = None,
+    predictions_out_path: Path | None = None,
     checkpoint_id: str = "",
     val_ppl: float | None = None,
     ks: Sequence[int] = (1,),
     rl_train_reward_mean: float | None = None,
     rl_reward_collapsed: bool = False,
 ) -> StageProxyMetrics:
-    """Generate completions for holdout tasks and run Wasm-isolated compiler & unit-test verification."""
+    """Generate completions for holdout tasks and run Wasm-isolated compiler & unit-test verification.
+
+    Supports both per-task `completion_fn` and vectorized `batch_completion_fn` (for vLLM or
+    batched HF decoding). Optionally persists raw predictions to `predictions_out_path`.
+    """
     if stage not in VALID_PROXY_STAGES:
         raise ValueError(f"Unsupported stage {stage!r}; expected one of {VALID_PROXY_STAGES}")
+    if batch_completion_fn is None and completion_fn is None:
+        raise ValueError("Either completion_fn or batch_completion_fn must be provided")
 
     predictions: dict[str, Sequence[str] | str] = {}
-    for task in tasks:
-        predictions[task.task_id] = completion_fn(task)
+    if batch_completion_fn is not None:
+        batch_out = batch_completion_fn(tasks)
+        if isinstance(batch_out, Mapping):
+            for task in tasks:
+                predictions[task.task_id] = batch_out.get(task.task_id, "")
+        else:
+            seq_out = list(batch_out)
+            if len(seq_out) != len(tasks):
+                raise ValueError(
+                    f"batch_completion_fn returned {len(seq_out)} completions for {len(tasks)} tasks"
+                )
+            for task, pred in zip(tasks, seq_out):
+                predictions[task.task_id] = pred
+    else:
+        assert completion_fn is not None
+        for task in tasks:
+            predictions[task.task_id] = completion_fn(task)
+
+    if predictions_out_path is not None:
+        pred_rows = [
+            {
+                "task_id": task.task_id,
+                "benchmark": task.benchmark,
+                "original_id": task.original_id,
+                "prediction": predictions.get(task.task_id, ""),
+            }
+            for task in tasks
+        ]
+        write_jsonl(predictions_out_path, pred_rows)
 
     eval_report = evaluate_predictions(tasks, predictions, pool, ks=ks)
     by_bench_dict: dict[str, dict[str, Any]] = {}
@@ -730,7 +943,15 @@ def _fmt_pct(val: float | None) -> str:
 
 
 def _fmt_delta_pct(val: float) -> str:
-    return f"{val * 100.0:+.2f}%"
+    return f"{val * 100.0:+.2f}pp"
+
+
+def _fmt_pct_with_delta(val: float | None, base: float | None) -> str:
+    if val is None:
+        return "—"
+    if base is None:
+        return _fmt_pct(val)
+    return f"{val * 100.0:.2f}% ({(val - base) * 100.0:+.2f}pp)"
 
 
 def _fmt_ppl(val: float | None) -> str:
@@ -739,17 +960,32 @@ def _fmt_ppl(val: float | None) -> str:
     return f"{val:.2f}"
 
 
+def _fmt_ppl_with_delta(val: float | None, base: float | None) -> str:
+    if val is None:
+        return "—"
+    if base is None:
+        return _fmt_ppl(val)
+    return f"{val:.2f} ({val - base:+.2f})"
+
+
 def render_proxy_ablation_markdown(verdict: ProxyAblationVerdict) -> str:
-    """Render a GitHub-Flavored Markdown report for Layer 5 Small-Model Proxy Validation."""
+    """Render a GitHub-Flavored Markdown report showing both absolute scores and deltas vs Baseline."""
     status_str = "PASS" if verdict.passed else "FAIL"
+    baseline = verdict.stages[0]
+    final = verdict.stages[-1]
+    base_he = baseline.benchmark_pass_at_1("humaneval")
+    base_mbpp = baseline.benchmark_pass_at_1("mbpp")
+    base_mc = baseline.benchmark_pass_at_1("mceval_hard")
+
     lines: list[str] = [
-        "# Layer 5 Small-Model Proxy Ablation Report",
+        "# Layer 5 Proxy Ablation Report",
         "",
         f"- **Overall Verdict**: **{status_str}**",
+        f"- **Base Model**: `{baseline.checkpoint_id}`",
         f"- **Progression**: `{STAGE_DISPLAY_LABELS.get(verdict.baseline_stage, verdict.baseline_stage)}` "
         f"-> `{STAGE_DISPLAY_LABELS.get(verdict.final_stage, verdict.final_stage)}`",
         "",
-        "## 4-Stage Holdout & Perplexity Comparison",
+        "## 4-Stage Holdout & Perplexity Comparison (Absolute & Δ vs Baseline)",
         "",
         "| Stage | Checkpoint | `val_ppl` | `compile@1` | `strict_compile@1` | `pass@1` | "
         "HumanEval `pass@1` | MBPP `pass@1` | McEval-Hard `pass@1` |",
@@ -761,14 +997,22 @@ def render_proxy_ablation_markdown(verdict: ProxyAblationVerdict) -> str:
         he_p1 = s.benchmark_pass_at_1("humaneval")
         mbpp_p1 = s.benchmark_pass_at_1("mbpp")
         mc_p1 = s.benchmark_pass_at_1("mceval_hard")
-        lines.append(
-            f"| **{label}** | `{s.checkpoint_id}` | {_fmt_ppl(s.val_ppl)} | "
-            f"{_fmt_pct(s.compile_at_1)} | {_fmt_pct(s.strict_compile_at_1)} | {_fmt_pct(s.pass_at_1)} | "
-            f"{_fmt_pct(he_p1)} | {_fmt_pct(mbpp_p1)} | {_fmt_pct(mc_p1)} |"
-        )
-
-    baseline = verdict.stages[0]
-    final = verdict.stages[-1]
+        if s.stage == "baseline":
+            lines.append(
+                f"| **{label}** | `{s.checkpoint_id}` | {_fmt_ppl(s.val_ppl)} | "
+                f"{_fmt_pct(s.compile_at_1)} | {_fmt_pct(s.strict_compile_at_1)} | {_fmt_pct(s.pass_at_1)} | "
+                f"{_fmt_pct(he_p1)} | {_fmt_pct(mbpp_p1)} | {_fmt_pct(mc_p1)} |"
+            )
+        else:
+            lines.append(
+                f"| **{label}** | `{s.checkpoint_id}` | {_fmt_ppl_with_delta(s.val_ppl, baseline.val_ppl)} | "
+                f"{_fmt_pct_with_delta(s.compile_at_1, baseline.compile_at_1)} | "
+                f"{_fmt_pct_with_delta(s.strict_compile_at_1, baseline.strict_compile_at_1)} | "
+                f"{_fmt_pct_with_delta(s.pass_at_1, baseline.pass_at_1)} | "
+                f"{_fmt_pct_with_delta(he_p1, base_he)} | "
+                f"{_fmt_pct_with_delta(mbpp_p1, base_mbpp)} | "
+                f"{_fmt_pct_with_delta(mc_p1, base_mc)} |"
+            )
 
     def _bench_delta(bname: str) -> str:
         b0 = baseline.benchmark_pass_at_1(bname)
@@ -801,8 +1045,8 @@ def render_proxy_ablation_markdown(verdict: ProxyAblationVerdict) -> str:
             f"**SFT Improved `compile@1`**: `{'PASS' if verdict.sft_improved_compile_at_1 else 'FAIL'}`",
             f"- [{'x' if verdict.net_gains_met else ' '}] "
             f"**Positive Net `compile@1` & `pass@1` Gains**: `{'PASS' if verdict.net_gains_met else 'FAIL'}` "
-            f"(`compile@1` { _fmt_delta_pct(verdict.net_compile_at_1_gain) }, "
-            f"`pass@1` { _fmt_delta_pct(verdict.net_pass_at_1_gain) })",
+            f"(`compile@1` {_fmt_delta_pct(verdict.net_compile_at_1_gain)}, "
+            f"`pass@1` {_fmt_delta_pct(verdict.net_pass_at_1_gain)})",
             f"- [{'x' if verdict.rlvr_non_regressive else ' '}] "
             f"**RLVR Non-Regressive & Stable Reward**: `{'PASS' if verdict.rlvr_non_regressive else 'FAIL'}`",
             f"- [{'x' if not verdict.contamination_anomaly_detected else ' '}] "
@@ -819,6 +1063,95 @@ def render_proxy_ablation_markdown(verdict: ProxyAblationVerdict) -> str:
             lines.append(f"- {reason}")
 
     return "\n".join(lines) + "\n"
+
+
+def render_baseline_summary_markdown(
+    baselines: Sequence[StageProxyMetrics],
+    *,
+    title: str = "MoonBit 1.0 Holdout Baseline Evaluation",
+) -> str:
+    """Render a side-by-side Markdown table comparing one or more base models before training."""
+    lines: list[str] = [
+        f"# {title}",
+        "",
+        "| Base Model | Tasks | `val_ppl` | `compile@1` | `strict_compile@1` | `pass@1` | "
+        "HumanEval `pass@1` | MBPP `pass@1` | McEval-Hard `pass@1` |",
+        "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+    ]
+    for s in baselines:
+        total_tasks = sum(
+            int(b.get("total_tasks", 0))
+            for b in s.by_benchmark.values()
+            if isinstance(b, Mapping)
+        )
+        lines.append(
+            f"| `{s.checkpoint_id}` | {total_tasks} | {_fmt_ppl(s.val_ppl)} | "
+            f"{_fmt_pct(s.compile_at_1)} | {_fmt_pct(s.strict_compile_at_1)} | {_fmt_pct(s.pass_at_1)} | "
+            f"{_fmt_pct(s.benchmark_pass_at_1('humaneval'))} | "
+            f"{_fmt_pct(s.benchmark_pass_at_1('mbpp'))} | "
+            f"{_fmt_pct(s.benchmark_pass_at_1('mceval_hard'))} |"
+        )
+    return "\n".join(lines) + "\n"
+
+
+def render_multi_model_comparison_markdown(
+    model_verdicts: Mapping[str, ProxyAblationVerdict],
+    *,
+    title: str = "Multi-Model Corpus Effectiveness Comparison (Absolute & Δ vs Baseline)",
+) -> str:
+    """Render a side-by-side comparison proving corpus gains generalize across model families."""
+    lines: list[str] = [
+        f"# {title}",
+        "",
+        "| Model | `val_ppl` (Base → Final) | `compile@1` (Base → Final, Δ) | "
+        "`strict_compile@1` (Base → Final, Δ) | `pass@1` (Base → Final, Δ) | "
+        "HumanEval `pass@1` | MBPP `pass@1` | McEval-Hard `pass@1` | Verdict |",
+        "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |",
+    ]
+    for model_name, verdict in model_verdicts.items():
+        base = verdict.stages[0]
+        final = verdict.stages[-1]
+
+        def _pair(b_val: float | None, f_val: float | None) -> str:
+            if b_val is None or f_val is None:
+                return "—"
+            return f"{_fmt_pct(b_val)} → {_fmt_pct(f_val)} ({_fmt_delta_pct(f_val - b_val)})"
+
+        ppl_cell = (
+            f"{_fmt_ppl(base.val_ppl)} → {_fmt_ppl(final.val_ppl)} "
+            f"({final.val_ppl - base.val_ppl:+.2f})"
+            if base.val_ppl is not None and final.val_ppl is not None
+            else f"{_fmt_ppl(base.val_ppl)} → {_fmt_ppl(final.val_ppl)}"
+        )
+        lines.append(
+            f"| `{model_name}` | {ppl_cell} | "
+            f"{_pair(base.compile_at_1, final.compile_at_1)} | "
+            f"{_pair(base.strict_compile_at_1, final.strict_compile_at_1)} | "
+            f"{_pair(base.pass_at_1, final.pass_at_1)} | "
+            f"{_pair(base.benchmark_pass_at_1('humaneval'), final.benchmark_pass_at_1('humaneval'))} | "
+            f"{_pair(base.benchmark_pass_at_1('mbpp'), final.benchmark_pass_at_1('mbpp'))} | "
+            f"{_pair(base.benchmark_pass_at_1('mceval_hard'), final.benchmark_pass_at_1('mceval_hard'))} | "
+            f"**{'PASS' if verdict.passed else 'FAIL'}** |"
+        )
+    return "\n".join(lines) + "\n"
+
+
+def write_baseline_reports(
+    metrics: StageProxyMetrics,
+    output_dir: Path,
+) -> tuple[Path, Path]:
+    """Write `baseline_table.md` and `baseline_report.json` (UTF-8 no BOM, LF)."""
+    out = Path(output_dir).resolve()
+    out.mkdir(parents=True, exist_ok=True)
+    md_path = out / "baseline_table.md"
+    json_path = out / "baseline_report.json"
+
+    write_text_lf_nobom(md_path, render_baseline_summary_markdown([metrics]))
+    write_text_lf_nobom(
+        json_path,
+        json.dumps(metrics.to_dict(), ensure_ascii=False, indent=2) + "\n",
+    )
+    return md_path, json_path
 
 
 def write_proxy_ablation_reports(
@@ -841,7 +1174,7 @@ def write_proxy_ablation_reports(
 
 @dataclass(frozen=True)
 class ProxyTrainingConfig:
-    """Configuration for 1.5B LoRA CPT -> LoRA SFT -> GRPO RLVR proxy ablation on Linux GPUs."""
+    """Configuration for 1.5B–12B LoRA CPT -> LoRA SFT -> GRPO RLVR ablation on Linux GPUs."""
 
     base_model: str = "Qwen/Qwen2.5-Coder-1.5B"
     lora_r: int = 16
@@ -852,17 +1185,32 @@ class ProxyTrainingConfig:
     rlvr_max_steps: int = 60
     learning_rate: float = 2e-4
     rlvr_learning_rate: float = 5e-6
+    lr_scheduler_type: str = "cosine"
+    warmup_ratio: float = 0.05
     per_device_train_batch_size: int = 2
     gradient_accumulation_steps: int = 4
     bf16: bool = True
     fp16: bool = True
+    load_in_4bit: bool = False
     gradient_checkpointing: bool = False
     max_eval_tasks: int | None = None
+    eval_batch_size: int = 16
+    use_vllm_eval: bool = True
+    vllm_gpu_memory_utilization: float = 0.75
+    vllm_enforce_eager: bool = False
+    use_vllm_grpo: bool = False
+    grpo_vllm_mode: str = "colocate"
+    grpo_vllm_gpu_memory_utilization: float = 0.35
     max_seq_length: int = 2048
     max_new_tokens: int = 512
     fim_rate: float = 0.5
+    auto_disable_fim_without_native_tokens: bool = True
+    pack_cpt_sequences: bool = True
     replay_ratio: float = 0.20
     grpo_num_generations: int = 4
+    resume: bool = True
+    skip_post_train_decontam: bool = False
+    sandbox_pool_size: int = 0
     seed: int = 42
 
 
@@ -1109,14 +1457,24 @@ class HfPeftTrlProxyRunner:
 
     @staticmethod
     def _collect_stop_token_ids(tokenizer: Any) -> list[int]:
-        """Collect distinct valid stop token IDs (`eos_token_id` + ChatML `<|im_end|>` / `<|eot_id|>`)."""
+        """Collect distinct valid stop token IDs (`eos_token_id` + ChatML / Llama / Gemma / Seed stop tokens)."""
         stop_ids: list[int] = []
-        eos_id = getattr(tokenizer, "eos_token_id", None)
+        eos_raw = getattr(tokenizer, "eos_token_id", None)
         unk_id = getattr(tokenizer, "unk_token_id", None)
-        if isinstance(eos_id, int) and eos_id >= 0:
-            stop_ids.append(eos_id)
+        if _is_strict_int(eos_raw) and int(eos_raw) >= 0:
+            stop_ids.append(int(eos_raw))
+        elif _is_seq_like(eos_raw):
+            for item in _to_list(eos_raw):
+                if _is_strict_int(item) and int(item) >= 0 and int(item) not in stop_ids:
+                    stop_ids.append(int(item))
         if hasattr(tokenizer, "convert_tokens_to_ids"):
-            for tok_str in ("<|im_end|>", "<|eot_id|>", "<|endoftext|>"):
+            for tok_str in (
+                "<|im_end|>",
+                "<|eot_id|>",
+                "<|endoftext|>",
+                "<end_of_turn>",
+                "<[end\u2581of\u2581sentence]>",
+            ):
                 try:
                     tid = tokenizer.convert_tokens_to_ids(tok_str)
                 except Exception:
@@ -1130,23 +1488,113 @@ class HfPeftTrlProxyRunner:
                     stop_ids.append(tid)
         return stop_ids
 
-    @staticmethod
-    def _resolve_tokenizer_fim_tokens(tokenizer: Any) -> tuple[str, str, str]:
-        """Use single-token Qwen2.5-Coder FIM markers (`<|fim_prefix|>`, etc.) when present in vocab."""
-        qwen_fim = ("<|fim_prefix|>", "<|fim_suffix|>", "<|fim_middle|>")
-        if hasattr(tokenizer, "convert_tokens_to_ids"):
-            unk_id = getattr(tokenizer, "unk_token_id", None)
+    _NATIVE_FIM_TRIPLETS: tuple[tuple[str, str, str], ...] = (
+        # Qwen / Qwen2.5-Coder
+        ("<|fim_prefix|>", "<|fim_suffix|>", "<|fim_middle|>"),
+        # Seed-Coder
+        ("<[fim-prefix]>", "<[fim-suffix]>", "<[fim-middle]>"),
+        # StarCoder / BigCode
+        ("<fim_prefix>", "<fim_suffix>", "<fim_middle>"),
+        # DeepSeek-Coder
+        ("<\uff5cfim\u2581begin\uff5c>", "<\uff5cfim\u2581hole\uff5c>", "<\uff5cfim\u2581end\uff5c>"),
+    )
+
+    @classmethod
+    def _detect_native_fim_tokens(cls, tokenizer: Any) -> tuple[str, str, str] | None:
+        """Detect a model family's native single-token FIM marker triplet, or return `None` if absent."""
+        if not hasattr(tokenizer, "convert_tokens_to_ids"):
+            return None
+        unk_id = getattr(tokenizer, "unk_token_id", None)
+        for triplet in cls._NATIVE_FIM_TRIPLETS:
             resolved: list[int] = []
-            for tok_str in qwen_fim:
+            for tok_str in triplet:
                 try:
                     tid = tokenizer.convert_tokens_to_ids(tok_str)
                 except Exception:
                     tid = None
-                if isinstance(tid, int) and tid >= 0 and tid != unk_id and tid not in resolved:
-                    resolved.append(tid)
+                if (
+                    _is_strict_int(tid)
+                    and int(tid) >= 0
+                    and int(tid) != unk_id
+                    and int(tid) not in resolved
+                ):
+                    resolved.append(int(tid))
             if len(resolved) == 3:
-                return qwen_fim
+                return triplet
+        return None
+
+    @classmethod
+    def _resolve_tokenizer_fim_tokens(cls, tokenizer: Any) -> tuple[str, str, str]:
+        """Return native single-token FIM markers (Qwen, Seed-Coder, StarCoder, DeepSeek) or fallback strings."""
+        native = cls._detect_native_fim_tokens(tokenizer)
+        if native is not None:
+            return native
         return ("<FIM_PREFIX>", "<FIM_SUFFIX>", "<FIM_MIDDLE>")
+
+    @staticmethod
+    def _render_chat_messages(
+        tokenizer: Any,
+        messages: Sequence[Mapping[str, Any]],
+        *,
+        add_generation_prompt: bool = True,
+    ) -> str:
+        """Format chat messages using `tokenizer.chat_template` when available, or deterministic fallback."""
+        norm_msgs = [
+            {
+                "role": str(m.get("role", "user")).strip().lower(),
+                "content": str(m.get("content", "")),
+            }
+            for m in messages
+        ]
+        if getattr(tokenizer, "chat_template", None):
+            return str(
+                tokenizer.apply_chat_template(
+                    norm_msgs,
+                    tokenize=False,
+                    add_generation_prompt=add_generation_prompt,
+                )
+            )
+        chunks = [f"### {m['role'].capitalize()}:\n{m['content']}" for m in norm_msgs]
+        if add_generation_prompt:
+            chunks.append("### Assistant:\n")
+        return "\n\n".join(chunks)
+
+    @classmethod
+    def _prepare_rl_prompt_for_grpo(cls, tokenizer: Any, prompt_obj: Any) -> Any:
+        """Keep conversational `list[dict]` prompts when `tokenizer.chat_template` is defined;
+        otherwise flatten to a deterministic string matching Stage 3 SFT fallback so TRL
+        `GRPOTrainer` never crashes on base checkpoints (`Seed-Coder-8B-Base`, `Gemma-4-12B`).
+        """
+        if getattr(tokenizer, "chat_template", None):
+            return prompt_obj
+        if isinstance(prompt_obj, Sequence) and not isinstance(prompt_obj, (str, bytes, bytearray)):
+            turns = [m for m in prompt_obj if isinstance(m, Mapping)]
+            if turns:
+                return cls._render_chat_messages(tokenizer, turns, add_generation_prompt=True)
+        return str(prompt_obj)
+
+    @classmethod
+    def _build_holdout_prompt_text(
+        cls,
+        tokenizer: Any,
+        task: HoldoutBenchmarkTask,
+        *,
+        use_chat_template: bool,
+    ) -> str:
+        if not use_chat_template:
+            return task.raw_prompt
+        user_msg = (
+            "Complete the following MoonBit 1.0 function cleanly with zero compiler warnings:\n\n"
+            f"```moonbit\n{task.raw_prompt}\n```"
+        )
+        messages = [
+            {
+                "role": "system",
+                "content": "You are an expert MoonBit 1.0 engineer. Return valid MoonBit 1.0 code only.",
+            },
+            {"role": "user", "content": user_msg},
+        ]
+        return cls._render_chat_messages(tokenizer, messages, add_generation_prompt=True)
 
     @staticmethod
     def _bound_rl_prompt_scaffold_preview(prompt_obj: Any, max_prompt_chars: int) -> Any:
@@ -1200,30 +1648,9 @@ class HfPeftTrlProxyRunner:
         stop_ids = self._collect_stop_token_ids(tokenizer)
 
         def _generate(task: HoldoutBenchmarkTask) -> str:
-            if use_chat_template:
-                user_msg = (
-                    "Complete the following MoonBit 1.0 function cleanly with zero compiler warnings:\n\n"
-                    f"```moonbit\n{task.raw_prompt}\n```"
-                )
-                messages = [
-                    {
-                        "role": "system",
-                        "content": "You are an expert MoonBit 1.0 engineer. Return valid MoonBit 1.0 code only.",
-                    },
-                    {"role": "user", "content": user_msg},
-                ]
-                if getattr(tokenizer, "chat_template", None):
-                    prompt_str = tokenizer.apply_chat_template(
-                        messages, tokenize=False, add_generation_prompt=True
-                    )
-                else:
-                    prompt_str = (
-                        f"### System:\n{messages[0]['content']}\n\n"
-                        f"### User:\n{user_msg}\n\n### Assistant:\n"
-                    )
-            else:
-                prompt_str = task.raw_prompt
-
+            prompt_str = self._build_holdout_prompt_text(
+                tokenizer, task, use_chat_template=use_chat_template
+            )
             enc = tokenizer(
                 prompt_str,
                 return_tensors="pt",
@@ -1235,7 +1662,7 @@ class HfPeftTrlProxyRunner:
             gen_kwargs: dict[str, Any] = {
                 "max_new_tokens": self.config.max_new_tokens,
                 "do_sample": False,
-                "pad_token_id": tokenizer.pad_token_id or tokenizer.eos_token_id,
+                "pad_token_id": tokenizer.pad_token_id if tokenizer.pad_token_id is not None else tokenizer.eos_token_id,
                 "use_cache": True,
             }
             if stop_ids:
@@ -1246,6 +1673,243 @@ class HfPeftTrlProxyRunner:
             return str(tokenizer.decode(new_tokens, skip_special_tokens=True))
 
         return _generate
+
+    def _build_batched_hf_completion_fn(
+        self,
+        model: Any,
+        tokenizer: Any,
+        *,
+        use_chat_template: bool,
+    ) -> Callable[[Sequence[HoldoutBenchmarkTask]], dict[str, str]]:
+        """Vectorized left-padded HF `generate()` fallback (6-10x faster than batch_size=1)."""
+        stack = _require_gpu_ml_stack(need_trl=False)
+        torch = stack["torch"]
+        device = next(model.parameters()).device
+        stop_ids = self._collect_stop_token_ids(tokenizer)
+        batch_size = max(1, int(self.config.eval_batch_size))
+        max_prompt_len = max(128, self.config.max_seq_length - self.config.max_new_tokens)
+
+        def _generate_batch(tasks: Sequence[HoldoutBenchmarkTask]) -> dict[str, str]:
+            out: dict[str, str] = {}
+            if not tasks:
+                return out
+            prev_padding_side = getattr(tokenizer, "padding_side", "right")
+            tokenizer.padding_side = "left"
+            pad_id = (
+                tokenizer.pad_token_id
+                if tokenizer.pad_token_id is not None
+                else (stop_ids[0] if stop_ids else 0)
+            )
+            gen_kwargs: dict[str, Any] = {
+                "max_new_tokens": self.config.max_new_tokens,
+                "do_sample": False,
+                "pad_token_id": pad_id,
+                "use_cache": True,
+            }
+            if stop_ids:
+                gen_kwargs["eos_token_id"] = stop_ids
+
+            try:
+                with self._inference_mode_with_merged_adapter(model), torch.no_grad():
+                    for start in range(0, len(tasks), batch_size):
+                        chunk = tasks[start : start + batch_size]
+                        prompts = [
+                            self._build_holdout_prompt_text(
+                                tokenizer, t, use_chat_template=use_chat_template
+                            )
+                            for t in chunk
+                        ]
+                        enc = tokenizer(
+                            prompts,
+                            return_tensors="pt",
+                            padding=True,
+                            truncation=True,
+                            max_length=max_prompt_len,
+                        )
+                        enc = {k: v.to(device) for k, v in enc.items()}
+                        padded_prompt_len = int(enc["input_ids"].shape[1])
+                        gen_ids = model.generate(**enc, **gen_kwargs)
+                        for idx, task in enumerate(chunk):
+                            new_tokens = gen_ids[idx, padded_prompt_len:]
+                            out[task.task_id] = str(
+                                tokenizer.decode(new_tokens, skip_special_tokens=True)
+                            )
+            finally:
+                tokenizer.padding_side = prev_padding_side
+            return out
+
+        return _generate_batch
+
+    def _generate_completions_vllm(
+        self,
+        *,
+        base_model_path: str,
+        tokenizer: Any,
+        tasks: Sequence[HoldoutBenchmarkTask],
+        use_chat_template: bool,
+        vllm_dtype: str,
+        lora_adapter_dir: Path | None = None,
+    ) -> dict[str, str]:
+        """Execute vLLM offline batch decoding inside an isolated child process for 100% VRAM cleanup."""
+        worker_script = Path(__file__).resolve().parents[3] / "scripts" / "vllm_eval_worker.py"
+        if not worker_script.is_file():
+            raise FileNotFoundError(f"vLLM worker script not found: {worker_script}")
+
+        stop_ids = self._collect_stop_token_ids(tokenizer)
+        with tempfile.TemporaryDirectory(prefix="mbcorpus_vllm_eval_") as tmp_dir:
+            tmp = Path(tmp_dir)
+            in_jsonl = tmp / "prompts.jsonl"
+            out_jsonl = tmp / "completions.jsonl"
+            prompt_rows = [
+                {
+                    "task_id": task.task_id,
+                    "prompt": self._build_holdout_prompt_text(
+                        tokenizer, task, use_chat_template=use_chat_template
+                    ),
+                }
+                for task in tasks
+            ]
+            write_jsonl(in_jsonl, prompt_rows)
+
+            cmd = [
+                sys.executable,
+                str(worker_script),
+                "--input-jsonl",
+                str(in_jsonl),
+                "--output-jsonl",
+                str(out_jsonl),
+                "--model",
+                str(base_model_path),
+                "--dtype",
+                vllm_dtype,
+                "--max-model-len",
+                str(max(2048, int(self.config.max_seq_length))),
+                "--max-new-tokens",
+                str(int(self.config.max_new_tokens)),
+                "--gpu-memory-utilization",
+                str(float(self.config.vllm_gpu_memory_utilization)),
+                "--max-lora-rank",
+                str(max(16, int(self.config.lora_r))),
+                "--seed",
+                str(int(self.config.seed)),
+            ]
+            if stop_ids:
+                cmd.extend(["--stop-token-ids", ",".join(str(x) for x in stop_ids)])
+            if lora_adapter_dir is not None:
+                cmd.extend(["--lora-path", str(Path(lora_adapter_dir).resolve())])
+            if self.config.vllm_enforce_eager:
+                cmd.append("--enforce-eager")
+
+            proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+            if proc.returncode != 0 or not out_jsonl.is_file():
+                tail_err = (proc.stderr or proc.stdout or "")[-1200:]
+                raise RuntimeError(
+                    f"vLLM eval worker exited with rc={proc.returncode}:\n{tail_err}"
+                )
+
+            results: dict[str, str] = {}
+            for row in read_jsonl(out_jsonl):
+                results[str(row["task_id"])] = str(row.get("completion", ""))
+            return results
+
+    def _load_base_model(
+        self,
+        transformers: Any,
+        torch: Any,
+        torch_dtype: Any,
+        dev_map: Any,
+        *,
+        model_path_override: str | None = None,
+    ) -> Any:
+        """Load causal LM (or multimodal unified LM like Gemma 4) with optional 4-bit QLoRA quantization."""
+        target_model = model_path_override or self.config.base_model
+        load_kwargs: dict[str, Any] = {
+            "device_map": dev_map,
+            "trust_remote_code": True,
+        }
+        if self.config.load_in_4bit and torch.cuda.is_available():
+            bnb_cfg = transformers.BitsAndBytesConfig(
+                load_in_4bit=True,
+                bnb_4bit_quant_type="nf4",
+                bnb_4bit_use_double_quant=True,
+                bnb_4bit_compute_dtype=torch_dtype,
+            )
+            load_kwargs["quantization_config"] = bnb_cfg
+        else:
+            load_kwargs["torch_dtype"] = torch_dtype
+
+        try:
+            return transformers.AutoModelForCausalLM.from_pretrained(
+                target_model,
+                **load_kwargs,
+            )
+        except ValueError:
+            if hasattr(transformers, "AutoModelForImageTextToText"):
+                return transformers.AutoModelForImageTextToText.from_pretrained(
+                    target_model,
+                    **load_kwargs,
+                )
+            raise
+
+    def _resolve_sandbox_pool_size(self) -> int:
+        if int(self.config.sandbox_pool_size) > 0:
+            return int(self.config.sandbox_pool_size)
+        return min(8, max(2, (os.cpu_count() or 2) - 1))
+
+    @staticmethod
+    def _stage_cache_paths(out_root: Path, stage: ProxyStageName) -> tuple[Path, Path]:
+        stages_dir = out_root / "stages"
+        stages_dir.mkdir(parents=True, exist_ok=True)
+        return stages_dir / f"{stage}_metrics.json", stages_dir / f"{stage}_predictions.jsonl"
+
+    def _save_stage_metrics(
+        self,
+        out_root: Path,
+        metrics: StageProxyMetrics,
+        *,
+        num_tasks: int,
+    ) -> Path:
+        metrics_path, _ = self._stage_cache_paths(out_root, metrics.stage)
+        payload = metrics.to_dict()
+        payload["_meta"] = {
+            "base_model": self.config.base_model,
+            "num_tasks": int(num_tasks),
+            "seed": int(self.config.seed),
+        }
+        write_text_lf_nobom(
+            metrics_path,
+            json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
+        )
+        return metrics_path
+
+    def _load_cached_stage_metrics(
+        self,
+        out_root: Path,
+        stage: ProxyStageName,
+        *,
+        expected_tasks: int,
+    ) -> StageProxyMetrics | None:
+        if not self.config.resume:
+            return None
+        metrics_path = out_root / "stages" / f"{stage}_metrics.json"
+        if not metrics_path.is_file():
+            return None
+        try:
+            data = json.loads(metrics_path.read_text(encoding="utf-8"))
+        except Exception:
+            return None
+        if not isinstance(data, Mapping):
+            return None
+        meta = data.get("_meta")
+        if isinstance(meta, Mapping):
+            if meta.get("base_model") != self.config.base_model:
+                return None
+            if int(meta.get("num_tasks", -1)) != int(expected_tasks):
+                return None
+        try:
+            return StageProxyMetrics.from_dict(data)
+        except Exception:
+            return None
 
     @staticmethod
     def _encode_sft_masked_chat(
@@ -1384,6 +2048,216 @@ class HfPeftTrlProxyRunner:
             selected.extend(picked)
         return selected
 
+    def _eval_stage_with_fast_backend(
+        self,
+        *,
+        stage: ProxyStageName,
+        checkpoint_id: str,
+        val_ppl: float | None,
+        tasks: Sequence[HoldoutBenchmarkTask],
+        active_pool: SnippetSandboxPool,
+        out_root: Path,
+        model_holder: dict[str, Any],
+        tokenizer: Any,
+        torch: Any,
+        transformers: Any,
+        torch_dtype: Any,
+        dev_map: Any,
+        use_chat_template: bool,
+        vllm_dtype: str,
+        vllm_base_model_path: str,
+        vllm_lora_dir: Path | None = None,
+        rl_train_reward_mean: float | None = None,
+        rl_reward_collapsed: bool = False,
+    ) -> StageProxyMetrics:
+        """Evaluate a stage using isolated vLLM batch generation when available, with automatic
+        fallback to left-padded batched HF `generate()`. Saves stage metrics and predictions.
+        """
+        _, pred_path = self._stage_cache_paths(out_root, stage)
+        can_vllm = bool(
+            self.config.use_vllm_eval
+            and torch.cuda.is_available()
+            and importlib.util.find_spec("vllm") is not None
+        )
+
+        vllm_preds: dict[str, str] | None = None
+        if can_vllm:
+            # Release PyTorch GPU allocations before spawning the isolated vLLM child process.
+            if model_holder.get("model") is not None:
+                model_holder["model"] = None
+                gc.collect()
+                torch.cuda.empty_cache()
+            try:
+                vllm_preds = self._generate_completions_vllm(
+                    base_model_path=vllm_base_model_path,
+                    tokenizer=tokenizer,
+                    tasks=tasks,
+                    use_chat_template=use_chat_template,
+                    vllm_dtype=vllm_dtype,
+                    lora_adapter_dir=vllm_lora_dir,
+                )
+            except Exception as exc:
+                print(
+                    f"[proxy_eval] vLLM eval failed for stage '{stage}', falling back to batched HF generate: {exc}",
+                    file=sys.stderr,
+                )
+                vllm_preds = None
+
+        if vllm_preds is not None:
+            metrics = evaluate_stage_on_holdouts(
+                stage,
+                tasks,
+                None,
+                active_pool,
+                batch_completion_fn=lambda _ts: vllm_preds,
+                predictions_out_path=pred_path,
+                checkpoint_id=checkpoint_id,
+                val_ppl=val_ppl,
+                rl_train_reward_mean=rl_train_reward_mean,
+                rl_reward_collapsed=rl_reward_collapsed,
+            )
+        else:
+            if model_holder.get("model") is None:
+                loaded = self._load_base_model(
+                    transformers,
+                    torch,
+                    torch_dtype,
+                    dev_map,
+                    model_path_override=vllm_base_model_path,
+                )
+                if vllm_lora_dir is not None:
+                    peft = _require_gpu_ml_stack(need_trl=False)["peft"]
+                    loaded = peft.PeftModel.from_pretrained(
+                        loaded, str(vllm_lora_dir), is_trainable=True
+                    )
+                model_holder["model"] = loaded
+            metrics = evaluate_stage_on_holdouts(
+                stage,
+                tasks,
+                None,
+                active_pool,
+                batch_completion_fn=self._build_batched_hf_completion_fn(
+                    model_holder["model"],
+                    tokenizer,
+                    use_chat_template=use_chat_template,
+                ),
+                predictions_out_path=pred_path,
+                checkpoint_id=checkpoint_id,
+                val_ppl=val_ppl,
+                rl_train_reward_mean=rl_train_reward_mean,
+                rl_reward_collapsed=rl_reward_collapsed,
+            )
+
+        self._save_stage_metrics(out_root, metrics, num_tasks=len(tasks))
+        return metrics
+
+    def _compute_warmup_steps(self, max_steps: int) -> int:
+        if self.config.warmup_ratio <= 0.0 or max_steps < 10:
+            return 0
+        return max(1, int(round(max_steps * self.config.warmup_ratio)))
+
+    def run_baseline(
+        self,
+        staging_dir: Path,
+        output_dir: Path,
+        *,
+        holdout_tasks: Sequence[HoldoutBenchmarkTask] | None = None,
+        holdout_config_path: Path | None = None,
+        pool: SnippetSandboxPool | None = None,
+    ) -> StageProxyMetrics:
+        """Evaluate ONLY the untouched base model (`val_ppl` on `rl_val` + locked holdout tasks)."""
+        stack = _require_gpu_ml_stack(need_trl=False)
+        torch = stack["torch"]
+        transformers = stack["transformers"]
+
+        transformers.set_seed(self.config.seed)
+        if torch.cuda.is_available():
+            os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+
+        splits = load_staging_corpus_splits(staging_dir)
+        val_pairs = prepare_rl_val_perplexity_pairs(splits.rl_val_rows)
+
+        active_tasks = list(holdout_tasks) if holdout_tasks is not None else []
+        if not active_tasks:
+            cfg_path = holdout_config_path or (
+                Path(__file__).resolve().parents[3] / "configs" / "holdout_benchmarks.yaml"
+            )
+            active_tasks = download_and_load_hf_benchmarks(cfg_path)
+        active_tasks = self._stratified_subsample_holdouts(
+            active_tasks, self.config.max_eval_tasks, seed=self.config.seed
+        )
+
+        out_root = Path(output_dir).resolve()
+        out_root.mkdir(parents=True, exist_ok=True)
+
+        cached = self._load_cached_stage_metrics(
+            out_root, "baseline", expected_tasks=len(active_tasks)
+        )
+        if cached is not None:
+            write_baseline_reports(cached, out_root)
+            return cached
+
+        tokenizer = transformers.AutoTokenizer.from_pretrained(
+            self.config.base_model, trust_remote_code=True
+        )
+        if tokenizer.pad_token is None:
+            tokenizer.pad_token = tokenizer.eos_token
+
+        use_bf16, use_fp16, torch_dtype = self._resolve_cuda_amp_and_dtype(self.config, torch)
+        vllm_dtype = "bfloat16" if use_bf16 else ("float16" if use_fp16 else "auto")
+        if torch.cuda.is_available():
+            dev_map: Any = (
+                {"": int(os.environ.get("LOCAL_RANK", "0"))}
+                if torch.cuda.device_count() > 1
+                else "auto"
+            )
+        else:
+            dev_map = None
+
+        model_holder: dict[str, Any] = {
+            "model": self._load_base_model(transformers, torch, torch_dtype, dev_map)
+        }
+
+        def _exec_baseline(active_pool: SnippetSandboxPool) -> StageProxyMetrics:
+            try:
+                base_ppl = self.compute_conditional_val_ppl(
+                    model_holder["model"], tokenizer, val_pairs
+                )
+                metrics = self._eval_stage_with_fast_backend(
+                    stage="baseline",
+                    checkpoint_id=self.config.base_model,
+                    val_ppl=base_ppl,
+                    tasks=active_tasks,
+                    active_pool=active_pool,
+                    out_root=out_root,
+                    model_holder=model_holder,
+                    tokenizer=tokenizer,
+                    torch=torch,
+                    transformers=transformers,
+                    torch_dtype=torch_dtype,
+                    dev_map=dev_map,
+                    use_chat_template=False,
+                    vllm_dtype=vllm_dtype,
+                    vllm_base_model_path=self.config.base_model,
+                )
+                write_baseline_reports(metrics, out_root)
+                return metrics
+            finally:
+                model_holder["model"] = None
+                gc.collect()
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+
+        if pool is not None:
+            return _exec_baseline(pool)
+
+        with tempfile.TemporaryDirectory(prefix="mbcorpus_baseline_pool_") as tmp_pool:
+            owned_pool = SnippetSandboxPool(
+                pool_dir=Path(tmp_pool),
+                pool_size=self._resolve_sandbox_pool_size(),
+            )
+            return _exec_baseline(owned_pool)
+
     def run(
         self,
         staging_dir: Path,
@@ -1416,26 +2290,19 @@ class HfPeftTrlProxyRunner:
         if tokenizer.pad_token is None:
             tokenizer.pad_token = tokenizer.eos_token
 
-        fim_prefix_tok, fim_suffix_tok, fim_middle_tok = self._resolve_tokenizer_fim_tokens(tokenizer)
-        rng = random.Random(self.config.seed)
-        formatted_cpt_docs = [
-            format_cpt_fim_example(
-                str(row["text"]),
-                _to_list(row["fim_spans"] if row.get("fim_spans") is not None else []),
-                fim_rate=self.config.fim_rate,
-                prefix_token=fim_prefix_tok,
-                suffix_token=fim_suffix_tok,
-                middle_token=fim_middle_tok,
-                rng=rng,
-            )
-            for row in splits.cpt_rows
-        ]
-        mixed_cpt_texts = mix_cpt_with_replay(
-            formatted_cpt_docs,
-            replay_texts,
-            replay_ratio=self.config.replay_ratio,
-            seed=self.config.seed,
-        )
+        native_fim = self._detect_native_fim_tokens(tokenizer)
+        if native_fim is None and self.config.auto_disable_fim_without_native_tokens:
+            effective_fim_rate = 0.0
+            fim_prefix_tok, fim_suffix_tok, fim_middle_tok = ("<FIM_PREFIX>", "<FIM_SUFFIX>", "<FIM_MIDDLE>")
+            if self.config.fim_rate > 0.0:
+                print(
+                    f"[proxy_eval] No native single-token FIM markers in tokenizer for "
+                    f"'{self.config.base_model}'; auto-disabling FIM (effective_fim_rate=0.0).",
+                    file=sys.stderr,
+                )
+        else:
+            effective_fim_rate = float(self.config.fim_rate)
+            fim_prefix_tok, fim_suffix_tok, fim_middle_tok = self._resolve_tokenizer_fim_tokens(tokenizer)
 
         active_tasks = list(holdout_tasks) if holdout_tasks is not None else []
         if not active_tasks:
@@ -1452,6 +2319,7 @@ class HfPeftTrlProxyRunner:
         ckpt_root.mkdir(parents=True, exist_ok=True)
 
         use_bf16, use_fp16, torch_dtype = self._resolve_cuda_amp_and_dtype(self.config, torch)
+        vllm_dtype = "bfloat16" if use_bf16 else ("float16" if use_fp16 else "auto")
 
         if torch.cuda.is_available():
             dev_map: Any = (
@@ -1462,160 +2330,285 @@ class HfPeftTrlProxyRunner:
         else:
             dev_map = None
 
-        model = transformers.AutoModelForCausalLM.from_pretrained(
-            self.config.base_model,
-            torch_dtype=torch_dtype,
-            device_map=dev_map,
-            trust_remote_code=True,
-        )
+        model_holder: dict[str, Any] = {"model": None}
+
+        def _ensure_base_loaded() -> Any:
+            if model_holder["model"] is None:
+                model_holder["model"] = self._load_base_model(
+                    transformers, torch, torch_dtype, dev_map
+                )
+            return model_holder["model"]
+
+        def _prepare_trainable_peft(peft_model: Any) -> Any:
+            if use_fp16:
+                self._upcast_trainable_params_for_fp16(peft_model, torch)
+            if self.config.gradient_checkpointing:
+                if hasattr(peft_model, "gradient_checkpointing_enable"):
+                    peft_model.gradient_checkpointing_enable()
+                if hasattr(peft_model, "enable_input_require_grads"):
+                    peft_model.enable_input_require_grads()
+            return peft_model
 
         def _run_with_pool(active_pool: SnippetSandboxPool) -> ProxyAblationVerdict:
-            nonlocal model
             stage_metrics: list[StageProxyMetrics] = []
 
-            # Stage 1: Baseline
-            base_ppl = self.compute_conditional_val_ppl(model, tokenizer, val_pairs)
-            stage_metrics.append(
-                evaluate_stage_on_holdouts(
-                    "baseline",
-                    active_tasks,
-                    self._build_greedy_completion_fn(model, tokenizer, use_chat_template=False),
-                    active_pool,
+            # Stage 1: Baseline (supports resuming from `--baseline-only` cache)
+            cached_base = self._load_cached_stage_metrics(
+                out_root, "baseline", expected_tasks=len(active_tasks)
+            )
+            if cached_base is not None:
+                stage_metrics.append(cached_base)
+            else:
+                base_model = _ensure_base_loaded()
+                base_ppl = self.compute_conditional_val_ppl(base_model, tokenizer, val_pairs)
+                base_metrics = self._eval_stage_with_fast_backend(
+                    stage="baseline",
                     checkpoint_id=self.config.base_model,
                     val_ppl=base_ppl,
+                    tasks=active_tasks,
+                    active_pool=active_pool,
+                    out_root=out_root,
+                    model_holder=model_holder,
+                    tokenizer=tokenizer,
+                    torch=torch,
+                    transformers=transformers,
+                    torch_dtype=torch_dtype,
+                    dev_map=dev_map,
+                    use_chat_template=False,
+                    vllm_dtype=vllm_dtype,
+                    vllm_base_model_path=self.config.base_model,
                 )
-            )
+                stage_metrics.append(base_metrics)
 
-            # Stage 2: +CPT (LoRA Causal LM with FIM + general replay)
-            lora_cfg = peft.LoraConfig(
-                r=self.config.lora_r,
-                lora_alpha=self.config.lora_alpha,
-                lora_dropout=self.config.lora_dropout,
-                bias="none",
-                task_type="CAUSAL_LM",
-                target_modules=[
-                    "q_proj",
-                    "k_proj",
-                    "v_proj",
-                    "o_proj",
-                    "gate_proj",
-                    "up_proj",
-                    "down_proj",
-                ],
-            )
-            model = peft.get_peft_model(model, lora_cfg)
-            if use_fp16:
-                self._upcast_trainable_params_for_fp16(model, torch)
-            if self.config.gradient_checkpointing:
-                if hasattr(model, "gradient_checkpointing_enable"):
-                    model.gradient_checkpointing_enable()
-                if hasattr(model, "enable_input_require_grads"):
-                    model.enable_input_require_grads()
-
-            def _tok_cpt(batch: Mapping[str, Sequence[str]]) -> dict[str, Any]:
-                enc = tokenizer(
-                    list(batch["text"]),
-                    truncation=True,
-                    max_length=self.config.max_seq_length,
-                )
-                enc["labels"] = [list(ids) for ids in enc["input_ids"]]
-                return dict(enc)
-
-            cpt_ds = datasets_mod.Dataset.from_dict({"text": mixed_cpt_texts}).map(
-                _tok_cpt, batched=True, remove_columns=["text"]
-            )
-            cpt_args = transformers.TrainingArguments(
-                output_dir=str(ckpt_root / "plus_cpt"),
-                max_steps=self.config.cpt_max_steps,
-                per_device_train_batch_size=self.config.per_device_train_batch_size,
-                gradient_accumulation_steps=self.config.gradient_accumulation_steps,
-                learning_rate=self.config.learning_rate,
-                bf16=use_bf16,
-                fp16=use_fp16,
-                gradient_checkpointing=self.config.gradient_checkpointing,
-                logging_steps=10,
-                save_strategy="no",
-                report_to=[],
-                seed=self.config.seed,
-            )
             cpt_collator = transformers.DataCollatorForSeq2Seq(
                 tokenizer=tokenizer, padding=True, label_pad_token_id=-100
             )
-            cpt_trainer = transformers.Trainer(
-                model=model,
-                args=cpt_args,
-                train_dataset=cpt_ds,
-                data_collator=cpt_collator,
-            )
-            cpt_trainer.train()
-            cpt_ckpt_dir = ckpt_root / "plus_cpt"
-            model.save_pretrained(str(cpt_ckpt_dir))
-            del cpt_trainer
-            gc.collect()
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
 
-            cpt_ppl = self.compute_conditional_val_ppl(model, tokenizer, val_pairs)
-            stage_metrics.append(
-                evaluate_stage_on_holdouts(
-                    "plus_cpt",
-                    active_tasks,
-                    self._build_greedy_completion_fn(model, tokenizer, use_chat_template=False),
-                    active_pool,
+            # Stage 2: +CPT (Windowed FIM + token-packed LoRA Causal LM with general replay)
+            cpt_ckpt_dir = ckpt_root / "plus_cpt"
+            cached_cpt = (
+                self._load_cached_stage_metrics(
+                    out_root, "plus_cpt", expected_tasks=len(active_tasks)
+                )
+                if (cpt_ckpt_dir / "adapter_config.json").is_file()
+                else None
+            )
+            if cached_cpt is not None:
+                stage_metrics.append(cached_cpt)
+            else:
+                rng = random.Random(self.config.seed)
+                max_win_bytes = max(2048, int(self.config.max_seq_length) * 3)
+                formatted_cpt_docs: list[str] = []
+                for row in splits.cpt_rows:
+                    raw_text = str(row["text"])
+                    raw_spans = _to_list(row["fim_spans"] if row.get("fim_spans") is not None else [])
+                    if self.config.pack_cpt_sequences:
+                        doc_windows = slice_cpt_document_windows(
+                            raw_text, raw_spans, max_window_bytes=max_win_bytes
+                        )
+                    else:
+                        doc_windows = [(raw_text, raw_spans)]
+                    for win_text, win_spans in doc_windows:
+                        formatted_cpt_docs.append(
+                            format_cpt_fim_example(
+                                win_text,
+                                win_spans,
+                                fim_rate=effective_fim_rate,
+                                prefix_token=fim_prefix_tok,
+                                suffix_token=fim_suffix_tok,
+                                middle_token=fim_middle_tok,
+                                rng=rng,
+                            )
+                        )
+                mixed_cpt_texts = mix_cpt_with_replay(
+                    formatted_cpt_docs,
+                    replay_texts,
+                    replay_ratio=self.config.replay_ratio,
+                    seed=self.config.seed,
+                )
+
+                lora_cfg = peft.LoraConfig(
+                    r=self.config.lora_r,
+                    lora_alpha=self.config.lora_alpha,
+                    lora_dropout=self.config.lora_dropout,
+                    bias="none",
+                    task_type="CAUSAL_LM",
+                    target_modules=[
+                        "q_proj",
+                        "k_proj",
+                        "v_proj",
+                        "o_proj",
+                        "gate_proj",
+                        "up_proj",
+                        "down_proj",
+                    ],
+                )
+                model_holder["model"] = _prepare_trainable_peft(
+                    peft.get_peft_model(_ensure_base_loaded(), lora_cfg)
+                )
+
+                if self.config.pack_cpt_sequences:
+                    packed_chunks = pack_cpt_token_chunks(
+                        mixed_cpt_texts,
+                        tokenizer,
+                        max_seq_length=self.config.max_seq_length,
+                    )
+                    cpt_ds = datasets_mod.Dataset.from_list(packed_chunks)
+                else:
+                    def _tok_cpt(batch: Mapping[str, Sequence[str]]) -> dict[str, Any]:
+                        enc = tokenizer(
+                            list(batch["text"]),
+                            truncation=True,
+                            max_length=self.config.max_seq_length,
+                        )
+                        enc["labels"] = [list(ids) for ids in enc["input_ids"]]
+                        return dict(enc)
+
+                    cpt_ds = datasets_mod.Dataset.from_dict({"text": mixed_cpt_texts}).map(
+                        _tok_cpt, batched=True, remove_columns=["text"]
+                    )
+
+                cpt_args = transformers.TrainingArguments(
+                    output_dir=str(cpt_ckpt_dir),
+                    max_steps=self.config.cpt_max_steps,
+                    per_device_train_batch_size=self.config.per_device_train_batch_size,
+                    gradient_accumulation_steps=self.config.gradient_accumulation_steps,
+                    learning_rate=self.config.learning_rate,
+                    lr_scheduler_type=self.config.lr_scheduler_type,
+                    warmup_steps=self._compute_warmup_steps(self.config.cpt_max_steps),
+                    bf16=use_bf16,
+                    fp16=use_fp16,
+                    gradient_checkpointing=self.config.gradient_checkpointing,
+                    logging_steps=10,
+                    save_strategy="no",
+                    report_to=[],
+                    seed=self.config.seed,
+                )
+                cpt_trainer = transformers.Trainer(
+                    model=model_holder["model"],
+                    args=cpt_args,
+                    train_dataset=cpt_ds,
+                    data_collator=cpt_collator,
+                )
+                cpt_trainer.train()
+                model_holder["model"].save_pretrained(str(cpt_ckpt_dir))
+                del cpt_trainer
+                gc.collect()
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+
+                cpt_ppl = self.compute_conditional_val_ppl(
+                    model_holder["model"], tokenizer, val_pairs
+                )
+                cpt_metrics = self._eval_stage_with_fast_backend(
+                    stage="plus_cpt",
                     checkpoint_id=str(cpt_ckpt_dir.name),
                     val_ppl=cpt_ppl,
+                    tasks=active_tasks,
+                    active_pool=active_pool,
+                    out_root=out_root,
+                    model_holder=model_holder,
+                    tokenizer=tokenizer,
+                    torch=torch,
+                    transformers=transformers,
+                    torch_dtype=torch_dtype,
+                    dev_map=dev_map,
+                    use_chat_template=False,
+                    vllm_dtype=vllm_dtype,
+                    vllm_base_model_path=self.config.base_model,
+                    vllm_lora_dir=cpt_ckpt_dir,
                 )
-            )
+                stage_metrics.append(cpt_metrics)
 
             # Stage 3: +SFT (Masked assistant-only LoRA fine-tuning)
-            sft_encoded = [
-                self._encode_sft_masked_chat(
-                    tokenizer, ex["messages"], self.config.max_seq_length
-                )
-                for ex in sft_examples
-            ]
-            sft_ds = datasets_mod.Dataset.from_list(sft_encoded)
-            sft_args = transformers.TrainingArguments(
-                output_dir=str(ckpt_root / "plus_sft"),
-                max_steps=self.config.sft_max_steps,
-                per_device_train_batch_size=self.config.per_device_train_batch_size,
-                gradient_accumulation_steps=self.config.gradient_accumulation_steps,
-                learning_rate=self.config.learning_rate * 0.5,
-                bf16=use_bf16,
-                fp16=use_fp16,
-                gradient_checkpointing=self.config.gradient_checkpointing,
-                logging_steps=10,
-                save_strategy="no",
-                report_to=[],
-                seed=self.config.seed,
-            )
-            sft_trainer = transformers.Trainer(
-                model=model,
-                args=sft_args,
-                train_dataset=sft_ds,
-                data_collator=cpt_collator,
-            )
-            sft_trainer.train()
             sft_ckpt_dir = ckpt_root / "plus_sft"
-            model.save_pretrained(str(sft_ckpt_dir))
-            del sft_trainer
-            gc.collect()
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
+            cached_sft = (
+                self._load_cached_stage_metrics(
+                    out_root, "plus_sft", expected_tasks=len(active_tasks)
+                )
+                if (sft_ckpt_dir / "adapter_config.json").is_file()
+                else None
+            )
+            if cached_sft is not None:
+                stage_metrics.append(cached_sft)
+            else:
+                if model_holder["model"] is None or not any(
+                    getattr(p, "requires_grad", False) for p in model_holder["model"].parameters()
+                ):
+                    model_holder["model"] = None
+                    gc.collect()
+                    if torch.cuda.is_available():
+                        torch.cuda.empty_cache()
+                    base_for_sft = self._load_base_model(
+                        transformers, torch, torch_dtype, dev_map
+                    )
+                    model_holder["model"] = _prepare_trainable_peft(
+                        peft.PeftModel.from_pretrained(
+                            base_for_sft, str(cpt_ckpt_dir), is_trainable=True
+                        )
+                    )
+                else:
+                    model_holder["model"] = _prepare_trainable_peft(model_holder["model"])
+                sft_encoded = [
+                    self._encode_sft_masked_chat(
+                        tokenizer, ex["messages"], self.config.max_seq_length
+                    )
+                    for ex in sft_examples
+                ]
+                sft_ds = datasets_mod.Dataset.from_list(sft_encoded)
+                sft_args = transformers.TrainingArguments(
+                    output_dir=str(sft_ckpt_dir),
+                    max_steps=self.config.sft_max_steps,
+                    per_device_train_batch_size=self.config.per_device_train_batch_size,
+                    gradient_accumulation_steps=self.config.gradient_accumulation_steps,
+                    learning_rate=self.config.learning_rate * 0.5,
+                    lr_scheduler_type=self.config.lr_scheduler_type,
+                    warmup_steps=self._compute_warmup_steps(self.config.sft_max_steps),
+                    bf16=use_bf16,
+                    fp16=use_fp16,
+                    gradient_checkpointing=self.config.gradient_checkpointing,
+                    logging_steps=10,
+                    save_strategy="no",
+                    report_to=[],
+                    seed=self.config.seed,
+                )
+                sft_trainer = transformers.Trainer(
+                    model=model_holder["model"],
+                    args=sft_args,
+                    train_dataset=sft_ds,
+                    data_collator=cpt_collator,
+                )
+                sft_trainer.train()
+                model_holder["model"].save_pretrained(str(sft_ckpt_dir))
+                del sft_trainer
+                gc.collect()
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
 
-            sft_ppl = self.compute_conditional_val_ppl(model, tokenizer, val_pairs)
-            stage_metrics.append(
-                evaluate_stage_on_holdouts(
-                    "plus_sft",
-                    active_tasks,
-                    self._build_greedy_completion_fn(model, tokenizer, use_chat_template=True),
-                    active_pool,
+                sft_ppl = self.compute_conditional_val_ppl(
+                    model_holder["model"], tokenizer, val_pairs
+                )
+                sft_metrics = self._eval_stage_with_fast_backend(
+                    stage="plus_sft",
                     checkpoint_id=str(sft_ckpt_dir.name),
                     val_ppl=sft_ppl,
+                    tasks=active_tasks,
+                    active_pool=active_pool,
+                    out_root=out_root,
+                    model_holder=model_holder,
+                    tokenizer=tokenizer,
+                    torch=torch,
+                    transformers=transformers,
+                    torch_dtype=torch_dtype,
+                    dev_map=dev_map,
+                    use_chat_template=True,
+                    vllm_dtype=vllm_dtype,
+                    vllm_base_model_path=self.config.base_model,
+                    vllm_lora_dir=sft_ckpt_dir,
                 )
-            )
+                stage_metrics.append(sft_metrics)
 
-            # Stage 4: +RLVR (Small-step GRPO wired to `trl_reward_func`)
+            # Stage 4: +RLVR (GRPO wired to `trl_reward_func`, optional TRL vLLM colocate)
             if self.config.rlvr_max_steps > 0:
                 if not splits.rl_train_rows:
                     raise ValueError(
@@ -1623,148 +2616,252 @@ class HfPeftTrlProxyRunner:
                     )
                 if trl_mod is None:
                     raise ImportError("trl is required when rlvr_max_steps > 0")
-                model = model.merge_and_unload()
-                gc.collect()
-                if torch.cuda.is_available():
-                    torch.cuda.empty_cache()
 
-                low_vram_gpu = False
-                if torch.cuda.is_available() and hasattr(torch.cuda, "get_device_properties"):
-                    try:
-                        vram_bytes = int(torch.cuda.get_device_properties(0).total_memory)
-                        low_vram_gpu = vram_bytes < (20 * 1024 * 1024 * 1024)
-                    except Exception:
-                        low_vram_gpu = False
-
-                effective_num_gen = (
-                    min(self.config.grpo_num_generations, 2)
-                    if low_vram_gpu
-                    else self.config.grpo_num_generations
-                )
-                effective_rl_max_comp = (
-                    min(self.config.max_new_tokens, 384)
-                    if low_vram_gpu
-                    else self.config.max_new_tokens
-                )
-                effective_rl_grad_accum = (
-                    max(2, self.config.gradient_accumulation_steps // 2)
-                    if low_vram_gpu
-                    else 1
-                )
-                max_rl_prompt_chars = max(
-                    1024, (self.config.max_seq_length - effective_rl_max_comp) * 3
-                )
-
-                rl_lora_cfg = peft.LoraConfig(
-                    r=self.config.lora_r,
-                    lora_alpha=self.config.lora_alpha,
-                    lora_dropout=0.0,
-                    bias="none",
-                    task_type="CAUSAL_LM",
-                    target_modules=["q_proj", "k_proj", "v_proj", "o_proj"],
-                )
-                rl_records: list[dict[str, Any]] = []
-                for idx, r in enumerate(splits.rl_train_rows):
-                    coerced_sf = _coerce_scaffold_files(r.get("scaffold_files"))
-                    raw_rl_prompt = (
-                        _to_list(r["prompt"])
-                        if _is_seq_like(r.get("prompt"))
-                        else str(r["prompt"])
-                    )
-                    rl_records.append(
-                        {
-                            "data_source": str(r.get("data_source") or "moonbit_corpus_rlvr"),
-                            "prompt": self._bound_rl_prompt_scaffold_preview(
-                                raw_rl_prompt, max_rl_prompt_chars
-                            ),
-                            "reward_model": json.dumps(r["reward_model"], ensure_ascii=False)
-                            if isinstance(r.get("reward_model"), Mapping)
-                            else r.get("reward_model"),
-                            "scaffold_files": [
-                                {"key": k, "value": v} for k, v in sorted(coerced_sf.items())
-                            ],
-                            "id": str(r.get("id") or f"rl_{idx}"),
-                            "target_file": str(r.get("target_file") or "impl.mbt"),
-                            "public_tests": str(r.get("public_tests") or ""),
-                            "hidden_tests": str(r.get("hidden_tests") or ""),
-                            "expected_test_count": int(r.get("expected_test_count") or 1),
-                        }
-                    )
-                rl_ds = datasets_mod.Dataset.from_list(rl_records)
-                grpo_cfg = trl_mod.GRPOConfig(
-                    output_dir=str(ckpt_root / "plus_rlvr"),
-                    max_steps=self.config.rlvr_max_steps,
-                    learning_rate=self.config.rlvr_learning_rate,
-                    per_device_train_batch_size=effective_num_gen,
-                    gradient_accumulation_steps=effective_rl_grad_accum,
-                    num_generations=effective_num_gen,
-                    max_completion_length=effective_rl_max_comp,
-                    bf16=use_bf16,
-                    fp16=use_fp16,
-                    gradient_checkpointing=self.config.gradient_checkpointing,
-                    logging_steps=5,
-                    save_strategy="no",
-                    report_to=[],
-                    seed=self.config.seed,
-                )
-                grpo_trainer = trl_mod.GRPOTrainer(
-                    model=model,
-                    reward_funcs=[trl_reward_func],
-                    args=grpo_cfg,
-                    train_dataset=rl_ds,
-                    processing_class=tokenizer,
-                    peft_config=rl_lora_cfg,
-                )
-                if use_fp16:
-                    self._upcast_trainable_params_for_fp16(grpo_trainer.model, torch)
-                grpo_trainer.train()
-                model = grpo_trainer.model
                 rl_ckpt_dir = ckpt_root / "plus_rlvr"
-                model.save_pretrained(str(rl_ckpt_dir))
-
-                reward_logs = [
-                    float(entry["reward"])
-                    for entry in getattr(grpo_trainer.state, "log_history", [])
-                    if isinstance(entry, Mapping) and "reward" in entry
-                ]
-                del grpo_trainer
-                gc.collect()
-                if torch.cuda.is_available():
-                    torch.cuda.empty_cache()
-                rl_mean = (sum(reward_logs) / len(reward_logs)) if reward_logs else None
-                rl_collapsed = False
-                if len(reward_logs) >= 4:
-                    early = sum(reward_logs[: len(reward_logs) // 2]) / (len(reward_logs) // 2)
-                    late = sum(reward_logs[len(reward_logs) // 2 :]) / (
-                        len(reward_logs) - len(reward_logs) // 2
+                cached_rlvr = (
+                    self._load_cached_stage_metrics(
+                        out_root, "plus_rlvr", expected_tasks=len(active_tasks)
                     )
-                    if math.isnan(late) or (early > 0.10 and late <= 0.01):
-                        rl_collapsed = True
-
-                rl_ppl = self.compute_conditional_val_ppl(model, tokenizer, val_pairs)
-                stage_metrics.append(
-                    evaluate_stage_on_holdouts(
-                        "plus_rlvr",
-                        active_tasks,
-                        self._build_greedy_completion_fn(
-                            model, tokenizer, use_chat_template=True
-                        ),
-                        active_pool,
-                        checkpoint_id=str(rl_ckpt_dir.name),
-                        val_ppl=rl_ppl,
-                        rl_train_reward_mean=rl_mean,
-                        rl_reward_collapsed=rl_collapsed,
-                    )
+                    if (rl_ckpt_dir / "adapter_config.json").is_file()
+                    else None
                 )
+                if cached_rlvr is not None:
+                    stage_metrics.append(cached_rlvr)
+                else:
+                    if model_holder["model"] is None:
+                        base_for_rl = self._load_base_model(
+                            transformers, torch, torch_dtype, dev_map
+                        )
+                        model_holder["model"] = peft.PeftModel.from_pretrained(
+                            base_for_rl, str(sft_ckpt_dir), is_trainable=True
+                        )
 
-            all_training_texts: list[str] = [str(r["text"]) for r in splits.cpt_rows]
-            for ex in sft_examples:
-                for msg in ex["messages"]:
-                    if msg.get("role") == "assistant" and msg.get("content"):
-                        all_training_texts.append(str(msg["content"]))
-            for r in splits.rl_train_rows:
-                if r.get("reference_solution"):
-                    all_training_texts.append(str(r["reference_solution"]))
+                    if not self.config.load_in_4bit and hasattr(model_holder["model"], "merge_and_unload"):
+                        model_holder["model"] = model_holder["model"].merge_and_unload()
+                        attach_new_rl_lora = True
+                    else:
+                        attach_new_rl_lora = False
+
+                    gc.collect()
+                    if torch.cuda.is_available():
+                        torch.cuda.empty_cache()
+
+                    low_vram_gpu = False
+                    if torch.cuda.is_available() and hasattr(torch.cuda, "get_device_properties"):
+                        try:
+                            vram_bytes = int(torch.cuda.get_device_properties(0).total_memory)
+                            low_vram_gpu = vram_bytes < (20 * 1024 * 1024 * 1024)
+                        except Exception:
+                            low_vram_gpu = False
+
+                    effective_num_gen = (
+                        min(self.config.grpo_num_generations, 2)
+                        if low_vram_gpu
+                        else self.config.grpo_num_generations
+                    )
+                    effective_rl_max_comp = (
+                        min(self.config.max_new_tokens, 384)
+                        if low_vram_gpu
+                        else self.config.max_new_tokens
+                    )
+                    effective_rl_grad_accum = (
+                        max(2, self.config.gradient_accumulation_steps // 2)
+                        if low_vram_gpu
+                        else max(1, self.config.gradient_accumulation_steps // 2)
+                    )
+                    max_rl_prompt_chars = max(
+                        1024, (self.config.max_seq_length - effective_rl_max_comp) * 3
+                    )
+
+                    rl_lora_cfg = (
+                        peft.LoraConfig(
+                            r=self.config.lora_r,
+                            lora_alpha=self.config.lora_alpha,
+                            lora_dropout=0.0,
+                            bias="none",
+                            task_type="CAUSAL_LM",
+                            target_modules=["q_proj", "k_proj", "v_proj", "o_proj"],
+                        )
+                        if attach_new_rl_lora
+                        else None
+                    )
+                    rl_records: list[dict[str, Any]] = []
+                    for idx, r in enumerate(splits.rl_train_rows):
+                        coerced_sf = _coerce_scaffold_files(r.get("scaffold_files"))
+                        raw_rl_prompt = (
+                            _to_list(r["prompt"])
+                            if _is_seq_like(r.get("prompt"))
+                            else str(r["prompt"])
+                        )
+                        bounded_prompt = self._bound_rl_prompt_scaffold_preview(
+                            raw_rl_prompt, max_rl_prompt_chars
+                        )
+                        prepared_prompt = self._prepare_rl_prompt_for_grpo(
+                            tokenizer, bounded_prompt
+                        )
+                        rl_records.append(
+                            {
+                                "data_source": str(r.get("data_source") or "moonbit_corpus_rlvr"),
+                                "prompt": prepared_prompt,
+                                "reward_model": json.dumps(r["reward_model"], ensure_ascii=False)
+                                if isinstance(r.get("reward_model"), Mapping)
+                                else r.get("reward_model"),
+                                "scaffold_files": [
+                                    {"key": k, "value": v} for k, v in sorted(coerced_sf.items())
+                                ],
+                                "id": str(r.get("id") or f"rl_{idx}"),
+                                "target_file": str(r.get("target_file") or "impl.mbt"),
+                                "public_tests": str(r.get("public_tests") or ""),
+                                "hidden_tests": str(r.get("hidden_tests") or ""),
+                                "expected_test_count": int(r.get("expected_test_count") or 1),
+                            }
+                        )
+                    rl_ds = datasets_mod.Dataset.from_list(rl_records)
+
+                    grpo_kwargs: dict[str, Any] = {
+                        "output_dir": str(rl_ckpt_dir),
+                        "max_steps": self.config.rlvr_max_steps,
+                        "learning_rate": self.config.rlvr_learning_rate,
+                        "lr_scheduler_type": self.config.lr_scheduler_type,
+                        "warmup_steps": self._compute_warmup_steps(self.config.rlvr_max_steps),
+                        "per_device_train_batch_size": effective_num_gen,
+                        "gradient_accumulation_steps": effective_rl_grad_accum,
+                        "num_generations": effective_num_gen,
+                        "max_completion_length": effective_rl_max_comp,
+                        "bf16": use_bf16,
+                        "fp16": use_fp16,
+                        "gradient_checkpointing": self.config.gradient_checkpointing,
+                        "logging_steps": 5,
+                        "save_strategy": "no",
+                        "report_to": [],
+                        "seed": self.config.seed,
+                    }
+                    grpo_sig_params = inspect.signature(trl_mod.GRPOConfig.__init__).parameters
+                    if (
+                        self.config.use_vllm_grpo
+                        and torch.cuda.is_available()
+                        and importlib.util.find_spec("vllm") is not None
+                        and "use_vllm" in grpo_sig_params
+                    ):
+                        grpo_kwargs["use_vllm"] = True
+                        if "vllm_mode" in grpo_sig_params:
+                            grpo_kwargs["vllm_mode"] = self.config.grpo_vllm_mode
+                        if "vllm_gpu_memory_utilization" in grpo_sig_params:
+                            grpo_kwargs["vllm_gpu_memory_utilization"] = float(
+                                self.config.grpo_vllm_gpu_memory_utilization
+                            )
+
+                    grpo_cfg = trl_mod.GRPOConfig(**grpo_kwargs)
+                    grpo_trainer = trl_mod.GRPOTrainer(
+                        model=model_holder["model"],
+                        reward_funcs=[trl_reward_func],
+                        args=grpo_cfg,
+                        train_dataset=rl_ds,
+                        processing_class=tokenizer,
+                        peft_config=rl_lora_cfg,
+                    )
+                    if use_fp16:
+                        self._upcast_trainable_params_for_fp16(grpo_trainer.model, torch)
+                    grpo_trainer.train()
+                    model_holder["model"] = grpo_trainer.model
+                    model_holder["model"].save_pretrained(str(rl_ckpt_dir))
+
+                    reward_logs = [
+                        float(entry["reward"])
+                        for entry in getattr(grpo_trainer.state, "log_history", [])
+                        if isinstance(entry, Mapping) and "reward" in entry
+                    ]
+                    del grpo_trainer
+                    gc.collect()
+                    if torch.cuda.is_available():
+                        torch.cuda.empty_cache()
+                    rl_mean = (sum(reward_logs) / len(reward_logs)) if reward_logs else None
+                    rl_collapsed = False
+                    if len(reward_logs) >= 4:
+                        early = sum(reward_logs[: len(reward_logs) // 2]) / (len(reward_logs) // 2)
+                        late = sum(reward_logs[len(reward_logs) // 2 :]) / (
+                            len(reward_logs) - len(reward_logs) // 2
+                        )
+                        if math.isnan(late) or (early > 0.10 and late <= 0.01):
+                            rl_collapsed = True
+
+                    rl_ppl = self.compute_conditional_val_ppl(
+                        model_holder["model"], tokenizer, val_pairs
+                    )
+
+                    can_vllm_rl = bool(
+                        self.config.use_vllm_eval
+                        and not self.config.load_in_4bit
+                        and torch.cuda.is_available()
+                        and importlib.util.find_spec("vllm") is not None
+                        and hasattr(model_holder["model"], "merge_and_unload")
+                    )
+                    if can_vllm_rl:
+                        with tempfile.TemporaryDirectory(prefix="mbcorpus_rlvr_merged_") as tmp_merged:
+                            merged_rl = model_holder["model"].merge_and_unload()
+                            merged_rl.save_pretrained(tmp_merged)
+                            tokenizer.save_pretrained(tmp_merged)
+                            del merged_rl
+                            model_holder["model"] = None
+                            gc.collect()
+                            torch.cuda.empty_cache()
+                            rlvr_metrics = self._eval_stage_with_fast_backend(
+                                stage="plus_rlvr",
+                                checkpoint_id=str(rl_ckpt_dir.name),
+                                val_ppl=rl_ppl,
+                                tasks=active_tasks,
+                                active_pool=active_pool,
+                                out_root=out_root,
+                                model_holder=model_holder,
+                                tokenizer=tokenizer,
+                                torch=torch,
+                                transformers=transformers,
+                                torch_dtype=torch_dtype,
+                                dev_map=dev_map,
+                                use_chat_template=True,
+                                vllm_dtype=vllm_dtype,
+                                vllm_base_model_path=tmp_merged,
+                                rl_train_reward_mean=rl_mean,
+                                rl_reward_collapsed=rl_collapsed,
+                            )
+                    else:
+                        rlvr_metrics = self._eval_stage_with_fast_backend(
+                            stage="plus_rlvr",
+                            checkpoint_id=str(rl_ckpt_dir.name),
+                            val_ppl=rl_ppl,
+                            tasks=active_tasks,
+                            active_pool=active_pool,
+                            out_root=out_root,
+                            model_holder=model_holder,
+                            tokenizer=tokenizer,
+                            torch=torch,
+                            transformers=transformers,
+                            torch_dtype=torch_dtype,
+                            dev_map=dev_map,
+                            use_chat_template=True,
+                            vllm_dtype=vllm_dtype,
+                            vllm_base_model_path=self.config.base_model,
+                            vllm_lora_dir=rl_ckpt_dir,
+                            rl_train_reward_mean=rl_mean,
+                            rl_reward_collapsed=rl_collapsed,
+                        )
+                    stage_metrics.append(rlvr_metrics)
+
+            model_holder["model"] = None
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+
+            all_training_texts: list[str] = []
+            if not self.config.skip_post_train_decontam:
+                all_training_texts = [str(r["text"]) for r in splits.cpt_rows]
+                for ex in sft_examples:
+                    for msg in ex["messages"]:
+                        if msg.get("role") == "assistant" and msg.get("content"):
+                            all_training_texts.append(str(msg["content"]))
+                for r in splits.rl_train_rows:
+                    if r.get("reference_solution"):
+                        all_training_texts.append(str(r["reference_solution"]))
 
             verdict = evaluate_ablation_progression(
                 stage_metrics,
@@ -1778,7 +2875,10 @@ class HfPeftTrlProxyRunner:
             return _run_with_pool(pool)
 
         with tempfile.TemporaryDirectory(prefix="mbcorpus_proxy_pool_") as tmp_pool:
-            owned_pool = SnippetSandboxPool(pool_dir=Path(tmp_pool), pool_size=2)
+            owned_pool = SnippetSandboxPool(
+                pool_dir=Path(tmp_pool),
+                pool_size=self._resolve_sandbox_pool_size(),
+            )
             return _run_with_pool(owned_pool)
 
 
@@ -2065,9 +3165,14 @@ __all__ = [
     "format_cpt_fim_example",
     "load_staging_corpus_splits",
     "mix_cpt_with_replay",
+    "pack_cpt_token_chunks",
     "prepare_rl_val_perplexity_pairs",
     "prepare_sft_chat_examples",
+    "render_baseline_summary_markdown",
+    "render_multi_model_comparison_markdown",
     "render_proxy_ablation_markdown",
     "run_demo_sandbox_ablation",
+    "slice_cpt_document_windows",
+    "write_baseline_reports",
     "write_proxy_ablation_reports",
 ]

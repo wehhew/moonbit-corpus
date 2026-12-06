@@ -63,7 +63,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--sft-max-steps", type=int, default=200, help="LoRA SFT optimization steps")
     parser.add_argument("--rlvr-max-steps", type=int, default=60, help="TRL GRPO optimization steps")
     parser.add_argument("--learning-rate", type=float, default=2e-4, help="Base LoRA learning rate")
+    parser.add_argument("--rlvr-learning-rate", type=float, default=5e-6, help="TRL GRPO learning rate")
+    parser.add_argument("--per-device-train-batch-size", type=int, default=2, help="Per-device train micro-batch size")
+    parser.add_argument("--gradient-accumulation-steps", type=int, default=4, help="Gradient accumulation steps")
     parser.add_argument("--max-seq-length", type=int, default=2048, help="Maximum sequence length")
+    parser.add_argument("--max-new-tokens", type=int, default=512, help="Maximum new tokens for eval and RLVR")
+    parser.add_argument("--grpo-num-generations", type=int, default=4, help="GRPO group size G")
     parser.add_argument("--fim-rate", type=float, default=0.5, help="FIM formatting probability during CPT")
     parser.add_argument(
         "--replay-jsonl",
@@ -87,6 +92,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Disable fp16 fallback on non-bf16 CUDA GPUs (such as Google Colab T4)",
     )
     parser.add_argument(
+        "--load-in-4bit",
+        action="store_true",
+        help="Enable 4-bit NF4 QLoRA loading (useful for 12B models on 40 GB GPUs)",
+    )
+    parser.add_argument(
         "--gradient-checkpointing",
         action="store_true",
         help="Enable activation gradient checkpointing for 16 GB GPUs (e.g. Colab T4)",
@@ -97,6 +107,18 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional stratified holdout task cap for fast pilot smoke runs on Colab",
     )
+    parser.add_argument("--eval-batch-size", type=int, default=16, help="HF fallback evaluation batch size")
+    parser.add_argument("--no-vllm-eval", action="store_true", help="Disable isolated vLLM batch eval")
+    parser.add_argument("--vllm-gpu-memory-utilization", type=float, default=0.75, help="vLLM GPU memory fraction")
+    parser.add_argument("--vllm-enforce-eager", action="store_true", help="Pass --enforce-eager to vLLM worker")
+    parser.add_argument("--use-vllm-grpo", action="store_true", help="Enable TRL GRPOConfig(use_vllm=True)")
+    parser.add_argument("--grpo-vllm-mode", default="colocate", help="TRL GRPO vLLM mode")
+    parser.add_argument("--grpo-vllm-gpu-memory-utilization", type=float, default=0.35, help="GRPO colocated vLLM memory fraction")
+    parser.add_argument("--no-pack-cpt", action="store_true", help="Disable token-level CPT packing/windowing")
+    parser.add_argument("--no-resume", action="store_true", help="Ignore cached stage checkpoints and metrics")
+    parser.add_argument("--skip-post-train-decontam", action="store_true", help="Skip redundant post-train full corpus decontam scan")
+    parser.add_argument("--sandbox-pool-size", type=int, default=0, help="Parallel MoonBit Wasm sandbox pool workers (0 = auto)")
+    parser.add_argument("--baseline-only", action="store_true", help="Evaluate ONLY the untouched base model on holdouts and rl_val")
     parser.add_argument("--seed", type=int, default=42, help="Deterministic random seed")
     parser.add_argument(
         "--demo-sandbox",
@@ -136,16 +158,49 @@ def main(argv: Sequence[str] | None = None) -> int:
             sft_max_steps=args.sft_max_steps,
             rlvr_max_steps=args.rlvr_max_steps,
             learning_rate=args.learning_rate,
+            rlvr_learning_rate=args.rlvr_learning_rate,
+            per_device_train_batch_size=args.per_device_train_batch_size,
+            gradient_accumulation_steps=args.gradient_accumulation_steps,
             bf16=not args.no_bf16,
             fp16=not args.no_fp16,
+            load_in_4bit=bool(args.load_in_4bit),
             gradient_checkpointing=bool(args.gradient_checkpointing),
             max_eval_tasks=args.max_eval_tasks,
+            eval_batch_size=args.eval_batch_size,
+            use_vllm_eval=not bool(args.no_vllm_eval),
+            vllm_gpu_memory_utilization=args.vllm_gpu_memory_utilization,
+            vllm_enforce_eager=bool(args.vllm_enforce_eager),
+            use_vllm_grpo=bool(args.use_vllm_grpo),
+            grpo_vllm_mode=args.grpo_vllm_mode,
+            grpo_vllm_gpu_memory_utilization=args.grpo_vllm_gpu_memory_utilization,
             max_seq_length=args.max_seq_length,
+            max_new_tokens=args.max_new_tokens,
             fim_rate=args.fim_rate,
+            pack_cpt_sequences=not bool(args.no_pack_cpt),
             replay_ratio=args.replay_ratio,
+            grpo_num_generations=args.grpo_num_generations,
+            resume=not bool(args.no_resume),
+            skip_post_train_decontam=bool(args.skip_post_train_decontam),
+            sandbox_pool_size=args.sandbox_pool_size,
             seed=args.seed,
         )
         runner = HfPeftTrlProxyRunner(config=cfg)
+        if args.baseline_only:
+            metrics = runner.run_baseline(
+                staging_dir=Path(args.staging_dir),
+                output_dir=out_dir,
+                holdout_config_path=Path(args.holdout_config),
+            )
+            summary = {
+                "mode": "baseline_only",
+                "base_model": args.base_model,
+                "metrics": metrics.to_dict(),
+                "markdown_report": str(out_dir / "baseline_table.md"),
+                "json_report": str(out_dir / "baseline_report.json"),
+            }
+            print(json.dumps(summary, ensure_ascii=False, indent=2))
+            return 0
+
         replay_texts = _load_replay_texts(args.replay_jsonl)
         verdict = runner.run(
             staging_dir=Path(args.staging_dir),
