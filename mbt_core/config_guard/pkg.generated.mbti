@@ -1,0 +1,47 @@
+// Generated using `moon info`, DON'T EDIT IT
+package "wehhew/mbt_core/config_guard"
+
+import {
+  "moonbitlang/core/json",
+}
+
+// Values
+pub fn inspect_module_config(filename~ : String, content~ : String) -> ModuleConfigReport
+
+pub fn inspect_package_config(filename~ : String, content~ : String) -> PackageConfigReport
+
+// Errors
+
+// Types and methods
+#derive(Eq, @json.ToJson)
+pub(all) struct ModuleConfigReport {
+  filename : String
+  is_legacy_json : Bool
+  name : String
+  version : String
+  license : String
+  repository : String
+  preferred_target : String
+  supported_targets : String
+  deps : Map[String, String]
+  has_dangerous_hooks : Bool
+  dangerous_reasons : Array[String]
+  parse_errors : Array[String]
+}
+
+#derive(Eq, @json.ToJson)
+pub(all) struct PackageConfigReport {
+  filename : String
+  is_legacy_json : Bool
+  is_main : Bool
+  imports : Array[String]
+  test_imports : Array[String]
+  wbtest_imports : Array[String]
+  has_dangerous_hooks : Bool
+  dangerous_reasons : Array[String]
+  parse_errors : Array[String]
+}
+
+// Type aliases
+
+// Traits

@@ -1,0 +1,4 @@
+import {
+  "moonbitlang/moon_config",
+  "moonbitlang/core/json",
+}

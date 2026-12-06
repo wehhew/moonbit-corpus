@@ -1,0 +1,67 @@
+// Generated using `moon info`, DON'T EDIT IT
+package "wehhew/mbt_core/ast_analyzer"
+
+import {
+  "moonbitlang/core/json",
+}
+
+// Values
+pub fn analyze_source(filename~ : String, source~ : String) -> SourceAnalysis
+
+// Errors
+
+// Types and methods
+#derive(Eq, @json.ToJson)
+pub(all) struct BlockSpan {
+  index : Int32
+  start_line : Int32
+  end_line : Int32
+  start_byte : Int32
+  end_byte : Int32
+}
+
+#derive(Eq, @json.ToJson)
+pub(all) struct FimSpan {
+  kind : String
+  name : String
+  start_byte : Int32
+  end_byte : Int32
+}
+
+#derive(Eq, @json.ToJson)
+pub(all) struct SourceAnalysis {
+  filename : String
+  total_bytes : Int32
+  total_lines : Int32
+  has_parse_error : Bool
+  parse_error_count : Int32
+  lexical_error_count : Int32
+  blocks : Array[BlockSpan]
+  symbols : Array[SymbolItem]
+  fim_spans : Array[FimSpan]
+  feature_counts : Map[String, Int32]
+  normalized_tokens : Array[String]
+  test_io_fingerprints : Array[String]
+}
+
+#derive(Eq, @json.ToJson)
+pub(all) struct SymbolItem {
+  kind : String
+  name : String
+  is_pub : Bool
+  is_async : Bool
+  has_raise : Bool
+  is_deprecated : Bool
+  signature : String
+  docstring : String
+  start_line : Int32
+  end_line : Int32
+  decl_start_byte : Int32
+  decl_end_byte : Int32
+  body_start_byte : Int32
+  body_end_byte : Int32
+}
+
+// Type aliases
+
+// Traits

@@ -1,0 +1,39 @@
+[project]
+name = "moonbit-corpus"
+version = "0.1.0"
+description = "MoonBit 1.0 LLM training corpus integration and verifiable RL pipeline"
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "Apache-2.0" }
+dependencies = [
+    "polars>=1.14.0",
+    "pyarrow>=18.0.0",
+    "httpx>=0.28.0",
+    "pydantic>=2.10.0",
+    "pyyaml>=6.0.2",
+    "datasketch>=1.6.5",
+    "tokenizers>=0.21.0",
+    "license-expression>=30.4.0",
+    "huggingface-hub>=0.27.0",
+    "rich>=13.9.0",
+    "datasets>=3.2.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.3.0",
+]
+
+[project.scripts]
+mbcorpus = "mbcorpus.cli:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/mbcorpus"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
