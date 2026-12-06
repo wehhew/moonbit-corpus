@@ -1458,13 +1458,28 @@ class HfPeftTrlProxyRunner:
                         del c_logits, c_loss
                     del bb_out, hidden, shift_h, active_h, active_labels
                 else:
-                    outputs = model(input_ids=input_tensor, use_cache=False)
-                    shift_logits = outputs.logits[:, :-1, :]
+                    # Non-standard architecture without `.model` + `lm_head`: still try
+                    # `logits_to_keep` to avoid full-sequence logits materialization when supported.
                     shift_labels = label_tensor[:, 1:]
+                    keep_n = min(int(input_tensor.shape[1]), len(target_ids) + 1)
+                    try:
+                        outputs = model(
+                            input_ids=input_tensor,
+                            use_cache=False,
+                            logits_to_keep=keep_n,
+                        )
+                    except TypeError:
+                        outputs = model(input_ids=input_tensor, use_cache=False)
+                    raw_logits = outputs.logits
+                    if raw_logits.shape[1] == keep_n and keep_n < input_tensor.shape[1]:
+                        shift_logits = raw_logits[:, :-1, :]
+                        shift_labels = shift_labels[:, -(keep_n - 1) :]
+                    else:
+                        shift_logits = raw_logits[:, :-1, :]
                     valid_mask = shift_labels.reshape(-1) != -100
                     valid_count = int(valid_mask.sum().item())
                     if valid_count <= 0:
-                        del outputs, shift_logits
+                        del outputs, raw_logits, shift_logits
                         continue
                     active_logits = shift_logits.reshape(-1, shift_logits.size(-1))[valid_mask]
                     active_labels = shift_labels.reshape(-1)[valid_mask]
@@ -1477,7 +1492,7 @@ class HfPeftTrlProxyRunner:
                             reduction="sum",
                         )
                         chunk_loss_sum += float(c_loss.item())
-                    del outputs, shift_logits, active_logits, active_labels
+                    del outputs, raw_logits, shift_logits, active_logits, active_labels
 
                 nll_sums.append(max(0.0, chunk_loss_sum))
                 token_counts.append(valid_count)
@@ -2420,6 +2435,15 @@ class HfPeftTrlProxyRunner:
                 )
             return model_holder["model"]
 
+        def _reload_clean_base() -> Any:
+            model_holder["model"] = None
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            base = self._load_base_model(transformers, torch, torch_dtype, dev_map)
+            model_holder["model"] = base
+            return base
+
         def _prepare_trainable_peft(peft_model: Any) -> Any:
             if use_fp16:
                 self._upcast_trainable_params_for_fp16(peft_model, torch)
@@ -2493,7 +2517,7 @@ class HfPeftTrlProxyRunner:
                         file=sys.stderr,
                     )
                     model_holder["model"] = peft.PeftModel.from_pretrained(
-                        _ensure_base_loaded(), str(cpt_ckpt_dir), is_trainable=False
+                        _reload_clean_base(), str(cpt_ckpt_dir), is_trainable=False
                     )
                 else:
                     rng = random.Random(self.config.seed)
@@ -2645,22 +2669,15 @@ class HfPeftTrlProxyRunner:
                         file=sys.stderr,
                     )
                     model_holder["model"] = peft.PeftModel.from_pretrained(
-                        _ensure_base_loaded(), str(sft_ckpt_dir), is_trainable=False
+                        _reload_clean_base(), str(sft_ckpt_dir), is_trainable=False
                     )
                 else:
                     if model_holder["model"] is None or not any(
                         getattr(p, "requires_grad", False) for p in model_holder["model"].parameters()
                     ):
-                        model_holder["model"] = None
-                        gc.collect()
-                        if torch.cuda.is_available():
-                            torch.cuda.empty_cache()
-                        base_for_sft = self._load_base_model(
-                            transformers, torch, torch_dtype, dev_map
-                        )
                         model_holder["model"] = _prepare_trainable_peft(
                             peft.PeftModel.from_pretrained(
-                                base_for_sft, str(cpt_ckpt_dir), is_trainable=True
+                                _reload_clean_base(), str(cpt_ckpt_dir), is_trainable=True
                             )
                         )
                     else:
@@ -2748,21 +2765,44 @@ class HfPeftTrlProxyRunner:
                 )
                 if cached_rlvr is not None:
                     stage_metrics.append(cached_rlvr)
+                elif self.config.resume and (rl_ckpt_dir / "adapter_config.json").is_file():
+                    print(
+                        f"[proxy_eval] Resuming existing RLVR adapter at {rl_ckpt_dir} (skipping re-training).",
+                        file=sys.stderr,
+                    )
+                    model_holder["model"] = peft.PeftModel.from_pretrained(
+                        _reload_clean_base(), str(rl_ckpt_dir), is_trainable=False
+                    )
+                    rl_ppl = self.compute_conditional_val_ppl(
+                        model_holder["model"], tokenizer, val_pairs
+                    )
+                    rlvr_metrics = self._eval_stage_with_fast_backend(
+                        stage="plus_rlvr",
+                        checkpoint_id=str(rl_ckpt_dir.name),
+                        val_ppl=rl_ppl,
+                        tasks=active_tasks,
+                        active_pool=active_pool,
+                        out_root=out_root,
+                        model_holder=model_holder,
+                        tokenizer=tokenizer,
+                        torch=torch,
+                        transformers=transformers,
+                        torch_dtype=torch_dtype,
+                        dev_map=dev_map,
+                        use_chat_template=True,
+                        vllm_dtype=vllm_dtype,
+                        vllm_base_model_path=self.config.base_model,
+                        vllm_lora_dir=rl_ckpt_dir,
+                    )
+                    stage_metrics.append(rlvr_metrics)
                 else:
                     if model_holder["model"] is None or not any(
                         getattr(p, "requires_grad", False)
                         for p in model_holder["model"].parameters()
                     ):
-                        model_holder["model"] = None
-                        gc.collect()
-                        if torch.cuda.is_available():
-                            torch.cuda.empty_cache()
-                        base_for_rl = self._load_base_model(
-                            transformers, torch, torch_dtype, dev_map
-                        )
                         model_holder["model"] = _prepare_trainable_peft(
                             peft.PeftModel.from_pretrained(
-                                base_for_rl, str(sft_ckpt_dir), is_trainable=True
+                                _reload_clean_base(), str(sft_ckpt_dir), is_trainable=True
                             )
                         )
                     else:
