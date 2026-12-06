@@ -4,6 +4,7 @@ Seed-Coder/Qwen/Gemma tokenizer handling, stage checkpoint resume, and dual-metr
 
 from __future__ import annotations
 
+import gc
 import json
 import math
 from pathlib import Path
@@ -12,6 +13,7 @@ import threading
 import time
 from types import SimpleNamespace
 from typing import Any, Mapping
+import weakref
 
 import pytest
 
@@ -861,4 +863,179 @@ def test_adapter_only_resume_reloads_clean_base_under_hf_fallback(
     assert seen_eval_models[2][1].adapter_name == "plus_sft"
     assert isinstance(seen_eval_models[3][1], _FakePeftWrapper)
     assert seen_eval_models[3][1].adapter_name == "plus_rlvr"
+
+
+def test_model_refs_fully_gc_collected_before_vllm_eval(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Verify `_run_with_pool` holds zero leaked local strong refs when `_release_cuda_vram` runs."""
+
+    class _TrackableModel:
+        def parameters(self) -> Any:
+            return iter([SimpleNamespace(device="cpu", requires_grad=False)])
+
+    class _TrackablePeft:
+        def __init__(self, base: _TrackableModel) -> None:
+            self.base = base
+
+        def parameters(self) -> Any:
+            return iter([SimpleNamespace(device="cpu", requires_grad=False)])
+
+    class _FakeTok:
+        pad_token = "<pad>"
+        eos_token = "<eos>"
+        eos_token_id = 1
+        chat_template = None
+
+        @classmethod
+        def from_pretrained(cls, *args: Any, **kwargs: Any) -> "_FakeTok":
+            return cls()
+
+    cuda_calls: list[str] = []
+    fake_torch = SimpleNamespace(
+        cuda=SimpleNamespace(
+            is_available=lambda: True,
+            is_bf16_supported=lambda: True,
+            device_count=lambda: 1,
+            synchronize=lambda: cuda_calls.append("sync"),
+            empty_cache=lambda: cuda_calls.append("empty"),
+            ipc_collect=lambda: cuda_calls.append("ipc"),
+        ),
+        float32="float32",
+        float16="float16",
+        bfloat16="bfloat16",
+    )
+    fake_transformers = SimpleNamespace(
+        set_seed=lambda seed: None,
+        AutoTokenizer=_FakeTok,
+        DataCollatorForSeq2Seq=lambda **kw: kw,
+        TrainingArguments=type("_TA", (), {"__init__": lambda self, **kw: None}),
+    )
+    fake_peft = SimpleNamespace(
+        PeftModel=SimpleNamespace(
+            from_pretrained=lambda base, path, is_trainable=False: _TrackablePeft(base)
+        )
+    )
+
+    monkeypatch.setattr(
+        proxy_eval_mod,
+        "_require_gpu_ml_stack",
+        lambda need_trl=False: {
+            "torch": fake_torch,
+            "datasets": SimpleNamespace(),
+            "transformers": fake_transformers,
+            "peft": fake_peft,
+            "trl": SimpleNamespace() if need_trl else None,
+        },
+    )
+    monkeypatch.setattr(
+        proxy_eval_mod,
+        "load_staging_corpus_splits",
+        lambda _: LoadedStagingSplits(
+            cpt_rows=[{"text": "pub fn a() -> Int { 1 }", "fim_spans": [], "repo_cluster_id": "c1"}],
+            sft_rows=[
+                {
+                    "messages": [
+                        {"role": "user", "content": "u"},
+                        {"role": "assistant", "content": "a"},
+                    ],
+                    "repo_cluster_id": "c1",
+                }
+            ],
+            rl_train_rows=[{"prompt": "p", "reference_solution": "r", "repo_cluster_id": "r1"}],
+            rl_val_rows=[{"prompt": "p", "reference_solution": "r", "repo_cluster_id": "r2"}],
+        ),
+    )
+
+    out_dir = tmp_path / "gc_out"
+    for ck in ("plus_cpt", "plus_sft"):
+        d = out_dir / "checkpoints" / ck
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "adapter_config.json").write_text("{}\n", encoding="utf-8")
+
+    runner = HfPeftTrlProxyRunner(
+        ProxyTrainingConfig(
+            base_model="demo/base-8b",
+            resume=True,
+            rlvr_max_steps=0,
+            skip_post_train_decontam=True,
+        )
+    )
+    monkeypatch.setattr(
+        HfPeftTrlProxyRunner,
+        "_load_base_model",
+        lambda self, *a, **kw: _TrackableModel(),
+    )
+    monkeypatch.setattr(
+        HfPeftTrlProxyRunner,
+        "compute_conditional_val_ppl",
+        lambda self, model, tokenizer, val_pairs: 2.0,
+    )
+
+    gc_verified_stages: list[str] = []
+
+    def _eval_and_assert_gc(
+        self: Any,
+        *,
+        stage: str,
+        checkpoint_id: str,
+        val_ppl: float,
+        model_holder: dict[str, Any],
+        torch: Any,
+        **kwargs: Any,
+    ) -> StageProxyMetrics:
+        model_ref = weakref.ref(model_holder["model"])
+        base_obj = getattr(model_holder["model"], "base", model_holder["model"])
+        base_ref = weakref.ref(base_obj)
+        del base_obj
+        self._release_cuda_vram(model_holder, torch)
+        assert model_ref() is None, f"Stage '{stage}' leaked a strong reference to model!"
+        assert base_ref() is None, f"Stage '{stage}' leaked a strong reference to base model!"
+        gc_verified_stages.append(stage)
+        return StageProxyMetrics(
+            stage=stage,  # type: ignore[arg-type]
+            checkpoint_id=checkpoint_id,
+            val_ppl=val_ppl,
+            compile_at_1=0.5,
+            strict_compile_at_1=0.5,
+            pass_at_1=0.2,
+            by_benchmark={"humaneval": {"total_tasks": 1, "pass_at_1": 0.2}},
+        )
+
+    monkeypatch.setattr(HfPeftTrlProxyRunner, "_eval_stage_with_fast_backend", _eval_and_assert_gc)
+
+    dummy_task = HoldoutBenchmarkTask(
+        benchmark="humaneval",
+        task_id="humaneval/0",
+        original_id="HumanEval/0",
+        raw_prompt="pub fn f() -> Int {",
+        raw_tests="test { assert_eq(f(), 1) }\n",
+        adapted_1_0_tests="test { assert_eq(f(), 1) }\n",
+        expected_test_count=1,
+    )
+    runner.run(
+        tmp_path / "staging",
+        out_dir,
+        holdout_tasks=[dummy_task],
+        pool=SimpleNamespace(),  # type: ignore[arg-type]
+    )
+    assert gc_verified_stages == ["baseline", "plus_cpt", "plus_sft"]
+    assert "sync" in cuda_calls and "empty" in cuda_calls and "ipc" in cuda_calls
+
+    # Also verify `_detach_trainer_refs` breaks Trainer/Accelerator strong refs
+    t_model = _TrackableModel()
+    mref = weakref.ref(t_model)
+    fake_trainer = SimpleNamespace(
+        model=t_model,
+        model_wrapped=t_model,
+        optimizer=object(),
+        lr_scheduler=object(),
+        accelerator=SimpleNamespace(_models=[t_model], _optimizers=[], _schedulers=[], _dataloaders=[]),
+    )
+    del t_model
+    HfPeftTrlProxyRunner._detach_trainer_refs(fake_trainer)
+    gc.collect()
+    assert mref() is None
+
 

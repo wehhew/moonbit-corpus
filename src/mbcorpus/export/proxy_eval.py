@@ -2144,6 +2144,37 @@ class HfPeftTrlProxyRunner:
             selected.extend(picked)
         return selected
 
+    @staticmethod
+    def _release_cuda_vram(model_holder: dict[str, Any], torch: Any) -> None:
+        """Drop `model_holder['model']` and aggressively reclaim cyclic refs and CUDA allocator blocks."""
+        if model_holder.get("model") is not None:
+            model_holder["model"] = None
+        gc.collect()
+        gc.collect()
+        if torch.cuda.is_available():
+            if hasattr(torch.cuda, "synchronize"):
+                torch.cuda.synchronize()
+            if hasattr(torch.cuda, "empty_cache"):
+                torch.cuda.empty_cache()
+            if hasattr(torch.cuda, "ipc_collect"):
+                torch.cuda.ipc_collect()
+
+    @staticmethod
+    def _detach_trainer_refs(trainer: Any) -> None:
+        """Break Trainer/Accelerator strong references to model & optimizer so VRAM releases before vLLM."""
+        for attr in ("optimizer", "lr_scheduler", "model", "model_wrapped"):
+            if hasattr(trainer, attr):
+                try:
+                    setattr(trainer, attr, None)
+                except Exception:
+                    pass
+        acc = getattr(trainer, "accelerator", None)
+        if acc is not None:
+            for list_attr in ("_models", "_optimizers", "_schedulers", "_dataloaders"):
+                container = getattr(acc, list_attr, None)
+                if isinstance(container, list):
+                    container.clear()
+
     def _eval_stage_with_fast_backend(
         self,
         *,
@@ -2179,10 +2210,7 @@ class HfPeftTrlProxyRunner:
         vllm_preds: dict[str, str] | None = None
         if can_vllm:
             # Release PyTorch GPU allocations before spawning the isolated vLLM child process.
-            if model_holder.get("model") is not None:
-                model_holder["model"] = None
-                gc.collect()
-                torch.cuda.empty_cache()
+            self._release_cuda_vram(model_holder, torch)
             try:
                 vllm_preds = self._generate_completions_vllm(
                     base_model_path=vllm_base_model_path,
@@ -2436,10 +2464,7 @@ class HfPeftTrlProxyRunner:
             return model_holder["model"]
 
         def _reload_clean_base() -> Any:
-            model_holder["model"] = None
-            gc.collect()
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
+            self._release_cuda_vram(model_holder, torch)
             base = self._load_base_model(transformers, torch, torch_dtype, dev_map)
             model_holder["model"] = base
             return base
@@ -2474,8 +2499,10 @@ class HfPeftTrlProxyRunner:
             if cached_base is not None:
                 stage_metrics.append(cached_base)
             else:
-                base_model = _ensure_base_loaded()
-                base_ppl = self.compute_conditional_val_ppl(base_model, tokenizer, val_pairs)
+                _ensure_base_loaded()
+                base_ppl = self.compute_conditional_val_ppl(
+                    model_holder["model"], tokenizer, val_pairs
+                )
                 base_metrics = self._eval_stage_with_fast_backend(
                     stage="baseline",
                     checkpoint_id=self.config.base_model,
@@ -2621,6 +2648,7 @@ class HfPeftTrlProxyRunner:
                     )
                     cpt_trainer.train()
                     model_holder["model"].save_pretrained(str(cpt_ckpt_dir))
+                    self._detach_trainer_refs(cpt_trainer)
                     del cpt_trainer, cpt_ds, mixed_cpt_texts, formatted_cpt_docs
                     if "packed_chunks" in locals():
                         del packed_chunks
@@ -2718,6 +2746,7 @@ class HfPeftTrlProxyRunner:
                     )
                     sft_trainer.train()
                     model_holder["model"].save_pretrained(str(sft_ckpt_dir))
+                    self._detach_trainer_refs(sft_trainer)
                     del sft_trainer, sft_ds, sft_encoded
                     gc.collect()
                     if torch.cuda.is_available():
@@ -2954,6 +2983,7 @@ class HfPeftTrlProxyRunner:
                             vllm_llm.sleep(level=2)
                         except Exception:
                             pass
+                    self._detach_trainer_refs(grpo_trainer)
                     del vllm_llm, vllm_gen, grpo_trainer, rl_ds, rl_records
                     gc.collect()
                     if torch.cuda.is_available():
