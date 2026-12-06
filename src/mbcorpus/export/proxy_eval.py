@@ -1686,28 +1686,61 @@ class HfPeftTrlProxyRunner:
 
     @staticmethod
     def _bound_rl_prompt_scaffold_preview(prompt_obj: Any, max_prompt_chars: int) -> Any:
-        """Bound oversized `### Workspace Scaffold Files` preview in RLVR prompts to `max_prompt_chars`
-        while keeping `### Target Interface` and `### Public Black-Box Tests` verbatim.
+        """Strictly bound oversized RLVR prompts to `max_prompt_chars`, prioritizing
+        `### Target Interface` first, then `### Public Black-Box Tests`, then `### Workspace Scaffold Files`.
 
-        Prevents 40k-token $O(N^2)$ SDPA attention OOM on multi-file packages under `trl >= 1.19`
-        without touching `ground_truth.scaffold_files` used by the compiler/Wasm verifier.
+        Prevents 15k-40k-token OOM spikes on multi-file packages under `trl >= 1.19`
+        without touching `ground_truth` (`scaffold_files`, `public_tests`, `hidden_tests`)
+        used by the compiler/Wasm verifier.
         """
         scaf_marker = "### Workspace Scaffold Files"
         iface_marker = "### Target Interface"
+        tests_marker = "### Public Black-Box Tests"
+        scaf_note = "\n... [scaffold preview truncated for sequence budget] ...\n\n"
+        tail_note = "\n... [truncated for sequence budget] ...\n"
+
+        def _hard_trim(s: str, limit: int) -> str:
+            if limit <= 0:
+                return ""
+            if len(s) <= limit:
+                return s
+            if limit <= len(tail_note) + 16:
+                return s[:limit]
+            return s[: limit - len(tail_note)] + tail_note
 
         def _trim_text(text: str) -> str:
-            if len(text) <= max_prompt_chars or scaf_marker not in text or iface_marker not in text:
+            if len(text) <= max_prompt_chars:
                 return text
-            prefix, rest = text.split(scaf_marker, 1)
-            if iface_marker not in rest:
-                return text[:max_prompt_chars]
-            scaf_body, tail = rest.split(iface_marker, 1)
-            trunc_note = "\n... [scaffold preview truncated for sequence budget] ...\n\n"
-            budget = max(
-                256,
-                max_prompt_chars - len(prefix) - len(scaf_marker) - len(iface_marker) - len(tail) - len(trunc_note) - 4,
-            )
-            return f"{prefix}{scaf_marker}\n{scaf_body[:budget]}{trunc_note}{iface_marker}{tail}"
+            if scaf_marker in text and iface_marker in text:
+                prefix, rest = text.split(scaf_marker, 1)
+                if iface_marker in rest:
+                    scaf_body, tail = rest.split(iface_marker, 1)
+                    overhead = len(prefix) + len(scaf_marker) + 1 + len(scaf_note) + len(iface_marker)
+                    scaf_budget = max_prompt_chars - overhead - len(tail)
+                    if scaf_budget >= 256:
+                        out = f"{prefix}{scaf_marker}\n{scaf_body[:scaf_budget]}{scaf_note}{iface_marker}{tail}"
+                        return _hard_trim(out, max_prompt_chars)
+                    # Even without scaffold, tail (`### Target Interface` + tests) exceeds budget:
+                    # keep a minimal scaffold preview (<=256 chars) and trim oversized tests/tail.
+                    scaf_snip = scaf_body[:256]
+                    header = f"{prefix}{scaf_marker}\n{scaf_snip}{scaf_note}{iface_marker}"
+                    rem = max_prompt_chars - len(header)
+                    if rem <= 128:
+                        return _hard_trim(f"{prefix}{iface_marker}{tail}", max_prompt_chars)
+                    if tests_marker in tail:
+                        iface_body, tests_body = tail.split(tests_marker, 1)
+                        iface_cap = min(len(iface_body), max(256, int(rem * 0.6)))
+                        iface_part = _hard_trim(iface_body, iface_cap)
+                        tests_rem = rem - len(iface_part) - len(tests_marker)
+                        if tests_rem >= 128:
+                            tests_part = _hard_trim(tests_body, tests_rem)
+                            return _hard_trim(
+                                f"{header}{iface_part}{tests_marker}{tests_part}",
+                                max_prompt_chars,
+                            )
+                        return _hard_trim(f"{header}{iface_part}", max_prompt_chars)
+                    return _hard_trim(f"{header}{_hard_trim(tail, rem)}", max_prompt_chars)
+            return _hard_trim(text, max_prompt_chars)
 
         if isinstance(prompt_obj, str):
             return _trim_text(prompt_obj)
@@ -2867,9 +2900,10 @@ class HfPeftTrlProxyRunner:
                         if low_vram_gpu
                         else max(1, self.config.gradient_accumulation_steps // 2)
                     )
-                    max_rl_prompt_chars = max(
-                        1024, (self.config.max_seq_length - effective_rl_max_comp) * 3
+                    max_rl_prompt_tokens = min(
+                        2048, max(512, self.config.max_seq_length - effective_rl_max_comp)
                     )
+                    max_rl_prompt_chars = max(1024, max_rl_prompt_tokens * 3)
 
                     rl_records: list[dict[str, Any]] = []
                     for idx, r in enumerate(splits.rl_train_rows):
@@ -2904,14 +2938,24 @@ class HfPeftTrlProxyRunner:
                         )
                     rl_ds = datasets_mod.Dataset.from_list(rl_records)
 
+                    grpo_sig_params = inspect.signature(trl_mod.GRPOConfig.__init__).parameters
+                    use_microbatch_grpo = (
+                        "steps_per_generation" in grpo_sig_params and effective_num_gen >= 2
+                    )
+                    grpo_bs = 1 if use_microbatch_grpo else effective_num_gen
+                    grpo_grad_accum = (
+                        max(effective_num_gen, effective_rl_grad_accum * effective_num_gen)
+                        if use_microbatch_grpo
+                        else effective_rl_grad_accum
+                    )
                     grpo_kwargs: dict[str, Any] = {
                         "output_dir": str(rl_ckpt_dir),
                         "max_steps": self.config.rlvr_max_steps,
                         "learning_rate": self.config.rlvr_learning_rate,
                         "lr_scheduler_type": self.config.lr_scheduler_type,
                         "warmup_steps": self._compute_warmup_steps(self.config.rlvr_max_steps),
-                        "per_device_train_batch_size": effective_num_gen,
-                        "gradient_accumulation_steps": effective_rl_grad_accum,
+                        "per_device_train_batch_size": grpo_bs,
+                        "gradient_accumulation_steps": grpo_grad_accum,
                         "num_generations": effective_num_gen,
                         "max_completion_length": effective_rl_max_comp,
                         "bf16": use_bf16,
@@ -2922,7 +2966,8 @@ class HfPeftTrlProxyRunner:
                         "report_to": [],
                         "seed": self.config.seed,
                     }
-                    grpo_sig_params = inspect.signature(trl_mod.GRPOConfig.__init__).parameters
+                    if use_microbatch_grpo:
+                        grpo_kwargs["steps_per_generation"] = effective_num_gen
                     if self.config.gradient_checkpointing and "gradient_checkpointing_kwargs" in grpo_sig_params:
                         grpo_kwargs["gradient_checkpointing_kwargs"] = {"use_reentrant": False}
                     if has_liger and "use_liger_kernel" in grpo_sig_params:

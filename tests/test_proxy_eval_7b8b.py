@@ -1039,3 +1039,42 @@ def test_model_refs_fully_gc_collected_before_vllm_eval(
     assert mref() is None
 
 
+def test_bound_rl_prompt_hard_cap_with_huge_public_tests() -> None:
+    """Verify `_bound_rl_prompt_scaffold_preview` strictly enforces `max_prompt_chars`
+    even when `### Public Black-Box Tests` is 40k+ chars, while preserving `### Target Interface`.
+    """
+    huge_scaf = "// scaffold line\n" * 4000
+    target_iface = "\npub fn serial_to_date(serial : Int) -> (Int, Int, Int)\n"
+    huge_tests = "\ntest \"case\" { assert_eq(serial_to_date(1), (1900, 1, 1)) }\n" * 1000
+    raw = (
+        "Implement the MoonBit 1.0 module.\n\n"
+        f"### Workspace Scaffold Files\n{huge_scaf}\n"
+        f"### Target Interface{target_iface}\n"
+        f"### Public Black-Box Tests{huge_tests}"
+    )
+    assert len(raw) > 100_000
+
+    max_chars = 6144
+    trimmed = HfPeftTrlProxyRunner._bound_rl_prompt_scaffold_preview(raw, max_chars)
+    assert isinstance(trimmed, str)
+    assert len(trimmed) <= max_chars
+    assert "### Target Interface" in trimmed
+    assert "pub fn serial_to_date" in trimmed
+    assert "### Public Black-Box Tests" in trimmed
+
+    # Also verify non-marker huge prompts are strictly capped
+    plain_huge = "x" * 50_000
+    trimmed_plain = HfPeftTrlProxyRunner._bound_rl_prompt_scaffold_preview(plain_huge, max_chars)
+    assert len(trimmed_plain) <= max_chars
+
+    # And conversational list[dict] format
+    msgs = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": raw},
+    ]
+    trimmed_msgs = HfPeftTrlProxyRunner._bound_rl_prompt_scaffold_preview(msgs, max_chars)
+    assert len(trimmed_msgs[1]["content"]) <= max_chars
+    assert "pub fn serial_to_date" in trimmed_msgs[1]["content"]
+
+
+
