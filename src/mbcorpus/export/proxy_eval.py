@@ -1399,6 +1399,18 @@ class HfPeftTrlProxyRunner:
                 if hasattr(inner, "get_output_embeddings")
                 else getattr(inner, "lm_head", None)
             )
+            inner_cfg = getattr(inner, "config", None)
+            text_cfg = (
+                inner_cfg.get_text_config()
+                if inner_cfg is not None and hasattr(inner_cfg, "get_text_config")
+                else inner_cfg
+            )
+            softcap_raw = getattr(text_cfg, "final_logit_softcapping", None)
+            final_logit_softcapping = (
+                float(softcap_raw)
+                if isinstance(softcap_raw, (int, float)) and not isinstance(softcap_raw, bool) and float(softcap_raw) > 0.0
+                else None
+            )
             use_chunked_head = backbone is not None and lm_head is not None
 
             for prompt_text, target_code in val_pairs:
@@ -1449,6 +1461,8 @@ class HfPeftTrlProxyRunner:
                     for c_start in range(0, valid_count, 512):
                         c_end = c_start + 512
                         c_logits = lm_head(active_h[c_start:c_end]).float()
+                        if final_logit_softcapping is not None:
+                            c_logits = torch.tanh(c_logits / final_logit_softcapping) * final_logit_softcapping
                         c_loss = torch.nn.functional.cross_entropy(
                             c_logits,
                             active_labels[c_start:c_end],
@@ -1932,6 +1946,25 @@ class HfPeftTrlProxyRunner:
             for row in read_jsonl(out_jsonl):
                 results[str(row["task_id"])] = str(row.get("completion", ""))
             return results
+
+    @staticmethod
+    def _resolve_lora_target_modules(base_model: Any) -> list[str] | str:
+        """Return text-only regex target_modules for multimodal unified models (e.g. Gemma 4)
+        so LoRA never attaches unused adapters to vision/audio towers; standard list for CausalLMs.
+        """
+        proj_names = (
+            "q_proj",
+            "k_proj",
+            "v_proj",
+            "o_proj",
+            "gate_proj",
+            "up_proj",
+            "down_proj",
+        )
+        inner_model = getattr(base_model, "model", None)
+        if hasattr(inner_model, "language_model") or hasattr(base_model, "language_model"):
+            return rf".*language_model.*\.({'|'.join(proj_names)})$"
+        return list(proj_names)
 
     def _load_base_model(
         self,
@@ -2611,25 +2644,19 @@ class HfPeftTrlProxyRunner:
                         seed=self.config.seed,
                     )
 
+                    base_for_cpt = _ensure_base_loaded()
                     lora_cfg = peft.LoraConfig(
                         r=self.config.lora_r,
                         lora_alpha=self.config.lora_alpha,
                         lora_dropout=self.config.lora_dropout,
                         bias="none",
                         task_type="CAUSAL_LM",
-                        target_modules=[
-                            "q_proj",
-                            "k_proj",
-                            "v_proj",
-                            "o_proj",
-                            "gate_proj",
-                            "up_proj",
-                            "down_proj",
-                        ],
+                        target_modules=self._resolve_lora_target_modules(base_for_cpt),
                     )
                     model_holder["model"] = _prepare_trainable_peft(
-                        peft.get_peft_model(_ensure_base_loaded(), lora_cfg)
+                        peft.get_peft_model(base_for_cpt, lora_cfg)
                     )
+                    del base_for_cpt
 
                     if self.config.pack_cpt_sequences:
                         packed_chunks = pack_cpt_token_chunks(
