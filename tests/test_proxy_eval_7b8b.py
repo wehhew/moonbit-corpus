@@ -5,18 +5,22 @@ Seed-Coder/Qwen/Gemma tokenizer handling, stage checkpoint resume, and dual-metr
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
 import random
 import threading
 import time
+from types import SimpleNamespace
 from typing import Any, Mapping
 
 import pytest
 
 from mbcorpus.cli import build_parser as build_cli_parser
+from mbcorpus.export import proxy_eval as proxy_eval_mod
 from mbcorpus.export.eval_harness import HoldoutBenchmarkTask, evaluate_predictions
 from mbcorpus.export.proxy_eval import (
     HfPeftTrlProxyRunner,
+    LoadedStagingSplits,
     ProxyTrainingConfig,
     StageProxyMetrics,
     evaluate_ablation_progression,
@@ -433,3 +437,428 @@ def test_cli_7b8b_flags_and_new_scripts_utf8_lf_hygiene() -> None:
         assert not raw.startswith(b"\xef\xbb\xbf"), f"UTF-8 BOM found in {rel}"
         assert b"\r" not in raw, f"CR/CRLF found in {rel}"
         raw.decode("utf-8", errors="strict")
+
+
+def test_compute_conditional_val_ppl_chunked_backbone_and_logits_to_keep_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Offline test for both chunked `backbone + lm_head` (>512 tokens) and `logits_to_keep` fallback."""
+
+    class _FakeTensor:
+        def __init__(self, data: Any) -> None:
+            self._data = data
+
+        @property
+        def shape(self) -> tuple[int, ...]:
+            dims: list[int] = []
+            cur = self._data
+            while isinstance(cur, list):
+                dims.append(len(cur))
+                cur = cur[0] if cur else None
+            return tuple(dims)
+
+        def size(self, dim: int) -> int:
+            return self.shape[dim]
+
+        def float(self) -> "_FakeTensor":
+            return self
+
+        def item(self) -> Any:
+            return self._data
+
+        def sum(self) -> "_FakeTensor":
+            def _sum(x: Any) -> int | float:
+                if isinstance(x, list):
+                    return sum(_sum(v) for v in x)
+                return int(x) if isinstance(x, bool) else x
+
+            return _FakeTensor(_sum(self._data))
+
+        def __ne__(self, other: Any) -> "_FakeTensor":  # type: ignore[override]
+            def _map(x: Any) -> Any:
+                if isinstance(x, list):
+                    return [_map(v) for v in x]
+                return x != other
+
+            return _FakeTensor(_map(self._data))
+
+        def reshape(self, *shape: int) -> "_FakeTensor":
+            flat: list[Any] = []
+
+            def _flatten(x: Any) -> None:
+                if isinstance(x, list):
+                    for v in x:
+                        _flatten(v)
+                else:
+                    flat.append(x)
+
+            _flatten(self._data)
+            if len(shape) == 1:
+                assert shape[0] == -1 or shape[0] == len(flat)
+                return _FakeTensor(flat)
+            assert len(shape) == 2
+            cols = shape[1]
+            rows = len(flat) // cols if shape[0] == -1 else shape[0]
+            return _FakeTensor([flat[r * cols : (r + 1) * cols] for r in range(rows)])
+
+        def __getitem__(self, idx: Any) -> "_FakeTensor":
+            if isinstance(idx, _FakeTensor):
+                # 1D boolean mask along axis 0
+                return _FakeTensor([v for v, m in zip(self._data, idx._data) if m])
+            if isinstance(idx, tuple):
+                cur = self._data
+                if len(idx) == 2:
+                    s0, s1 = idx
+                    return _FakeTensor([row[s1] for row in cur[s0]])
+                if len(idx) == 3:
+                    s0, s1, s2 = idx
+                    return _FakeTensor([[vec[s2] for vec in seq[s1]] for seq in cur[s0]])
+            return _FakeTensor(self._data[idx])
+
+    class _NoGrad:
+        def __enter__(self) -> None:
+            return None
+
+        def __exit__(self, *args: Any) -> None:
+            return None
+
+    def _cross_entropy(logits: _FakeTensor, targets: _FakeTensor, reduction: str = "mean") -> _FakeTensor:
+        total = 0.0
+        for row, tgt in zip(logits._data, targets._data):
+            m = max(row)
+            lse = m + math.log(sum(math.exp(v - m) for v in row))
+            total += lse - row[int(tgt)]
+        if reduction == "sum":
+            return _FakeTensor(total)
+        return _FakeTensor(total / max(1, len(targets._data)))
+
+    fake_torch = SimpleNamespace(
+        long="long",
+        no_grad=lambda: _NoGrad(),
+        tensor=lambda data, dtype=None, device=None: _FakeTensor(data),
+        nn=SimpleNamespace(functional=SimpleNamespace(cross_entropy=_cross_entropy)),
+    )
+    monkeypatch.setattr(
+        proxy_eval_mod,
+        "_require_gpu_ml_stack",
+        lambda need_trl=False: {"torch": fake_torch},
+    )
+
+    class _SpaceTok:
+        eos_token_id = 3
+
+        def encode(self, text: str, *, add_special_tokens: bool = True) -> list[int]:
+            _ = add_special_tokens
+            return [int(x) for x in text.split()]
+
+    vocab_size = 4
+
+    def _token_logits(tok_id: int) -> list[float]:
+        # Deterministic logits vector per input token ID
+        return [0.2 * ((tok_id + c) % vocab_size) for c in range(vocab_size)]
+
+    # Case A: Chunked backbone + lm_head path on 600 target tokens (> 512 chunk boundary)
+    lm_head_chunk_sizes: list[int] = []
+    backbone_calls = 0
+
+    class _FakeBackbone:
+        def __call__(self, *, input_ids: _FakeTensor, use_cache: bool = True) -> Any:
+            nonlocal backbone_calls
+            assert use_cache is False
+            backbone_calls += 1
+            hidden = [[[float(tok)] for tok in seq] for seq in input_ids._data]
+            return SimpleNamespace(last_hidden_state=_FakeTensor(hidden))
+
+    class _FakeLmHead:
+        def __call__(self, h: _FakeTensor) -> _FakeTensor:
+            lm_head_chunk_sizes.append(h.size(0))
+            return _FakeTensor([_token_logits(int(vec[0])) for vec in h._data])
+
+    class _FakeInnerLM:
+        def __init__(self) -> None:
+            self.model = _FakeBackbone()
+            self._lm_head = _FakeLmHead()
+
+        def get_output_embeddings(self) -> Any:
+            return self._lm_head
+
+    class _FakePeftLM:
+        def __init__(self) -> None:
+            self._inner = _FakeInnerLM()
+
+        def parameters(self) -> Any:
+            return iter([SimpleNamespace(device="cpu")])
+
+        def get_base_model(self) -> Any:
+            return self._inner
+
+        def __call__(self, *args: Any, **kwargs: Any) -> Any:
+            raise AssertionError("Wrapper forward() must be bypassed when backbone + lm_head exist")
+
+    prompt_toks = [0, 1, 2, 1, 0]
+    target_toks = [i % 3 for i in range(599)]  # +1 EOS (=3) => 600 target tokens
+    prompt_str = " ".join(str(t) for t in prompt_toks)
+    target_str = " ".join(str(t) for t in target_toks)
+
+    runner = HfPeftTrlProxyRunner(ProxyTrainingConfig(max_seq_length=1024))
+    got_ppl = runner.compute_conditional_val_ppl(
+        _FakePeftLM(), _SpaceTok(), [(prompt_str, target_str)]
+    )
+
+    # Verify exact chunking (512 + 88 = 600) and analytical PPL match
+    assert backbone_calls == 1
+    assert lm_head_chunk_sizes == [512, 88]
+    full_ids = prompt_toks + target_toks + [3]
+    shift_inputs = full_ids[:-1]
+    shift_targets = ([-100] * len(prompt_toks) + target_toks + [3])[1:]
+    expected_nll = 0.0
+    expected_cnt = 0
+    for prev_tok, tgt in zip(shift_inputs, shift_targets):
+        if tgt == -100:
+            continue
+        row = _token_logits(prev_tok)
+        m = max(row)
+        expected_nll += (m + math.log(sum(math.exp(v - m) for v in row))) - row[tgt]
+        expected_cnt += 1
+    expected_ppl = math.exp(expected_nll / expected_cnt)
+    assert math.isclose(got_ppl, expected_ppl, rel_tol=1e-9, abs_tol=1e-9)
+
+    # Case B: Non-standard model (no `.model` backbone) -> logits_to_keep fallback & TypeError fallback
+    seen_keep: list[int | None] = []
+
+    class _FakeNonStandardLM:
+        def __init__(self, *, support_keep: bool) -> None:
+            self._support_keep = support_keep
+
+        def parameters(self) -> Any:
+            return iter([SimpleNamespace(device="cpu")])
+
+        def __call__(self, *, input_ids: _FakeTensor, use_cache: bool = True, **kwargs: Any) -> Any:
+            assert use_cache is False
+            if "logits_to_keep" in kwargs:
+                if not self._support_keep:
+                    raise TypeError("unexpected keyword argument 'logits_to_keep'")
+                k = int(kwargs["logits_to_keep"])
+                seen_keep.append(k)
+                sliced = [seq[-k:] for seq in input_ids._data]
+                return SimpleNamespace(
+                    logits=_FakeTensor([[_token_logits(t) for t in seq] for seq in sliced])
+                )
+            seen_keep.append(None)
+            return SimpleNamespace(
+                logits=_FakeTensor([[_token_logits(t) for t in seq] for seq in input_ids._data])
+            )
+
+    small_target = "0 1 2"  # + EOS => 4 targets, keep_n = 5
+    ppl_keep = runner.compute_conditional_val_ppl(
+        _FakeNonStandardLM(support_keep=True), _SpaceTok(), [(prompt_str, small_target)]
+    )
+    ppl_nokeep = runner.compute_conditional_val_ppl(
+        _FakeNonStandardLM(support_keep=False), _SpaceTok(), [(prompt_str, small_target)]
+    )
+    assert seen_keep == [5, None]
+    assert math.isclose(ppl_keep, ppl_nokeep, rel_tol=1e-9, abs_tol=1e-9)
+
+
+def test_adapter_only_resume_reloads_clean_base_under_hf_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Verify CPT/SFT/RLVR adapter-only resume always reloads a clean base even when HF fallback keeps PeftModel."""
+
+    class _FakeBaseModel:
+        _next_id = 0
+
+        def __init__(self) -> None:
+            type(self)._next_id += 1
+            self.base_id = type(self)._next_id
+
+        def parameters(self) -> Any:
+            return iter([SimpleNamespace(device="cpu", requires_grad=False)])
+
+    class _FakePeftWrapper:
+        def __init__(self, base: Any, adapter_name: str, is_trainable: bool) -> None:
+            self.base = base
+            self.adapter_name = adapter_name
+            self.is_trainable = is_trainable
+
+        def parameters(self) -> Any:
+            return iter([SimpleNamespace(device="cpu", requires_grad=self.is_trainable)])
+
+    from_pretrained_calls: list[tuple[Any, str, bool]] = []
+
+    class _FakePeftModel:
+        @staticmethod
+        def from_pretrained(model: Any, model_id: str, *, is_trainable: bool = False) -> _FakePeftWrapper:
+            # Must NEVER stack a PeftModel on top of an existing PeftModel!
+            assert isinstance(model, _FakeBaseModel), (
+                f"Expected raw base model for {model_id}, got {type(model).__name__}"
+            )
+            adapter_name = Path(model_id).name
+            from_pretrained_calls.append((model, adapter_name, is_trainable))
+            return _FakePeftWrapper(model, adapter_name, is_trainable)
+
+    class _ForbiddenTrainer:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            raise AssertionError("Trainer must not be instantiated during adapter-only resume")
+
+    class _FakeTokenizer:
+        pad_token = "<pad>"
+        pad_token_id = 0
+        eos_token_id = 1
+        eos_token = "<eos>"
+        chat_template = None
+
+        @classmethod
+        def from_pretrained(cls, *args: Any, **kwargs: Any) -> "_FakeTokenizer":
+            return cls()
+
+    fake_torch = SimpleNamespace(
+        cuda=SimpleNamespace(
+            is_available=lambda: False,
+            empty_cache=lambda: None,
+        ),
+        float32="float32",
+        float16="float16",
+        bfloat16="bfloat16",
+    )
+    fake_transformers = SimpleNamespace(
+        set_seed=lambda seed: None,
+        AutoTokenizer=_FakeTokenizer,
+        DataCollatorForSeq2Seq=lambda **kw: kw,
+        TrainingArguments=type("_TA", (), {"__init__": lambda self, **kw: None}),
+        Trainer=_ForbiddenTrainer,
+    )
+    fake_peft = SimpleNamespace(PeftModel=_FakePeftModel)
+    fake_trl = SimpleNamespace(GRPOTrainer=_ForbiddenTrainer, GRPOConfig=type("_GC", (), {}))
+
+    monkeypatch.setattr(
+        proxy_eval_mod,
+        "_require_gpu_ml_stack",
+        lambda need_trl=False: {
+            "torch": fake_torch,
+            "datasets": SimpleNamespace(),
+            "transformers": fake_transformers,
+            "peft": fake_peft,
+            "trl": fake_trl if need_trl else None,
+        },
+    )
+
+    dummy_splits = LoadedStagingSplits(
+        cpt_rows=[{"text": "pub fn a() -> Int { 1 }", "fim_spans": [], "repo_cluster_id": "c1"}],
+        sft_rows=[
+            {
+                "messages": [
+                    {"role": "user", "content": "write a"},
+                    {"role": "assistant", "content": "pub fn a() -> Int { 1 }"},
+                ],
+                "repo_cluster_id": "c1",
+            }
+        ],
+        rl_train_rows=[{"prompt": "write b", "reference_solution": "pub fn b() -> Int { 2 }", "repo_cluster_id": "r1"}],
+        rl_val_rows=[{"prompt": "write v", "reference_solution": "pub fn v() -> Int { 3 }", "repo_cluster_id": "r2"}],
+    )
+    monkeypatch.setattr(proxy_eval_mod, "load_staging_corpus_splits", lambda _: dummy_splits)
+
+    dummy_task = HoldoutBenchmarkTask(
+        benchmark="humaneval",
+        task_id="humaneval/0",
+        original_id="HumanEval/0",
+        raw_prompt="pub fn f() -> Int {",
+        raw_tests="test { assert_eq(f(), 1) }\n",
+        adapted_1_0_tests="test { assert_eq(f(), 1) }\n",
+        expected_test_count=1,
+    )
+
+    out_dir = tmp_path / "run_out"
+    for stage_ckpt in ("plus_cpt", "plus_sft", "plus_rlvr"):
+        ckpt_dir = out_dir / "checkpoints" / stage_ckpt
+        ckpt_dir.mkdir(parents=True, exist_ok=True)
+        (ckpt_dir / "adapter_config.json").write_text('{"peft_type": "LORA"}\n', encoding="utf-8")
+
+    runner = HfPeftTrlProxyRunner(
+        ProxyTrainingConfig(
+            base_model="demo/base-8b",
+            use_vllm_eval=False,
+            resume=True,
+            rlvr_max_steps=4,
+            skip_post_train_decontam=True,
+        )
+    )
+
+    loaded_bases: list[_FakeBaseModel] = []
+
+    def _fake_load_base(self: Any, *args: Any, **kwargs: Any) -> _FakeBaseModel:
+        b = _FakeBaseModel()
+        loaded_bases.append(b)
+        return b
+
+    monkeypatch.setattr(HfPeftTrlProxyRunner, "_load_base_model", _fake_load_base)
+    monkeypatch.setattr(
+        HfPeftTrlProxyRunner,
+        "compute_conditional_val_ppl",
+        lambda self, model, tokenizer, val_pairs: {
+            _FakeBaseModel: 4.0,
+            _FakePeftWrapper: {
+                "plus_cpt": 2.5,
+                "plus_sft": 2.2,
+                "plus_rlvr": 2.1,
+            }.get(getattr(model, "adapter_name", ""), 3.0),
+        }[type(model)],
+    )
+
+    seen_eval_models: list[tuple[str, Any]] = []
+
+    def _fake_eval_stage(
+        self: Any,
+        *,
+        stage: str,
+        checkpoint_id: str,
+        val_ppl: float,
+        model_holder: dict[str, Any],
+        **kwargs: Any,
+    ) -> StageProxyMetrics:
+        # Simulate HF fallback: intentionally leave `model_holder["model"]` populated!
+        seen_eval_models.append((stage, model_holder["model"]))
+        scores = {
+            "baseline": (0.10, 0.10, 0.05),
+            "plus_cpt": (0.30, 0.25, 0.15),
+            "plus_sft": (0.60, 0.55, 0.35),
+            "plus_rlvr": (0.65, 0.60, 0.40),
+        }[stage]
+        return StageProxyMetrics(
+            stage=stage,  # type: ignore[arg-type]
+            checkpoint_id=checkpoint_id,
+            val_ppl=val_ppl,
+            compile_at_1=scores[0],
+            strict_compile_at_1=scores[1],
+            pass_at_1=scores[2],
+            by_benchmark={"humaneval": {"total_tasks": 1, "pass_at_1": scores[2]}},
+        )
+
+    monkeypatch.setattr(HfPeftTrlProxyRunner, "_eval_stage_with_fast_backend", _fake_eval_stage)
+
+    class _DummyPool:
+        pass
+
+    verdict = runner.run(
+        tmp_path / "staging",
+        out_dir,
+        holdout_tasks=[dummy_task],
+        pool=_DummyPool(),  # type: ignore[arg-type]
+    )
+
+    assert [s.stage for s in verdict.stages] == ["baseline", "plus_cpt", "plus_sft", "plus_rlvr"]
+    assert [name for _, name, _ in from_pretrained_calls] == ["plus_cpt", "plus_sft", "plus_rlvr"]
+    # Every adapter-only resume received a brand-new raw _FakeBaseModel (never a PeftWrapper!)
+    assert len({m.base_id for m, _, _ in from_pretrained_calls}) == 3
+    assert all(trainable is False for _, _, trainable in from_pretrained_calls)
+    # Confirm HF fallback kept models populated between stages, proving reload actually ran
+    assert isinstance(seen_eval_models[0][1], _FakeBaseModel)
+    assert isinstance(seen_eval_models[1][1], _FakePeftWrapper)
+    assert seen_eval_models[1][1].adapter_name == "plus_cpt"
+    assert isinstance(seen_eval_models[2][1], _FakePeftWrapper)
+    assert seen_eval_models[2][1].adapter_name == "plus_sft"
+    assert isinstance(seen_eval_models[3][1], _FakePeftWrapper)
+    assert seen_eval_models[3][1].adapter_name == "plus_rlvr"
+
