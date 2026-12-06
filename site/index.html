@@ -1,0 +1,239 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>moonbit-corpus · MoonBit 1.0 LLM Corpus & Benchmarks</title>
+    <meta
+      name="description"
+      content="Compiler- and Wasm-sandbox-verified MoonBit 1.0 LLM training corpus (CPT / SFT / RLVR) and dual-model 736-task holdout evaluation dashboard."
+    />
+    <link
+      rel="icon"
+      type="image/svg+xml"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0%25' y1='0%25' x2='100%25' y2='100%25'%3E%3Cstop offset='0%25' stop-color='%234285F4'/%3E%3Cstop offset='52%25' stop-color='%239B72CB'/%3E%3Cstop offset='100%25' stop-color='%23D96570'/%3E%3C/linearGradient%3E%3C/defs%3E%3Cpath fill='url(%23g)' d='M32 2C35.2 19.6 44.4 28.8 62 32C44.4 35.2 35.2 44.4 32 62C28.8 44.4 19.6 35.2 2 32C19.6 28.8 28.8 19.6 32 2Z'/%3E%3C/svg%3E"
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@500;600;700&family=Noto+Sans+SC:wght@400;500;600;700;800&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap"
+      rel="stylesheet"
+    />
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <div class="aurora-bg" aria-hidden="true">
+      <div class="aurora-orb aurora-orb-1"></div>
+      <div class="aurora-orb aurora-orb-2"></div>
+      <div class="aurora-orb aurora-orb-3"></div>
+    </div>
+
+    <header class="navbar">
+      <div class="container nav-inner">
+        <a class="brand" href="#top">
+          <svg class="brand-sparkle" viewBox="0 0 64 64" fill="none" aria-hidden="true">
+            <defs>
+              <linearGradient id="gemSparkGrad" x1="6" y1="6" x2="58" y2="58" gradientUnits="userSpaceOnUse">
+                <stop offset="0%" stop-color="#4285F4" />
+                <stop offset="52%" stop-color="#9B72CB" />
+                <stop offset="100%" stop-color="#D96570" />
+              </linearGradient>
+            </defs>
+            <path
+              d="M32 3C35.2 20.1 43.9 28.8 61 32C43.9 35.2 35.2 43.9 32 61C28.8 43.9 20.1 35.2 3 32C20.1 28.8 28.8 20.1 32 3Z"
+              fill="url(#gemSparkGrad)"
+            />
+          </svg>
+          <span>moonbit-corpus</span>
+          <span class="brand-badge">v1.0</span>
+        </a>
+
+        <nav class="nav-links" aria-label="Primary">
+          <a href="#benchmarks" data-i18n="nav_benchmarks">评测看板</a>
+          <a href="#breakdown" data-i18n="nav_breakdown">分题集拆解</a>
+          <a href="#corpus" data-i18n="nav_corpus">语料结构</a>
+          <a href="#pipeline" data-i18n="nav_pipeline">五阶段流程</a>
+        </nav>
+
+        <div class="nav-actions">
+          <button id="langToggle" class="pill-btn" type="button" aria-label="Switch language">
+            <span>EN</span>
+          </button>
+          <button id="themeToggle" class="pill-btn icon-only" type="button" aria-label="Toggle theme">
+            <span id="themeIcon">☾</span>
+          </button>
+        </div>
+      </div>
+    </header>
+
+    <main id="top">
+      <!-- Hero -->
+      <section class="hero">
+        <div class="container">
+          <div class="live-pill">
+            <span class="pulse-dot"></span>
+            <span data-i18n="hero_live_pill">双 7B/8B 模型 736 题真机验证进行中 · 已出结果实时更新</span>
+          </div>
+
+          <h1 class="hero-title">
+            <span data-i18n="hero_title_pre">经编译器与 Wasm 沙箱验证的</span>
+            <span class="gradient-text" data-i18n="hero_title_grad">MoonBit 1.0 大模型训练语料</span>
+          </h1>
+
+          <p class="hero-subtitle" data-i18n="hero_subtitle">
+            覆盖继续预训练（CPT）、零警告指令微调（SFT）与可验证强化学习（RLVR / GRPO），在 736 道锁定保留评测题上以纯 BF16 双模型实证语料本身的真实提分能力。
+          </p>
+
+          <div class="hero-meta-bar">
+            <span class="meta-chip">moonc v1.0.0-rc1+</span>
+            <span class="meta-chip">736 Locked Holdouts</span>
+            <span class="meta-chip">Native BF16 · Liger-Kernel · vLLM</span>
+            <span class="meta-chip">Zero Holdout Leaks</span>
+          </div>
+
+          <div class="kpi-grid" id="kpiGrid"></div>
+        </div>
+      </section>
+
+      <!-- Dual-Model 4-Stage Benchmarks -->
+      <section class="section" id="benchmarks">
+        <div class="container">
+          <div class="section-header">
+            <div>
+              <div class="section-eyebrow">
+                <span>✦</span>
+                <span data-i18n="sec_bench_eyebrow">4-STAGE PROXY ABLATION</span>
+              </div>
+              <h2 class="section-title" data-i18n="sec_bench_title">双模型四阶段实测看板（736 题全量）</h2>
+              <p class="section-desc" data-i18n="sec_bench_desc">
+                同时汇报绝对分数与相对 Baseline 的净提升（Δ pp / val_ppl）。尚未跑完的阶段保留明确占位标识，待真机出分后直接更新 benchmarks.json。
+              </p>
+            </div>
+            <div class="tab-group" id="modelTabs" role="tablist"></div>
+          </div>
+
+          <div class="panel">
+            <div class="chart-toolbar">
+              <div class="tab-group" id="metricTabs" role="tablist"></div>
+              <div id="activeModelStatus"></div>
+            </div>
+
+            <div class="chart-wrap">
+              <svg id="stageChart" class="chart-svg" viewBox="0 0 860 320" role="img" aria-label="Stage metrics chart"></svg>
+            </div>
+
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead id="stageTableHead"></thead>
+                <tbody id="stageTableBody"></tbody>
+              </table>
+            </div>
+
+            <div class="callout" id="partialEpochNote"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Per-Benchmark Deep Dive & External Literature Comparison -->
+      <section class="section" id="breakdown">
+        <div class="container">
+          <div class="section-header">
+            <div>
+              <div class="section-eyebrow">
+                <span>✦</span>
+                <span data-i18n="sec_break_eyebrow">BENCHMARK DEEP DIVE</span>
+              </div>
+              <h2 class="section-title" data-i18n="sec_break_title">分题集实测拆解 & 外部论文基准对照</h2>
+              <p class="section-desc" data-i18n="sec_break_desc">
+                HumanEval（154 题）、MBPP（355 题）与 McEval-Hard（227 题）全部采用确定性贪婪解码一次盲写（@1，无编译器报错重试），并通过真机 Wasm 沙箱执行全部单测。
+              </p>
+            </div>
+          </div>
+
+          <div class="grid-2">
+            <div class="panel">
+              <h3 style="margin: 0 0 6px; font-size: 1.08rem;" data-i18n="card_seed_break_title">
+                Seed-Coder-8B-Base 分题集跃升（Baseline → +SFT）
+              </h3>
+              <p style="margin: 0 0 20px; font-size: 0.85rem; color: var(--text-secondary);" data-i18n="card_seed_break_sub">
+                仅喂入 8.2% CPT（3.93M tok）+ 0.44 轮 SFT，三大评测集均录得大幅绝对提升。
+              </p>
+              <div class="bench-list" id="seedBreakdownBars"></div>
+            </div>
+
+            <div class="panel">
+              <h3 style="margin: 0 0 6px; font-size: 1.08rem;" data-i18n="card_ext_ref_title">
+                McEval-Hard 难题横向参照（对比 IEEE TSE 官方论文）
+              </h3>
+              <p style="margin: 0 0 20px; font-size: 0.85rem; color: var(--text-secondary);" data-i18n="card_ext_ref_sub">
+                参照《No Resource, No Benchmarks, No Problem?》公布的 MoonBit McEval-Hard pass@1 水平。
+              </p>
+              <div class="bench-list" id="externalRefBars"></div>
+              <div class="callout" id="extRefNote"></div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Full-Scale v1 Corpus & 5-Layer QA -->
+      <section class="section" id="corpus">
+        <div class="container">
+          <div class="section-header">
+            <div>
+              <div class="section-eyebrow">
+                <span>✦</span>
+                <span data-i18n="sec_corpus_eyebrow">VERIFIED CORPUS ANATOMY</span>
+              </div>
+              <h2 class="section-title" data-i18n="sec_corpus_title">全量 v1 语料组成与五层质量门禁</h2>
+              <p class="section-desc" data-i18n="sec_corpus_desc">
+                覆盖 mooncakes.io 全量 4,106 个模块、官方仓与 339 个社区仓；经物理 LICENSE/SPDX 门控后 ~3,320 个宽容许可模块入库，严格执行簇级隔离与零权限 Wasm 探针。
+              </p>
+            </div>
+          </div>
+
+          <div class="panel">
+            <div class="corpus-grid" id="corpusGrid"></div>
+            <div class="qa-grid" id="qaGrid"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 5-Stage Pipeline -->
+      <section class="section" id="pipeline">
+        <div class="container">
+          <div class="section-header">
+            <div>
+              <div class="section-eyebrow">
+                <span>✦</span>
+                <span data-i18n="sec_pipe_eyebrow">END-TO-END VERIFICATION</span>
+              </div>
+              <h2 class="section-title" data-i18n="sec_pipe_title">五阶段验证流程与当前实时进度</h2>
+              <p class="section-desc" data-i18n="sec_pipe_desc">
+                两家独立基座模型（Seed-Coder-8B 与 Qwen2.5-Coder-7B）锁定完全一致的数据切分、超参数与评测沙箱，确保结论可复现。
+              </p>
+            </div>
+          </div>
+
+          <div class="stepper" id="pipelineStepper"></div>
+        </div>
+      </section>
+    </main>
+
+    <footer class="footer">
+      <div class="container footer-inner">
+        <div>
+          <strong style="color: var(--text-primary);">moonbit-corpus</strong>
+          <span data-i18n="footer_copy"> · MoonBit 1.0 编译器与 Wasm 沙箱验证语料看板 · 最后更新 2026-12-06</span>
+        </div>
+        <div class="footer-links">
+          <a href="#benchmarks" data-i18n="nav_benchmarks">评测看板</a>
+          <a href="#corpus" data-i18n="nav_corpus">语料结构</a>
+          <a href="./data/benchmarks.json" target="_blank" rel="noopener">benchmarks.json</a>
+        </div>
+      </div>
+    </footer>
+
+    <div id="chartTooltip" class="chart-tooltip" role="tooltip"></div>
+    <script type="module" src="./app.js"></script>
+  </body>
+</html>
