@@ -124,6 +124,27 @@ def test_pack_cpt_token_chunks_zero_truncation_loss() -> None:
         assert c["labels"] == c["input_ids"]
         assert c["attention_mask"] == [1] * len(c["input_ids"])
 
+    # Also verify fast callable batch-tokenizer path produces byte-identical packed chunks
+    class _BatchedTok:
+        eos_token_id = 999
+        batch_calls = 0
+
+        def __call__(
+            self,
+            batch: list[str],
+            *,
+            add_special_tokens: bool = False,
+            truncation: bool = False,
+        ) -> dict[str, list[list[int]]]:
+            _ = (add_special_tokens, truncation)
+            self.batch_calls += 1
+            return {"input_ids": [[int(x) for x in d.split()] for d in batch]}
+
+    btok = _BatchedTok()
+    batched_chunks = pack_cpt_token_chunks([doc1, doc2], btok, max_seq_length=512, min_chunk_tokens=16)
+    assert btok.batch_calls == 1
+    assert batched_chunks == chunks
+
 
 def test_model_family_fim_detection_stop_tokens_and_grpo_prompt_flattening() -> None:
     class _SeedCoderTok:
@@ -381,6 +402,8 @@ def test_cli_7b8b_flags_and_new_scripts_utf8_lf_hygiene() -> None:
             "--lora-alpha",
             "64",
             "--use-vllm-grpo",
+            "--grpo-max-completion-length",
+            "1024",
             "--skip-post-train-decontam",
             "--sandbox-pool-size",
             "8",
@@ -391,6 +414,7 @@ def test_cli_7b8b_flags_and_new_scripts_utf8_lf_hygiene() -> None:
     assert parsed.lora_r == 32
     assert parsed.lora_alpha == 64
     assert parsed.use_vllm_grpo is True
+    assert parsed.grpo_max_completion_length == 1024
     assert parsed.skip_post_train_decontam is True
     assert parsed.sandbox_pool_size == 8
 

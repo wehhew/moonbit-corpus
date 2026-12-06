@@ -338,21 +338,14 @@ def pack_cpt_token_chunks(
 
     chunks: list[dict[str, list[int]]] = []
     token_buf: list[int] = []
+    non_empty = [str(doc) for doc in texts if doc]
 
-    for doc in texts:
-        if not doc:
-            continue
-        if hasattr(tokenizer, "encode"):
-            ids = list(tokenizer.encode(str(doc), add_special_tokens=False))
-        else:
-            enc = tokenizer(str(doc), add_special_tokens=False)
-            ids = list(enc["input_ids"])
+    def _emit_ids(ids: Sequence[int]) -> None:
         if not ids:
-            continue
+            return
         token_buf.extend(int(t) for t in ids)
         if append_eos and eos_id is not None:
             token_buf.append(eos_id)
-
         while len(token_buf) >= max_seq_length:
             block = token_buf[:max_seq_length]
             del token_buf[:max_seq_length]
@@ -363,6 +356,33 @@ def pack_cpt_token_chunks(
                     "labels": list(block),
                 }
             )
+
+    batch_size = 256
+    can_batch = callable(tokenizer)
+    for start in range(0, len(non_empty), batch_size):
+        batch = non_empty[start : start + batch_size]
+        batched_ids: list[Sequence[int]] | None = None
+        if can_batch:
+            try:
+                enc = tokenizer(batch, add_special_tokens=False, truncation=False)
+                raw_ids = enc["input_ids"] if isinstance(enc, Mapping) else getattr(enc, "input_ids", None)
+                if isinstance(raw_ids, list) and len(raw_ids) == len(batch):
+                    batched_ids = raw_ids
+                else:
+                    can_batch = False
+            except Exception:
+                can_batch = False
+        if batched_ids is not None:
+            for ids in batched_ids:
+                _emit_ids(ids)
+        else:
+            for doc in batch:
+                if hasattr(tokenizer, "encode"):
+                    ids = list(tokenizer.encode(doc, add_special_tokens=False))
+                else:
+                    enc = tokenizer(doc, add_special_tokens=False)
+                    ids = list(enc["input_ids"])
+                _emit_ids(ids)
 
     if token_buf and (len(token_buf) >= min_chunk_tokens or not chunks):
         chunks.append(
@@ -1203,6 +1223,7 @@ class ProxyTrainingConfig:
     grpo_vllm_gpu_memory_utilization: float = 0.35
     max_seq_length: int = 2048
     max_new_tokens: int = 512
+    grpo_max_completion_length: int | None = None
     fim_rate: float = 0.5
     auto_disable_fim_without_native_tokens: bool = True
     pack_cpt_sequences: bool = True
@@ -1369,9 +1390,13 @@ class HfPeftTrlProxyRunner:
         nll_sums: list[float] = []
         token_counts: list[int] = []
 
+        max_val_prompt_chars = max(2048, int(self.config.max_seq_length) * 4)
         with self._inference_mode_with_merged_adapter(model), torch.no_grad():
             for prompt_text, target_code in val_pairs:
-                prompt_ids = list(tokenizer.encode(prompt_text, add_special_tokens=True))
+                bounded_prompt = self._bound_rl_prompt_scaffold_preview(
+                    prompt_text, max_prompt_chars=max_val_prompt_chars
+                )
+                prompt_ids = list(tokenizer.encode(str(bounded_prompt), add_special_tokens=True))
                 target_ids = list(tokenizer.encode(target_code, add_special_tokens=False))
                 if tokenizer.eos_token_id is not None:
                     target_ids.append(int(tokenizer.eos_token_id))
@@ -1836,7 +1861,15 @@ class HfPeftTrlProxyRunner:
             )
             load_kwargs["quantization_config"] = bnb_cfg
         else:
-            load_kwargs["torch_dtype"] = torch_dtype
+            tf_ver = str(getattr(transformers, "__version__", "4.0")).split(".", 1)[0]
+            try:
+                tf_major = int(re.sub(r"[^0-9].*$", "", tf_ver) or "4")
+            except ValueError:
+                tf_major = 4
+            if tf_major >= 5:
+                load_kwargs["dtype"] = torch_dtype
+            else:
+                load_kwargs["torch_dtype"] = torch_dtype
 
         try:
             return transformers.AutoModelForCausalLM.from_pretrained(
@@ -2492,7 +2525,9 @@ class HfPeftTrlProxyRunner:
                 )
                 cpt_trainer.train()
                 model_holder["model"].save_pretrained(str(cpt_ckpt_dir))
-                del cpt_trainer
+                del cpt_trainer, cpt_ds, mixed_cpt_texts, formatted_cpt_docs
+                if "packed_chunks" in locals():
+                    del packed_chunks
                 gc.collect()
                 if torch.cuda.is_available():
                     torch.cuda.empty_cache()
@@ -2580,7 +2615,7 @@ class HfPeftTrlProxyRunner:
                 )
                 sft_trainer.train()
                 model_holder["model"].save_pretrained(str(sft_ckpt_dir))
-                del sft_trainer
+                del sft_trainer, sft_ds, sft_encoded
                 gc.collect()
                 if torch.cuda.is_available():
                     torch.cuda.empty_cache()
@@ -2628,19 +2663,24 @@ class HfPeftTrlProxyRunner:
                 if cached_rlvr is not None:
                     stage_metrics.append(cached_rlvr)
                 else:
-                    if model_holder["model"] is None:
+                    if model_holder["model"] is None or not any(
+                        getattr(p, "requires_grad", False)
+                        for p in model_holder["model"].parameters()
+                    ):
+                        model_holder["model"] = None
+                        gc.collect()
+                        if torch.cuda.is_available():
+                            torch.cuda.empty_cache()
                         base_for_rl = self._load_base_model(
                             transformers, torch, torch_dtype, dev_map
                         )
-                        model_holder["model"] = peft.PeftModel.from_pretrained(
-                            base_for_rl, str(sft_ckpt_dir), is_trainable=True
+                        model_holder["model"] = _prepare_trainable_peft(
+                            peft.PeftModel.from_pretrained(
+                                base_for_rl, str(sft_ckpt_dir), is_trainable=True
+                            )
                         )
-
-                    if not self.config.load_in_4bit and hasattr(model_holder["model"], "merge_and_unload"):
-                        model_holder["model"] = model_holder["model"].merge_and_unload()
-                        attach_new_rl_lora = True
                     else:
-                        attach_new_rl_lora = False
+                        model_holder["model"] = _prepare_trainable_peft(model_holder["model"])
 
                     gc.collect()
                     if torch.cuda.is_available():
@@ -2659,10 +2699,13 @@ class HfPeftTrlProxyRunner:
                         if low_vram_gpu
                         else self.config.grpo_num_generations
                     )
+                    base_rl_max_comp = int(
+                        self.config.grpo_max_completion_length or self.config.max_new_tokens
+                    )
                     effective_rl_max_comp = (
-                        min(self.config.max_new_tokens, 384)
+                        min(base_rl_max_comp, 384)
                         if low_vram_gpu
-                        else self.config.max_new_tokens
+                        else base_rl_max_comp
                     )
                     effective_rl_grad_accum = (
                         max(2, self.config.gradient_accumulation_steps // 2)
@@ -2673,18 +2716,6 @@ class HfPeftTrlProxyRunner:
                         1024, (self.config.max_seq_length - effective_rl_max_comp) * 3
                     )
 
-                    rl_lora_cfg = (
-                        peft.LoraConfig(
-                            r=self.config.lora_r,
-                            lora_alpha=self.config.lora_alpha,
-                            lora_dropout=0.0,
-                            bias="none",
-                            task_type="CAUSAL_LM",
-                            target_modules=["q_proj", "k_proj", "v_proj", "o_proj"],
-                        )
-                        if attach_new_rl_lora
-                        else None
-                    )
                     rl_records: list[dict[str, Any]] = []
                     for idx, r in enumerate(splits.rl_train_rows):
                         coerced_sf = _coerce_scaffold_files(r.get("scaffold_files"))
@@ -2750,6 +2781,10 @@ class HfPeftTrlProxyRunner:
                             grpo_kwargs["vllm_gpu_memory_utilization"] = float(
                                 self.config.grpo_vllm_gpu_memory_utilization
                             )
+                        if "vllm_enable_sleep_mode" in grpo_sig_params:
+                            grpo_kwargs["vllm_enable_sleep_mode"] = True
+                        if "vllm_max_model_length" in grpo_sig_params:
+                            grpo_kwargs["vllm_max_model_length"] = int(self.config.max_seq_length)
 
                     grpo_cfg = trl_mod.GRPOConfig(**grpo_kwargs)
                     grpo_trainer = trl_mod.GRPOTrainer(
@@ -2758,12 +2793,21 @@ class HfPeftTrlProxyRunner:
                         args=grpo_cfg,
                         train_dataset=rl_ds,
                         processing_class=tokenizer,
-                        peft_config=rl_lora_cfg,
+                        peft_config=None,
                     )
                     if use_fp16:
                         self._upcast_trainable_params_for_fp16(grpo_trainer.model, torch)
                     grpo_trainer.train()
                     model_holder["model"] = grpo_trainer.model
+
+                    # Remove any TRL-created `"ref"` PEFT adapter before saving/evaluating `"default"`.
+                    peft_cfgs = getattr(model_holder["model"], "peft_config", None)
+                    if (
+                        isinstance(peft_cfgs, Mapping)
+                        and "ref" in peft_cfgs
+                        and hasattr(model_holder["model"], "delete_adapter")
+                    ):
+                        model_holder["model"].delete_adapter("ref")
                     model_holder["model"].save_pretrained(str(rl_ckpt_dir))
 
                     reward_logs = [
@@ -2771,10 +2815,20 @@ class HfPeftTrlProxyRunner:
                         for entry in getattr(grpo_trainer.state, "log_history", [])
                         if isinstance(entry, Mapping) and "reward" in entry
                     ]
-                    del grpo_trainer
+
+                    # Release colocated TRL vLLM engine VRAM cleanly before eval worker runs.
+                    vllm_gen = getattr(grpo_trainer, "vllm_generation", None)
+                    vllm_llm = getattr(vllm_gen, "llm", None) if vllm_gen is not None else None
+                    if vllm_llm is not None and hasattr(vllm_llm, "sleep"):
+                        try:
+                            vllm_llm.sleep(level=2)
+                        except Exception:
+                            pass
+                    del vllm_llm, vllm_gen, grpo_trainer, rl_ds, rl_records
                     gc.collect()
                     if torch.cuda.is_available():
                         torch.cuda.empty_cache()
+
                     rl_mean = (sum(reward_logs) / len(reward_logs)) if reward_logs else None
                     rl_collapsed = False
                     if len(reward_logs) >= 4:
@@ -2788,63 +2842,26 @@ class HfPeftTrlProxyRunner:
                     rl_ppl = self.compute_conditional_val_ppl(
                         model_holder["model"], tokenizer, val_pairs
                     )
-
-                    can_vllm_rl = bool(
-                        self.config.use_vllm_eval
-                        and not self.config.load_in_4bit
-                        and torch.cuda.is_available()
-                        and importlib.util.find_spec("vllm") is not None
-                        and hasattr(model_holder["model"], "merge_and_unload")
+                    rlvr_metrics = self._eval_stage_with_fast_backend(
+                        stage="plus_rlvr",
+                        checkpoint_id=str(rl_ckpt_dir.name),
+                        val_ppl=rl_ppl,
+                        tasks=active_tasks,
+                        active_pool=active_pool,
+                        out_root=out_root,
+                        model_holder=model_holder,
+                        tokenizer=tokenizer,
+                        torch=torch,
+                        transformers=transformers,
+                        torch_dtype=torch_dtype,
+                        dev_map=dev_map,
+                        use_chat_template=True,
+                        vllm_dtype=vllm_dtype,
+                        vllm_base_model_path=self.config.base_model,
+                        vllm_lora_dir=rl_ckpt_dir,
+                        rl_train_reward_mean=rl_mean,
+                        rl_reward_collapsed=rl_collapsed,
                     )
-                    if can_vllm_rl:
-                        with tempfile.TemporaryDirectory(prefix="mbcorpus_rlvr_merged_") as tmp_merged:
-                            merged_rl = model_holder["model"].merge_and_unload()
-                            merged_rl.save_pretrained(tmp_merged)
-                            tokenizer.save_pretrained(tmp_merged)
-                            del merged_rl
-                            model_holder["model"] = None
-                            gc.collect()
-                            torch.cuda.empty_cache()
-                            rlvr_metrics = self._eval_stage_with_fast_backend(
-                                stage="plus_rlvr",
-                                checkpoint_id=str(rl_ckpt_dir.name),
-                                val_ppl=rl_ppl,
-                                tasks=active_tasks,
-                                active_pool=active_pool,
-                                out_root=out_root,
-                                model_holder=model_holder,
-                                tokenizer=tokenizer,
-                                torch=torch,
-                                transformers=transformers,
-                                torch_dtype=torch_dtype,
-                                dev_map=dev_map,
-                                use_chat_template=True,
-                                vllm_dtype=vllm_dtype,
-                                vllm_base_model_path=tmp_merged,
-                                rl_train_reward_mean=rl_mean,
-                                rl_reward_collapsed=rl_collapsed,
-                            )
-                    else:
-                        rlvr_metrics = self._eval_stage_with_fast_backend(
-                            stage="plus_rlvr",
-                            checkpoint_id=str(rl_ckpt_dir.name),
-                            val_ppl=rl_ppl,
-                            tasks=active_tasks,
-                            active_pool=active_pool,
-                            out_root=out_root,
-                            model_holder=model_holder,
-                            tokenizer=tokenizer,
-                            torch=torch,
-                            transformers=transformers,
-                            torch_dtype=torch_dtype,
-                            dev_map=dev_map,
-                            use_chat_template=True,
-                            vllm_dtype=vllm_dtype,
-                            vllm_base_model_path=self.config.base_model,
-                            vllm_lora_dir=rl_ckpt_dir,
-                            rl_train_reward_mean=rl_mean,
-                            rl_reward_collapsed=rl_collapsed,
-                        )
                     stage_metrics.append(rlvr_metrics)
 
             model_holder["model"] = None
