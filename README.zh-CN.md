@@ -5,7 +5,7 @@
 > 经编译器与 Wasm 沙箱严格验证的 **MoonBit 1.0** 大模型训练语料流水线（**CPT**、**SFT**、可验证 **RLVR**），完全基于官方与社区宽松协议开源 MoonBit 仓库构建。
 
 [![在线评测看板](https://img.shields.io/badge/Dashboard-在线实测看板-2563EB?style=flat&logo=googlechrome&logoColor=white)](https://wehhew.github.io/moonbit-corpus-site/)
-[![Hugging Face 数据集](https://img.shields.io/badge/Hugging_Face-wehhew%2Fmoonbit--corpus-FFD21E?style=flat&logo=huggingface&logoColor=black)](https://huggingface.co/datasets/wehhew/moonbit-corpus)
+[![Hugging Face 数据集（私有预发布）](https://img.shields.io/badge/Hugging_Face-私有预发布-gray?style=flat&logo=huggingface&logoColor=white)](https://huggingface.co/datasets/wehhew/moonbit-corpus)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![MoonBit 1.0](https://img.shields.io/badge/Toolchain-MoonBit_1.0_(moonc_v1.0.0--rc1+)-7B61FF)](https://www.moonbitlang.com/)
 
@@ -73,11 +73,15 @@
 
 ## 3. 快速开始
 
-### 直接从 Hugging Face 加载语料
+### 从 Hugging Face 加载语料*（私有预发布阶段）*
+
+> [!NOTE]
+> `wehhew/moonbit-corpus` 目前处于**私有预发布**阶段（正等待跨模型家族 `Qwen2.5-Coder-7B` 验证与最终发布收尾）。在正式转公开前，匿名访问会返回 HTTP 401；如需访问需使用已授权账号登录（`hf auth login`），也可直接按下方命令在本地完整复现全量 Parquet 语料。
 
 ```python
 from datasets import load_dataset
 
+# 私有预发布阶段需已授权 HF 账号登录；正式公开发布后支持免登录直接加载
 cpt = load_dataset("wehhew/moonbit-corpus", "cpt_permissive", split="train")
 sft = load_dataset("wehhew/moonbit-corpus", "sft_permissive", split="train")
 rl  = load_dataset("wehhew/moonbit-corpus", "rl_verifiable", split="train")

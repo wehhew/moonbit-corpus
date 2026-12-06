@@ -5,7 +5,7 @@
 > Compiler- and Wasm-sandbox-verified **MoonBit 1.0** LLM training corpus (**CPT**, **SFT**, and verifiable **RLVR**), built strictly from official and community permissive open-source MoonBit repositories.
 
 [![Live Dashboard](https://img.shields.io/badge/Dashboard-Live_Benchmarks-2563EB?style=flat&logo=googlechrome&logoColor=white)](https://wehhew.github.io/moonbit-corpus-site/)
-[![Hugging Face Dataset](https://img.shields.io/badge/Hugging_Face-wehhew%2Fmoonbit--corpus-FFD21E?style=flat&logo=huggingface&logoColor=black)](https://huggingface.co/datasets/wehhew/moonbit-corpus)
+[![Hugging Face Dataset (Private Pre-Release)](https://img.shields.io/badge/Hugging_Face-Private_Pre--Release-gray?style=flat&logo=huggingface&logoColor=white)](https://huggingface.co/datasets/wehhew/moonbit-corpus)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![MoonBit 1.0](https://img.shields.io/badge/Toolchain-MoonBit_1.0_(moonc_v1.0.0--rc1+)-7B61FF)](https://www.moonbitlang.com/)
 
@@ -73,11 +73,15 @@ Harvested from `4,106` `mooncakes.io` modules, configured official repos, `moonb
 
 ## 3. Quickstart
 
-### Load the Dataset directly from Hugging Face
+### Load the Dataset from Hugging Face *(Private Pre-Release)*
+
+> [!NOTE]
+> `wehhew/moonbit-corpus` is currently staged as a **private pre-release** while cross-family (`Qwen2.5-Coder-7B`) verification and final release checks are completed. Until public release, anonymous access returns HTTP 401 — either authenticate with an authorized Hugging Face token (`hf auth login`) or reproduce the full Parquet corpus locally using the commands below.
 
 ```python
 from datasets import load_dataset
 
+# Requires authorized HF access during private pre-release (anonymous access enabled upon public release)
 cpt = load_dataset("wehhew/moonbit-corpus", "cpt_permissive", split="train")
 sft = load_dataset("wehhew/moonbit-corpus", "sft_permissive", split="train")
 rl  = load_dataset("wehhew/moonbit-corpus", "rl_verifiable", split="train")
