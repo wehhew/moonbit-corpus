@@ -191,6 +191,7 @@ def _cmd_proxy_eval(args: argparse.Namespace) -> int:
             ),
             max_seq_length=int(getattr(args, "max_seq_length", 2048)),
             max_new_tokens=int(getattr(args, "max_new_tokens", 512)),
+            grpo_max_completion_length=getattr(args, "grpo_max_completion_length", None),
             pack_cpt_sequences=not bool(getattr(args, "no_pack_cpt", False)),
             grpo_num_generations=int(getattr(args, "grpo_num_generations", 4)),
             resume=not bool(getattr(args, "no_resume", False)),
@@ -349,7 +350,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_prx.add_argument("--per-device-train-batch-size", type=int, default=2, help="Per-device train micro-batch size")
     p_prx.add_argument("--gradient-accumulation-steps", type=int, default=4, help="Gradient accumulation steps")
     p_prx.add_argument("--max-seq-length", type=int, default=2048, help="Maximum sequence length for packing/SFT/eval")
-    p_prx.add_argument("--max-new-tokens", type=int, default=512, help="Max generated tokens for eval and RLVR")
+    p_prx.add_argument("--max-new-tokens", type=int, default=512, help="Max generated tokens for holdout eval")
+    p_prx.add_argument("--grpo-max-completion-length", type=int, default=None, help="Optional separate max completion length for GRPO RLVR (defaults to --max-new-tokens)")
     p_prx.add_argument("--grpo-num-generations", type=int, default=4, help="GRPO group size G")
     p_prx.add_argument("--no-bf16", action="store_true", help="Disable BF16 mixed precision")
     p_prx.add_argument("--no-fp16", action="store_true", help="Disable FP16 fallback on non-BF16 GPUs (e.g. Colab T4)")

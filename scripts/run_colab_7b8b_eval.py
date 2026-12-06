@@ -192,7 +192,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--max-eval-tasks", type=int, default=None, help="Override holdout task count (default: 12 for smoke, all 736 for baseline/full)")
     parser.add_argument("--max-seq-length", type=int, default=4096, help="Sequence length for CPT packing, SFT, and vLLM eval")
-    parser.add_argument("--max-new-tokens", type=int, default=512, help="Max generated tokens for holdout eval and GRPO")
+    parser.add_argument("--max-new-tokens", type=int, default=512, help="Max generated tokens for holdout eval")
+    parser.add_argument("--grpo-max-completion-length", type=int, default=1024, help="Max completion tokens for GRPO RLVR on >=20GB GPUs (clamped to 384 on <20GB GPUs)")
     parser.add_argument("--lora-r", type=int, default=32, help="LoRA rank r for 7B/8B training")
     parser.add_argument("--lora-alpha", type=int, default=64, help="LoRA alpha for 7B/8B training")
     parser.add_argument("--learning-rate", type=float, default=1e-4, help="CPT LoRA learning rate (SFT uses 0.5x)")
@@ -211,6 +212,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--use-vllm-grpo", action="store_true", help="Enable TRL GRPOConfig(use_vllm=True)")
     parser.add_argument("--load-in-4bit", action="store_true", help="Enable 4-bit NF4 QLoRA loading (recommended for 12B on 40GB A100)")
     parser.add_argument("--sandbox-pool-size", type=int, default=0, help="Parallel Wasm sandbox workers (0 = auto up to 8)")
+    parser.add_argument("--skip-post-train-decontam", action="store_true", help="Skip post-train full corpus decontam rescan (use only for quick debug runs)")
     parser.add_argument("--no-resume", action="store_true", help="Ignore cached stage metrics/checkpoints")
     parser.add_argument("--seed", type=int, default=42, help="Random seed")
     return parser
@@ -336,6 +338,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             gradient_accumulation_steps=args.gradient_accumulation_steps,
             max_seq_length=args.max_seq_length,
             max_new_tokens=args.max_new_tokens,
+            grpo_max_completion_length=args.grpo_max_completion_length,
             fim_rate=args.fim_rate,
             grpo_num_generations=args.grpo_num_generations,
             gradient_checkpointing=True,
@@ -347,7 +350,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             vllm_enforce_eager=bool(args.vllm_enforce_eager),
             use_vllm_grpo=bool(args.use_vllm_grpo),
             resume=not bool(args.no_resume),
-            skip_post_train_decontam=True,
+            skip_post_train_decontam=bool(args.skip_post_train_decontam),
             sandbox_pool_size=args.sandbox_pool_size,
             seed=args.seed,
         )

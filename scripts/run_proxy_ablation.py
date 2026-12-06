@@ -67,7 +67,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--per-device-train-batch-size", type=int, default=2, help="Per-device train micro-batch size")
     parser.add_argument("--gradient-accumulation-steps", type=int, default=4, help="Gradient accumulation steps")
     parser.add_argument("--max-seq-length", type=int, default=2048, help="Maximum sequence length")
-    parser.add_argument("--max-new-tokens", type=int, default=512, help="Maximum new tokens for eval and RLVR")
+    parser.add_argument("--max-new-tokens", type=int, default=512, help="Maximum new tokens for holdout eval")
+    parser.add_argument("--grpo-max-completion-length", type=int, default=None, help="Optional separate max completion length for GRPO RLVR")
     parser.add_argument("--grpo-num-generations", type=int, default=4, help="GRPO group size G")
     parser.add_argument("--fim-rate", type=float, default=0.5, help="FIM formatting probability during CPT")
     parser.add_argument(
@@ -175,6 +176,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             grpo_vllm_gpu_memory_utilization=args.grpo_vllm_gpu_memory_utilization,
             max_seq_length=args.max_seq_length,
             max_new_tokens=args.max_new_tokens,
+            grpo_max_completion_length=args.grpo_max_completion_length,
             fim_rate=args.fim_rate,
             pack_cpt_sequences=not bool(args.no_pack_cpt),
             replay_ratio=args.replay_ratio,
