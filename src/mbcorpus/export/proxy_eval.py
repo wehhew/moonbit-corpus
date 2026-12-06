@@ -1417,21 +1417,46 @@ class HfPeftTrlProxyRunner:
                 input_tensor = torch.tensor([input_ids], dtype=torch.long, device=device)
                 label_tensor = torch.tensor([labels], dtype=torch.long, device=device)
 
-                outputs = model(input_ids=input_tensor)
-                shift_logits = outputs.logits[:, :-1, :].contiguous()
-                shift_labels = label_tensor[:, 1:].contiguous()
+                # Only materialize/upcast logits for target positions (`shift_labels != -100`)
+                # in 512-token chunks so 7B/8B models with 152k vocabs avoid ~5 GB FP32 spikes.
+                keep_n = min(len(input_ids), len(target_ids) + 1)
+                try:
+                    outputs = model(
+                        input_ids=input_tensor,
+                        use_cache=False,
+                        logits_to_keep=keep_n,
+                    )
+                    logits_tail = outputs.logits
+                    if logits_tail.shape[1] == keep_n:
+                        shift_logits = logits_tail[:, :-1, :]
+                        shift_labels = label_tensor[:, -keep_n + 1 :]
+                    else:
+                        shift_logits = logits_tail[:, :-1, :]
+                        shift_labels = label_tensor[:, 1:]
+                except TypeError:
+                    outputs = model(input_ids=input_tensor, use_cache=False)
+                    shift_logits = outputs.logits[:, :-1, :]
+                    shift_labels = label_tensor[:, 1:]
 
-                valid_count = int((shift_labels != -100).sum().item())
+                valid_mask = shift_labels.reshape(-1) != -100
+                valid_count = int(valid_mask.sum().item())
                 if valid_count <= 0:
+                    del outputs, shift_logits
                     continue
 
-                nll_loss = torch.nn.functional.cross_entropy(
-                    shift_logits.view(-1, shift_logits.size(-1)).float(),
-                    shift_labels.view(-1),
-                    ignore_index=-100,
-                    reduction="sum",
-                )
-                nll_sums.append(max(0.0, float(nll_loss.item())))
+                active_logits = shift_logits.reshape(-1, shift_logits.size(-1))[valid_mask]
+                active_labels = shift_labels.reshape(-1)[valid_mask]
+                chunk_loss_sum = 0.0
+                for c_start in range(0, valid_count, 512):
+                    c_end = c_start + 512
+                    c_loss = torch.nn.functional.cross_entropy(
+                        active_logits[c_start:c_end].float(),
+                        active_labels[c_start:c_end],
+                        reduction="sum",
+                    )
+                    chunk_loss_sum += float(c_loss.item())
+                del outputs, shift_logits, active_logits, active_labels
+                nll_sums.append(max(0.0, chunk_loss_sum))
                 token_counts.append(valid_count)
 
         return compute_perplexity_from_token_nlls(nll_sums, token_counts)
