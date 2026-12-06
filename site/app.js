@@ -896,7 +896,7 @@ function renderAll() {
 
 async function init() {
   try {
-    const resp = await fetch("./data/benchmarks.json", { cache: "no-store" });
+    const resp = await fetch("./metrics/benchmarks.json", { cache: "no-store" });
     if (resp.ok) {
       state.data = await resp.json();
     }

@@ -1,0 +1,393 @@
+{
+  "meta": {
+    "project": "moonbit-corpus",
+    "version": "v1.0",
+    "updated_at": "2026-12-06",
+    "hardware": "NVIDIA L4 24GB (Ada sm_89 · Native BF16 + Liger-Kernel + vLLM)",
+    "holdout_total": 736,
+    "holdout_splits": {
+      "humaneval": 154,
+      "mbpp": 355,
+      "mceval_hard": 227
+    },
+    "hyperparams": {
+      "precision": "Native BF16 + Liger-Kernel (Zero 4-bit quantization loss)",
+      "max_seq_length": 4096,
+      "lora_r": 16,
+      "lora_alpha": 32,
+      "cpt_steps": 120,
+      "cpt_tokens_fed": "3.93M / 47.63M (8.2% of 1 epoch)",
+      "sft_steps": 200,
+      "sft_epoch_fed": "0.44 epoch (1,600 / 3,607 samples)",
+      "rlvr_steps": 24,
+      "rlvr_group_size": 2,
+      "rlvr_max_completion": 768,
+      "eval_max_new_tokens": 512,
+      "eval_decoding": "Greedy @1 (Zero compiler feedback)"
+    }
+  },
+  "corpus": {
+    "total_harvested_modules": 4106,
+    "community_repos_added": 339,
+    "permissive_entered": 3320,
+    "total_cpt_tokens_m": 47.63,
+    "configs": [
+      {
+        "id": "cpt_permissive",
+        "rows": 2037,
+        "metric_label_zh": "47.63M tokens · 849 仓库簇",
+        "metric_label_en": "47.63M tokens · 849 repo clusters",
+        "detail_zh": "767 tier1_verified + 1,270 tier2_migrated；单簇占比上限 1.11% (≤8%)；含 AST 对齐 FIM 区间",
+        "detail_en": "767 tier1_verified + 1,270 tier2_migrated; max single-cluster share 1.11% (≤8%); AST-aligned FIM spans",
+        "license": "Permissive Only",
+        "share_pct": 100
+      },
+      {
+        "id": "sft_permissive",
+        "rows": 3607,
+        "metric_label_zh": "3,607 条指令样本 · 100% 零警告编译",
+        "metric_label_en": "3,607 instruction pairs · 100% --deny-warn",
+        "detail_zh": "3,213 docstring_to_code + 394 compiler_repair；全部通过 moon check --deny-warn 校验",
+        "detail_en": "3,213 docstring_to_code + 394 compiler_repair; 100% verified under moon check --deny-warn",
+        "license": "Permissive Only (0% ShareAlike)",
+        "share_pct": 72
+      },
+      {
+        "id": "rl_verifiable",
+        "rows": 275,
+        "metric_label_zh": "252 train + 23 val · 64 独占簇",
+        "metric_label_en": "252 train + 23 val · 64 exclusive clusters",
+        "detail_zh": "零权限 Wasm 沙箱验证；正/负双探针校验 (ref_score=1.0, cheat_score=0.0)",
+        "detail_en": "Zero-privilege Wasm sandbox; positive/negative probe verified (ref_score=1.0, cheat_score=0.0)",
+        "license": "Permissive (RL-Exclusive)",
+        "share_pct": 34
+      },
+      {
+        "id": "cpt_docs_cc_by_sa",
+        "rows": 23,
+        "metric_label_zh": "23 篇官方文档 · 物理隔离",
+        "metric_label_en": "23 official docs · physically isolated",
+        "detail_zh": "经 git log --follow 与 git blame 逐行版权溯源的 moonbit-docs 1.0 官方文档，独立封装不混入宽容许可分片",
+        "detail_en": "Line-level git blame provenance-verified official moonbit-docs, isolated from permissive configs",
+        "license": "CC-BY-SA-4.0 (Isolated)",
+        "share_pct": 16
+      }
+    ],
+    "qa_gates": [
+      {
+        "key": "holdout_leaks",
+        "value": "0 / 736",
+        "label_zh": "保留评测集泄露数",
+        "label_en": "Holdout Benchmark Leaks",
+        "passed": true
+      },
+      {
+        "key": "exact_dupes",
+        "value": "0",
+        "label_zh": "跨文件 SHA-256 精确重复",
+        "label_en": "Exact SHA-256 Duplicates",
+        "passed": true
+      },
+      {
+        "key": "cluster_overlap",
+        "value": "∅ (0)",
+        "label_zh": "(CPT ∪ SFT) ∩ RL 簇重叠",
+        "label_en": "(CPT ∪ SFT) ∩ RL Cluster Overlap",
+        "passed": true
+      },
+      {
+        "key": "max_cluster_share",
+        "value": "1.11%",
+        "label_zh": "单仓库簇最高 Token 占比 (阈值 ≤8%)",
+        "label_en": "Max Single-Cluster Share (Cap ≤8%)",
+        "passed": true
+      },
+      {
+        "key": "reward_seam",
+        "value": "1.0 / 0.0",
+        "label_zh": "RLVR 奖励探针 (真解=1.0 / 作弊桩=0.0)",
+        "label_en": "RLVR Seam Check (Ref=1.0 / Cheat=0.0)",
+        "passed": true
+      },
+      {
+        "key": "static_qa",
+        "value": "PASS",
+        "label_zh": "五层静态门禁 Violations = []",
+        "label_en": "5-Layer Static QA Violations = []",
+        "passed": true
+      }
+    ]
+  },
+  "models": [
+    {
+      "id": "seed-coder-8b",
+      "name": "ByteDance-Seed/Seed-Coder-8B-Base",
+      "short_name": "Seed-Coder-8B",
+      "family": "Seed-Coder",
+      "params": "8B",
+      "tasks": 736,
+      "status": "running",
+      "status_note_zh": "阶段 4 +RLVR (GRPO) 正在 Colab L4 上运行中",
+      "status_note_en": "Stage 4 +RLVR (GRPO) currently running on Colab L4",
+      "accent": "#4285F4",
+      "stages": [
+        {
+          "stage": "baseline",
+          "label": "Baseline",
+          "status": "done",
+          "val_ppl": 1.347,
+          "compile_at_1": 5.71,
+          "strict_compile_at_1": 4.35,
+          "pass_at_1": 3.26,
+          "solved": 24,
+          "compiled": 42,
+          "strict_compiled": 32,
+          "by_benchmark": {
+            "humaneval": { "pass_at_1": 6.49, "compile_at_1": null, "strict_compile_at_1": null },
+            "mbpp": { "pass_at_1": 2.82, "compile_at_1": null, "strict_compile_at_1": null },
+            "mceval_hard": { "pass_at_1": 1.76, "compile_at_1": null, "strict_compile_at_1": null }
+          }
+        },
+        {
+          "stage": "plus_cpt",
+          "label": "+CPT",
+          "status": "done",
+          "note_zh": "120 steps · 3.93M tok (8.2% epoch)",
+          "note_en": "120 steps · 3.93M tok (8.2% epoch)",
+          "val_ppl": 1.278,
+          "compile_at_1": 6.52,
+          "strict_compile_at_1": 1.09,
+          "pass_at_1": 4.35,
+          "solved": 32,
+          "compiled": 48,
+          "strict_compiled": 8,
+          "by_benchmark": null
+        },
+        {
+          "stage": "plus_sft",
+          "label": "+SFT",
+          "status": "done",
+          "note_zh": "200 steps · 0.44 epoch",
+          "note_en": "200 steps · 0.44 epoch",
+          "val_ppl": 1.279,
+          "compile_at_1": 63.04,
+          "strict_compile_at_1": 60.19,
+          "pass_at_1": 39.95,
+          "solved": 294,
+          "compiled": 464,
+          "strict_compiled": 443,
+          "by_benchmark": {
+            "humaneval": { "pass_at_1": 46.75, "compile_at_1": 68.18, "strict_compile_at_1": 66.23 },
+            "mbpp": { "pass_at_1": 52.68, "compile_at_1": 74.65, "strict_compile_at_1": 73.24 },
+            "mceval_hard": { "pass_at_1": 15.42, "compile_at_1": 41.41, "strict_compile_at_1": 35.68 }
+          }
+        },
+        {
+          "stage": "plus_rlvr",
+          "label": "+RLVR",
+          "status": "running",
+          "note_zh": "GRPO 24 steps 运行中 · 结果待写入",
+          "note_en": "GRPO 24 steps running · Pending",
+          "val_ppl": null,
+          "compile_at_1": null,
+          "strict_compile_at_1": null,
+          "pass_at_1": null,
+          "solved": null,
+          "compiled": null,
+          "strict_compiled": null,
+          "by_benchmark": null
+        }
+      ]
+    },
+    {
+      "id": "qwen25-coder-7b",
+      "name": "Qwen/Qwen2.5-Coder-7B",
+      "short_name": "Qwen2.5-Coder-7B",
+      "family": "Qwen2.5-Coder",
+      "params": "7B",
+      "tasks": 736,
+      "status": "queued",
+      "status_note_zh": "Baseline 736 题已完成；阶段 2–4 排队中（Seed-Coder 完成后自动接续）",
+      "status_note_en": "736-task Baseline complete; Stages 2–4 queued right after Seed-Coder",
+      "accent": "#9B72CB",
+      "stages": [
+        {
+          "stage": "baseline",
+          "label": "Baseline",
+          "status": "done",
+          "val_ppl": 1.372,
+          "compile_at_1": 4.21,
+          "strict_compile_at_1": 2.85,
+          "pass_at_1": 2.17,
+          "solved": 16,
+          "compiled": 31,
+          "strict_compiled": 21,
+          "by_benchmark": {
+            "humaneval": { "pass_at_1": 4.55, "compile_at_1": null, "strict_compile_at_1": null },
+            "mbpp": { "pass_at_1": 1.69, "compile_at_1": null, "strict_compile_at_1": null },
+            "mceval_hard": { "pass_at_1": 1.32, "compile_at_1": null, "strict_compile_at_1": null }
+          }
+        },
+        {
+          "stage": "plus_cpt",
+          "label": "+CPT",
+          "status": "pending",
+          "note_zh": "待运行 · 120 steps (同配超参)",
+          "note_en": "Queued · 120 steps (matched hyperparams)",
+          "val_ppl": null,
+          "compile_at_1": null,
+          "strict_compile_at_1": null,
+          "pass_at_1": null,
+          "solved": null,
+          "compiled": null,
+          "strict_compiled": null,
+          "by_benchmark": null
+        },
+        {
+          "stage": "plus_sft",
+          "label": "+SFT",
+          "status": "pending",
+          "note_zh": "待运行 · 200 steps (同配超参)",
+          "note_en": "Queued · 200 steps (matched hyperparams)",
+          "val_ppl": null,
+          "compile_at_1": null,
+          "strict_compile_at_1": null,
+          "pass_at_1": null,
+          "solved": null,
+          "compiled": null,
+          "strict_compiled": null,
+          "by_benchmark": null
+        },
+        {
+          "stage": "plus_rlvr",
+          "label": "+RLVR",
+          "status": "pending",
+          "note_zh": "待运行 · GRPO 24 steps (同配超参)",
+          "note_en": "Queued · GRPO 24 steps (matched hyperparams)",
+          "val_ppl": null,
+          "compile_at_1": null,
+          "strict_compile_at_1": null,
+          "pass_at_1": null,
+          "solved": null,
+          "compiled": null,
+          "strict_compiled": null,
+          "by_benchmark": null
+        }
+      ]
+    },
+    {
+      "id": "pilot-qwen-1.5b",
+      "name": "Qwen/Qwen2.5-Coder-1.5B (Pilot · T4)",
+      "short_name": "Pilot 1.5B",
+      "family": "Pilot Validation",
+      "params": "1.5B",
+      "tasks": 36,
+      "status": "done",
+      "status_note_zh": "1.2% 小样本先导验证（52 CPT + 50 SFT + 12 RLVR），五层 QA 门禁 5/5 全绿",
+      "status_note_en": "1.2% pilot validation (52 CPT + 50 SFT + 12 RLVR), 5/5 Layer-5 QA gates passed",
+      "accent": "#D96570",
+      "stages": [
+        {
+          "stage": "baseline",
+          "label": "Baseline",
+          "status": "done",
+          "val_ppl": 1.78,
+          "compile_at_1": 0.0,
+          "strict_compile_at_1": 0.0,
+          "pass_at_1": 0.0,
+          "solved": 0,
+          "compiled": 0,
+          "strict_compiled": 0,
+          "by_benchmark": {
+            "humaneval": { "pass_at_1": 0.0 },
+            "mbpp": { "pass_at_1": 0.0 }
+          }
+        },
+        {
+          "stage": "plus_cpt",
+          "label": "+CPT",
+          "status": "done",
+          "note_zh": "60 steps (997k tok)",
+          "note_en": "60 steps (997k tok)",
+          "val_ppl": 1.75,
+          "compile_at_1": 22.22,
+          "strict_compile_at_1": 0.0,
+          "pass_at_1": 0.0,
+          "solved": 0,
+          "compiled": 8,
+          "strict_compiled": 0,
+          "by_benchmark": {
+            "humaneval": { "pass_at_1": 0.0 },
+            "mbpp": { "pass_at_1": 0.0 }
+          }
+        },
+        {
+          "stage": "plus_sft",
+          "label": "+SFT",
+          "status": "done",
+          "note_zh": "60 steps",
+          "note_en": "60 steps",
+          "val_ppl": 2.30,
+          "compile_at_1": 38.89,
+          "strict_compile_at_1": 36.11,
+          "pass_at_1": 22.22,
+          "solved": 8,
+          "compiled": 14,
+          "strict_compiled": 13,
+          "by_benchmark": {
+            "humaneval": { "pass_at_1": 25.0 },
+            "mbpp": { "pass_at_1": 35.29 }
+          }
+        },
+        {
+          "stage": "plus_rlvr",
+          "label": "+RLVR",
+          "status": "done",
+          "note_zh": "15 steps GRPO",
+          "note_en": "15 steps GRPO",
+          "val_ppl": 2.30,
+          "compile_at_1": 36.11,
+          "strict_compile_at_1": 33.33,
+          "pass_at_1": 22.22,
+          "solved": 8,
+          "compiled": 13,
+          "strict_compiled": 12,
+          "by_benchmark": {
+            "humaneval": { "pass_at_1": 25.0 },
+            "mbpp": { "pass_at_1": 35.29 }
+          }
+        }
+      ]
+    }
+  ],
+  "external_references": [
+    {
+      "label_zh": "前沿通用大模型裸跑 (IEEE TSE 论文均值)",
+      "label_en": "Frontier LLMs Zero-Shot (IEEE TSE Paper)",
+      "model_tag": "Zero-Shot",
+      "mceval_hard": 1.0,
+      "kind": "ref"
+    },
+    {
+      "label_zh": "Seed-Coder-8B Baseline (本实验裸跑)",
+      "label_en": "Seed-Coder-8B Baseline (This Study)",
+      "model_tag": "8B Base",
+      "mceval_hard": 1.76,
+      "kind": "baseline"
+    },
+    {
+      "label_zh": "Seed-Coder-8B +CPT +SFT (本实验 · 8.2% CPT + 0.44 轮 SFT)",
+      "label_en": "Seed-Coder-8B +CPT +SFT (Ours · Partial Epoch LoRA r=16)",
+      "model_tag": "8B LoRA",
+      "mceval_hard": 15.42,
+      "kind": "ours"
+    },
+    {
+      "label_zh": "Qwen2.5-Coder-32B + MoonBit CPT (IEEE TSE 官方论文)",
+      "label_en": "Qwen2.5-Coder-32B + MoonBit CPT (IEEE TSE Official)",
+      "model_tag": "32B (4×)",
+      "mceval_hard": 25.86,
+      "kind": "ref_strong"
+    }
+  ]
+}
