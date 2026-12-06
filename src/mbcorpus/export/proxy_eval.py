@@ -2402,10 +2402,20 @@ class HfPeftTrlProxyRunner:
                 self._upcast_trainable_params_for_fp16(peft_model, torch)
             if self.config.gradient_checkpointing:
                 if hasattr(peft_model, "gradient_checkpointing_enable"):
-                    peft_model.gradient_checkpointing_enable()
+                    try:
+                        peft_model.gradient_checkpointing_enable(
+                            gradient_checkpointing_kwargs={"use_reentrant": False}
+                        )
+                    except TypeError:
+                        peft_model.gradient_checkpointing_enable()
                 if hasattr(peft_model, "enable_input_require_grads"):
                     peft_model.enable_input_require_grads()
             return peft_model
+
+        has_liger = bool(
+            torch.cuda.is_available() and importlib.util.find_spec("liger_kernel") is not None
+        )
+        ta_sig_params = inspect.signature(transformers.TrainingArguments.__init__).parameters
 
         def _run_with_pool(active_pool: SnippetSandboxPool) -> ProxyAblationVerdict:
             stage_metrics: list[StageProxyMetrics] = []
@@ -2526,22 +2536,27 @@ class HfPeftTrlProxyRunner:
                         _tok_cpt, batched=True, remove_columns=["text"]
                     )
 
-                cpt_args = transformers.TrainingArguments(
-                    output_dir=str(cpt_ckpt_dir),
-                    max_steps=self.config.cpt_max_steps,
-                    per_device_train_batch_size=self.config.per_device_train_batch_size,
-                    gradient_accumulation_steps=self.config.gradient_accumulation_steps,
-                    learning_rate=self.config.learning_rate,
-                    lr_scheduler_type=self.config.lr_scheduler_type,
-                    warmup_steps=self._compute_warmup_steps(self.config.cpt_max_steps),
-                    bf16=use_bf16,
-                    fp16=use_fp16,
-                    gradient_checkpointing=self.config.gradient_checkpointing,
-                    logging_steps=10,
-                    save_strategy="no",
-                    report_to=[],
-                    seed=self.config.seed,
-                )
+                cpt_args_kwargs: dict[str, Any] = {
+                    "output_dir": str(cpt_ckpt_dir),
+                    "max_steps": self.config.cpt_max_steps,
+                    "per_device_train_batch_size": self.config.per_device_train_batch_size,
+                    "gradient_accumulation_steps": self.config.gradient_accumulation_steps,
+                    "learning_rate": self.config.learning_rate,
+                    "lr_scheduler_type": self.config.lr_scheduler_type,
+                    "warmup_steps": self._compute_warmup_steps(self.config.cpt_max_steps),
+                    "bf16": use_bf16,
+                    "fp16": use_fp16,
+                    "gradient_checkpointing": self.config.gradient_checkpointing,
+                    "logging_steps": 10,
+                    "save_strategy": "no",
+                    "report_to": [],
+                    "seed": self.config.seed,
+                }
+                if self.config.gradient_checkpointing and "gradient_checkpointing_kwargs" in ta_sig_params:
+                    cpt_args_kwargs["gradient_checkpointing_kwargs"] = {"use_reentrant": False}
+                if has_liger and "use_liger_kernel" in ta_sig_params:
+                    cpt_args_kwargs["use_liger_kernel"] = True
+                cpt_args = transformers.TrainingArguments(**cpt_args_kwargs)
                 cpt_trainer = transformers.Trainer(
                     model=model_holder["model"],
                     args=cpt_args,
@@ -2616,22 +2631,27 @@ class HfPeftTrlProxyRunner:
                     for ex in sft_examples
                 ]
                 sft_ds = datasets_mod.Dataset.from_list(sft_encoded)
-                sft_args = transformers.TrainingArguments(
-                    output_dir=str(sft_ckpt_dir),
-                    max_steps=self.config.sft_max_steps,
-                    per_device_train_batch_size=self.config.per_device_train_batch_size,
-                    gradient_accumulation_steps=self.config.gradient_accumulation_steps,
-                    learning_rate=self.config.learning_rate * 0.5,
-                    lr_scheduler_type=self.config.lr_scheduler_type,
-                    warmup_steps=self._compute_warmup_steps(self.config.sft_max_steps),
-                    bf16=use_bf16,
-                    fp16=use_fp16,
-                    gradient_checkpointing=self.config.gradient_checkpointing,
-                    logging_steps=10,
-                    save_strategy="no",
-                    report_to=[],
-                    seed=self.config.seed,
-                )
+                sft_args_kwargs: dict[str, Any] = {
+                    "output_dir": str(sft_ckpt_dir),
+                    "max_steps": self.config.sft_max_steps,
+                    "per_device_train_batch_size": self.config.per_device_train_batch_size,
+                    "gradient_accumulation_steps": self.config.gradient_accumulation_steps,
+                    "learning_rate": self.config.learning_rate * 0.5,
+                    "lr_scheduler_type": self.config.lr_scheduler_type,
+                    "warmup_steps": self._compute_warmup_steps(self.config.sft_max_steps),
+                    "bf16": use_bf16,
+                    "fp16": use_fp16,
+                    "gradient_checkpointing": self.config.gradient_checkpointing,
+                    "logging_steps": 10,
+                    "save_strategy": "no",
+                    "report_to": [],
+                    "seed": self.config.seed,
+                }
+                if self.config.gradient_checkpointing and "gradient_checkpointing_kwargs" in ta_sig_params:
+                    sft_args_kwargs["gradient_checkpointing_kwargs"] = {"use_reentrant": False}
+                if has_liger and "use_liger_kernel" in ta_sig_params:
+                    sft_args_kwargs["use_liger_kernel"] = True
+                sft_args = transformers.TrainingArguments(**sft_args_kwargs)
                 sft_trainer = transformers.Trainer(
                     model=model_holder["model"],
                     args=sft_args,
@@ -2793,6 +2813,10 @@ class HfPeftTrlProxyRunner:
                         "seed": self.config.seed,
                     }
                     grpo_sig_params = inspect.signature(trl_mod.GRPOConfig.__init__).parameters
+                    if self.config.gradient_checkpointing and "gradient_checkpointing_kwargs" in grpo_sig_params:
+                        grpo_kwargs["gradient_checkpointing_kwargs"] = {"use_reentrant": False}
+                    if has_liger and "use_liger_kernel" in grpo_sig_params:
+                        grpo_kwargs["use_liger_kernel"] = True
                     if (
                         self.config.use_vllm_grpo
                         and torch.cuda.is_available()
