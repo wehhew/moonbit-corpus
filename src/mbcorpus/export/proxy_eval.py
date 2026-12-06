@@ -1392,6 +1392,15 @@ class HfPeftTrlProxyRunner:
 
         max_val_prompt_chars = max(2048, int(self.config.max_seq_length) * 4)
         with self._inference_mode_with_merged_adapter(model), torch.no_grad():
+            inner = model.get_base_model() if hasattr(model, "get_base_model") else model
+            backbone = getattr(inner, "model", None)
+            lm_head = (
+                inner.get_output_embeddings()
+                if hasattr(inner, "get_output_embeddings")
+                else getattr(inner, "lm_head", None)
+            )
+            use_chunked_head = backbone is not None and lm_head is not None
+
             for prompt_text, target_code in val_pairs:
                 bounded_prompt = self._bound_rl_prompt_scaffold_preview(
                     prompt_text, max_prompt_chars=max_val_prompt_chars
@@ -1417,45 +1426,59 @@ class HfPeftTrlProxyRunner:
                 input_tensor = torch.tensor([input_ids], dtype=torch.long, device=device)
                 label_tensor = torch.tensor([labels], dtype=torch.long, device=device)
 
-                # Only materialize/upcast logits for target positions (`shift_labels != -100`)
-                # in 512-token chunks so 7B/8B models with 152k vocabs avoid ~5 GB FP32 spikes.
-                keep_n = min(len(input_ids), len(target_ids) + 1)
-                try:
-                    outputs = model(
-                        input_ids=input_tensor,
-                        use_cache=False,
-                        logits_to_keep=keep_n,
+                # Project only target positions (`shift_labels != -100`) through `lm_head` in
+                # 512-token chunks, bypassing `accelerate`'s `ConvertOutputsToFp32` and avoiding
+                # ~2.3-5.0 GB full-sequence FP32 logits spikes on 7B/8B models with 152k vocabs.
+                if use_chunked_head:
+                    bb_out = backbone(input_ids=input_tensor, use_cache=False)
+                    hidden = (
+                        bb_out.last_hidden_state
+                        if hasattr(bb_out, "last_hidden_state")
+                        else bb_out[0]
                     )
-                    logits_tail = outputs.logits
-                    if logits_tail.shape[1] == keep_n:
-                        shift_logits = logits_tail[:, :-1, :]
-                        shift_labels = label_tensor[:, -keep_n + 1 :]
-                    else:
-                        shift_logits = logits_tail[:, :-1, :]
-                        shift_labels = label_tensor[:, 1:]
-                except TypeError:
+                    shift_h = hidden[:, :-1, :].reshape(-1, hidden.size(-1))
+                    shift_labels = label_tensor[:, 1:].reshape(-1)
+                    valid_mask = shift_labels != -100
+                    valid_count = int(valid_mask.sum().item())
+                    if valid_count <= 0:
+                        del bb_out, hidden, shift_h
+                        continue
+                    active_h = shift_h[valid_mask]
+                    active_labels = shift_labels[valid_mask]
+                    chunk_loss_sum = 0.0
+                    for c_start in range(0, valid_count, 512):
+                        c_end = c_start + 512
+                        c_logits = lm_head(active_h[c_start:c_end]).float()
+                        c_loss = torch.nn.functional.cross_entropy(
+                            c_logits,
+                            active_labels[c_start:c_end],
+                            reduction="sum",
+                        )
+                        chunk_loss_sum += float(c_loss.item())
+                        del c_logits, c_loss
+                    del bb_out, hidden, shift_h, active_h, active_labels
+                else:
                     outputs = model(input_ids=input_tensor, use_cache=False)
                     shift_logits = outputs.logits[:, :-1, :]
                     shift_labels = label_tensor[:, 1:]
+                    valid_mask = shift_labels.reshape(-1) != -100
+                    valid_count = int(valid_mask.sum().item())
+                    if valid_count <= 0:
+                        del outputs, shift_logits
+                        continue
+                    active_logits = shift_logits.reshape(-1, shift_logits.size(-1))[valid_mask]
+                    active_labels = shift_labels.reshape(-1)[valid_mask]
+                    chunk_loss_sum = 0.0
+                    for c_start in range(0, valid_count, 512):
+                        c_end = c_start + 512
+                        c_loss = torch.nn.functional.cross_entropy(
+                            active_logits[c_start:c_end].float(),
+                            active_labels[c_start:c_end],
+                            reduction="sum",
+                        )
+                        chunk_loss_sum += float(c_loss.item())
+                    del outputs, shift_logits, active_logits, active_labels
 
-                valid_mask = shift_labels.reshape(-1) != -100
-                valid_count = int(valid_mask.sum().item())
-                if valid_count <= 0:
-                    del outputs, shift_logits
-                    continue
-
-                active_logits = shift_logits.reshape(-1, shift_logits.size(-1))[valid_mask]
-                active_labels = shift_labels.reshape(-1)[valid_mask]
-                chunk_loss_sum = 0.0
-                for c_start in range(0, valid_count, 512):
-                    c_end = c_start + 512
-                    c_loss = torch.nn.functional.cross_entropy(
-                        active_logits[c_start:c_end].float(),
-                        active_labels[c_start:c_end],
-                        reduction="sum",
-                    )
-                    chunk_loss_sum += float(c_loss.item())
-                del outputs, shift_logits, active_logits, active_labels
                 nll_sums.append(max(0.0, chunk_loss_sum))
                 token_counts.append(valid_count)
 
@@ -2464,113 +2487,122 @@ class HfPeftTrlProxyRunner:
             if cached_cpt is not None:
                 stage_metrics.append(cached_cpt)
             else:
-                rng = random.Random(self.config.seed)
-                max_win_bytes = max(2048, int(self.config.max_seq_length) * 3)
-                formatted_cpt_docs: list[str] = []
-                for row in splits.cpt_rows:
-                    raw_text = str(row["text"])
-                    raw_spans = _to_list(row["fim_spans"] if row.get("fim_spans") is not None else [])
-                    if self.config.pack_cpt_sequences:
-                        doc_windows = slice_cpt_document_windows(
-                            raw_text, raw_spans, max_window_bytes=max_win_bytes
-                        )
-                    else:
-                        doc_windows = [(raw_text, raw_spans)]
-                    for win_text, win_spans in doc_windows:
-                        formatted_cpt_docs.append(
-                            format_cpt_fim_example(
-                                win_text,
-                                win_spans,
-                                fim_rate=effective_fim_rate,
-                                prefix_token=fim_prefix_tok,
-                                suffix_token=fim_suffix_tok,
-                                middle_token=fim_middle_tok,
-                                rng=rng,
-                            )
-                        )
-                mixed_cpt_texts = mix_cpt_with_replay(
-                    formatted_cpt_docs,
-                    replay_texts,
-                    replay_ratio=self.config.replay_ratio,
-                    seed=self.config.seed,
-                )
-
-                lora_cfg = peft.LoraConfig(
-                    r=self.config.lora_r,
-                    lora_alpha=self.config.lora_alpha,
-                    lora_dropout=self.config.lora_dropout,
-                    bias="none",
-                    task_type="CAUSAL_LM",
-                    target_modules=[
-                        "q_proj",
-                        "k_proj",
-                        "v_proj",
-                        "o_proj",
-                        "gate_proj",
-                        "up_proj",
-                        "down_proj",
-                    ],
-                )
-                model_holder["model"] = _prepare_trainable_peft(
-                    peft.get_peft_model(_ensure_base_loaded(), lora_cfg)
-                )
-
-                if self.config.pack_cpt_sequences:
-                    packed_chunks = pack_cpt_token_chunks(
-                        mixed_cpt_texts,
-                        tokenizer,
-                        max_seq_length=self.config.max_seq_length,
+                if self.config.resume and (cpt_ckpt_dir / "adapter_config.json").is_file():
+                    print(
+                        f"[proxy_eval] Resuming existing CPT adapter at {cpt_ckpt_dir} (skipping re-training).",
+                        file=sys.stderr,
                     )
-                    cpt_ds = datasets_mod.Dataset.from_list(packed_chunks)
+                    model_holder["model"] = peft.PeftModel.from_pretrained(
+                        _ensure_base_loaded(), str(cpt_ckpt_dir), is_trainable=False
+                    )
                 else:
-                    def _tok_cpt(batch: Mapping[str, Sequence[str]]) -> dict[str, Any]:
-                        enc = tokenizer(
-                            list(batch["text"]),
-                            truncation=True,
-                            max_length=self.config.max_seq_length,
-                        )
-                        enc["labels"] = [list(ids) for ids in enc["input_ids"]]
-                        return dict(enc)
-
-                    cpt_ds = datasets_mod.Dataset.from_dict({"text": mixed_cpt_texts}).map(
-                        _tok_cpt, batched=True, remove_columns=["text"]
+                    rng = random.Random(self.config.seed)
+                    max_win_bytes = max(2048, int(self.config.max_seq_length) * 3)
+                    formatted_cpt_docs: list[str] = []
+                    for row in splits.cpt_rows:
+                        raw_text = str(row["text"])
+                        raw_spans = _to_list(row["fim_spans"] if row.get("fim_spans") is not None else [])
+                        if self.config.pack_cpt_sequences:
+                            doc_windows = slice_cpt_document_windows(
+                                raw_text, raw_spans, max_window_bytes=max_win_bytes
+                            )
+                        else:
+                            doc_windows = [(raw_text, raw_spans)]
+                        for win_text, win_spans in doc_windows:
+                            formatted_cpt_docs.append(
+                                format_cpt_fim_example(
+                                    win_text,
+                                    win_spans,
+                                    fim_rate=effective_fim_rate,
+                                    prefix_token=fim_prefix_tok,
+                                    suffix_token=fim_suffix_tok,
+                                    middle_token=fim_middle_tok,
+                                    rng=rng,
+                                )
+                            )
+                    mixed_cpt_texts = mix_cpt_with_replay(
+                        formatted_cpt_docs,
+                        replay_texts,
+                        replay_ratio=self.config.replay_ratio,
+                        seed=self.config.seed,
                     )
 
-                cpt_args_kwargs: dict[str, Any] = {
-                    "output_dir": str(cpt_ckpt_dir),
-                    "max_steps": self.config.cpt_max_steps,
-                    "per_device_train_batch_size": self.config.per_device_train_batch_size,
-                    "gradient_accumulation_steps": self.config.gradient_accumulation_steps,
-                    "learning_rate": self.config.learning_rate,
-                    "lr_scheduler_type": self.config.lr_scheduler_type,
-                    "warmup_steps": self._compute_warmup_steps(self.config.cpt_max_steps),
-                    "bf16": use_bf16,
-                    "fp16": use_fp16,
-                    "gradient_checkpointing": self.config.gradient_checkpointing,
-                    "logging_steps": 10,
-                    "save_strategy": "no",
-                    "report_to": [],
-                    "seed": self.config.seed,
-                }
-                if self.config.gradient_checkpointing and "gradient_checkpointing_kwargs" in ta_sig_params:
-                    cpt_args_kwargs["gradient_checkpointing_kwargs"] = {"use_reentrant": False}
-                if has_liger and "use_liger_kernel" in ta_sig_params:
-                    cpt_args_kwargs["use_liger_kernel"] = True
-                cpt_args = transformers.TrainingArguments(**cpt_args_kwargs)
-                cpt_trainer = transformers.Trainer(
-                    model=model_holder["model"],
-                    args=cpt_args,
-                    train_dataset=cpt_ds,
-                    data_collator=cpt_collator,
-                )
-                cpt_trainer.train()
-                model_holder["model"].save_pretrained(str(cpt_ckpt_dir))
-                del cpt_trainer, cpt_ds, mixed_cpt_texts, formatted_cpt_docs
-                if "packed_chunks" in locals():
-                    del packed_chunks
-                gc.collect()
-                if torch.cuda.is_available():
-                    torch.cuda.empty_cache()
+                    lora_cfg = peft.LoraConfig(
+                        r=self.config.lora_r,
+                        lora_alpha=self.config.lora_alpha,
+                        lora_dropout=self.config.lora_dropout,
+                        bias="none",
+                        task_type="CAUSAL_LM",
+                        target_modules=[
+                            "q_proj",
+                            "k_proj",
+                            "v_proj",
+                            "o_proj",
+                            "gate_proj",
+                            "up_proj",
+                            "down_proj",
+                        ],
+                    )
+                    model_holder["model"] = _prepare_trainable_peft(
+                        peft.get_peft_model(_ensure_base_loaded(), lora_cfg)
+                    )
+
+                    if self.config.pack_cpt_sequences:
+                        packed_chunks = pack_cpt_token_chunks(
+                            mixed_cpt_texts,
+                            tokenizer,
+                            max_seq_length=self.config.max_seq_length,
+                        )
+                        cpt_ds = datasets_mod.Dataset.from_list(packed_chunks)
+                    else:
+                        def _tok_cpt(batch: Mapping[str, Sequence[str]]) -> dict[str, Any]:
+                            enc = tokenizer(
+                                list(batch["text"]),
+                                truncation=True,
+                                max_length=self.config.max_seq_length,
+                            )
+                            enc["labels"] = [list(ids) for ids in enc["input_ids"]]
+                            return dict(enc)
+
+                        cpt_ds = datasets_mod.Dataset.from_dict({"text": mixed_cpt_texts}).map(
+                            _tok_cpt, batched=True, remove_columns=["text"]
+                        )
+
+                    cpt_args_kwargs: dict[str, Any] = {
+                        "output_dir": str(cpt_ckpt_dir),
+                        "max_steps": self.config.cpt_max_steps,
+                        "per_device_train_batch_size": self.config.per_device_train_batch_size,
+                        "gradient_accumulation_steps": self.config.gradient_accumulation_steps,
+                        "learning_rate": self.config.learning_rate,
+                        "lr_scheduler_type": self.config.lr_scheduler_type,
+                        "warmup_steps": self._compute_warmup_steps(self.config.cpt_max_steps),
+                        "bf16": use_bf16,
+                        "fp16": use_fp16,
+                        "gradient_checkpointing": self.config.gradient_checkpointing,
+                        "logging_steps": 10,
+                        "save_strategy": "no",
+                        "report_to": [],
+                        "seed": self.config.seed,
+                    }
+                    if self.config.gradient_checkpointing and "gradient_checkpointing_kwargs" in ta_sig_params:
+                        cpt_args_kwargs["gradient_checkpointing_kwargs"] = {"use_reentrant": False}
+                    if has_liger and "use_liger_kernel" in ta_sig_params:
+                        cpt_args_kwargs["use_liger_kernel"] = True
+                    cpt_args = transformers.TrainingArguments(**cpt_args_kwargs)
+                    cpt_trainer = transformers.Trainer(
+                        model=model_holder["model"],
+                        args=cpt_args,
+                        train_dataset=cpt_ds,
+                        data_collator=cpt_collator,
+                    )
+                    cpt_trainer.train()
+                    model_holder["model"].save_pretrained(str(cpt_ckpt_dir))
+                    del cpt_trainer, cpt_ds, mixed_cpt_texts, formatted_cpt_docs
+                    if "packed_chunks" in locals():
+                        del packed_chunks
+                    gc.collect()
+                    if torch.cuda.is_available():
+                        torch.cuda.empty_cache()
 
                 cpt_ppl = self.compute_conditional_val_ppl(
                     model_holder["model"], tokenizer, val_pairs
@@ -2607,63 +2639,72 @@ class HfPeftTrlProxyRunner:
             if cached_sft is not None:
                 stage_metrics.append(cached_sft)
             else:
-                if model_holder["model"] is None or not any(
-                    getattr(p, "requires_grad", False) for p in model_holder["model"].parameters()
-                ):
-                    model_holder["model"] = None
+                if self.config.resume and (sft_ckpt_dir / "adapter_config.json").is_file():
+                    print(
+                        f"[proxy_eval] Resuming existing SFT adapter at {sft_ckpt_dir} (skipping re-training).",
+                        file=sys.stderr,
+                    )
+                    model_holder["model"] = peft.PeftModel.from_pretrained(
+                        _ensure_base_loaded(), str(sft_ckpt_dir), is_trainable=False
+                    )
+                else:
+                    if model_holder["model"] is None or not any(
+                        getattr(p, "requires_grad", False) for p in model_holder["model"].parameters()
+                    ):
+                        model_holder["model"] = None
+                        gc.collect()
+                        if torch.cuda.is_available():
+                            torch.cuda.empty_cache()
+                        base_for_sft = self._load_base_model(
+                            transformers, torch, torch_dtype, dev_map
+                        )
+                        model_holder["model"] = _prepare_trainable_peft(
+                            peft.PeftModel.from_pretrained(
+                                base_for_sft, str(cpt_ckpt_dir), is_trainable=True
+                            )
+                        )
+                    else:
+                        model_holder["model"] = _prepare_trainable_peft(model_holder["model"])
+                    sft_encoded = [
+                        self._encode_sft_masked_chat(
+                            tokenizer, ex["messages"], self.config.max_seq_length
+                        )
+                        for ex in sft_examples
+                    ]
+                    sft_ds = datasets_mod.Dataset.from_list(sft_encoded)
+                    sft_args_kwargs: dict[str, Any] = {
+                        "output_dir": str(sft_ckpt_dir),
+                        "max_steps": self.config.sft_max_steps,
+                        "per_device_train_batch_size": self.config.per_device_train_batch_size,
+                        "gradient_accumulation_steps": self.config.gradient_accumulation_steps,
+                        "learning_rate": self.config.learning_rate * 0.5,
+                        "lr_scheduler_type": self.config.lr_scheduler_type,
+                        "warmup_steps": self._compute_warmup_steps(self.config.sft_max_steps),
+                        "bf16": use_bf16,
+                        "fp16": use_fp16,
+                        "gradient_checkpointing": self.config.gradient_checkpointing,
+                        "logging_steps": 10,
+                        "save_strategy": "no",
+                        "report_to": [],
+                        "seed": self.config.seed,
+                    }
+                    if self.config.gradient_checkpointing and "gradient_checkpointing_kwargs" in ta_sig_params:
+                        sft_args_kwargs["gradient_checkpointing_kwargs"] = {"use_reentrant": False}
+                    if has_liger and "use_liger_kernel" in ta_sig_params:
+                        sft_args_kwargs["use_liger_kernel"] = True
+                    sft_args = transformers.TrainingArguments(**sft_args_kwargs)
+                    sft_trainer = transformers.Trainer(
+                        model=model_holder["model"],
+                        args=sft_args,
+                        train_dataset=sft_ds,
+                        data_collator=cpt_collator,
+                    )
+                    sft_trainer.train()
+                    model_holder["model"].save_pretrained(str(sft_ckpt_dir))
+                    del sft_trainer, sft_ds, sft_encoded
                     gc.collect()
                     if torch.cuda.is_available():
                         torch.cuda.empty_cache()
-                    base_for_sft = self._load_base_model(
-                        transformers, torch, torch_dtype, dev_map
-                    )
-                    model_holder["model"] = _prepare_trainable_peft(
-                        peft.PeftModel.from_pretrained(
-                            base_for_sft, str(cpt_ckpt_dir), is_trainable=True
-                        )
-                    )
-                else:
-                    model_holder["model"] = _prepare_trainable_peft(model_holder["model"])
-                sft_encoded = [
-                    self._encode_sft_masked_chat(
-                        tokenizer, ex["messages"], self.config.max_seq_length
-                    )
-                    for ex in sft_examples
-                ]
-                sft_ds = datasets_mod.Dataset.from_list(sft_encoded)
-                sft_args_kwargs: dict[str, Any] = {
-                    "output_dir": str(sft_ckpt_dir),
-                    "max_steps": self.config.sft_max_steps,
-                    "per_device_train_batch_size": self.config.per_device_train_batch_size,
-                    "gradient_accumulation_steps": self.config.gradient_accumulation_steps,
-                    "learning_rate": self.config.learning_rate * 0.5,
-                    "lr_scheduler_type": self.config.lr_scheduler_type,
-                    "warmup_steps": self._compute_warmup_steps(self.config.sft_max_steps),
-                    "bf16": use_bf16,
-                    "fp16": use_fp16,
-                    "gradient_checkpointing": self.config.gradient_checkpointing,
-                    "logging_steps": 10,
-                    "save_strategy": "no",
-                    "report_to": [],
-                    "seed": self.config.seed,
-                }
-                if self.config.gradient_checkpointing and "gradient_checkpointing_kwargs" in ta_sig_params:
-                    sft_args_kwargs["gradient_checkpointing_kwargs"] = {"use_reentrant": False}
-                if has_liger and "use_liger_kernel" in ta_sig_params:
-                    sft_args_kwargs["use_liger_kernel"] = True
-                sft_args = transformers.TrainingArguments(**sft_args_kwargs)
-                sft_trainer = transformers.Trainer(
-                    model=model_holder["model"],
-                    args=sft_args,
-                    train_dataset=sft_ds,
-                    data_collator=cpt_collator,
-                )
-                sft_trainer.train()
-                model_holder["model"].save_pretrained(str(sft_ckpt_dir))
-                del sft_trainer, sft_ds, sft_encoded
-                gc.collect()
-                if torch.cuda.is_available():
-                    torch.cuda.empty_cache()
 
                 sft_ppl = self.compute_conditional_val_ppl(
                     model_holder["model"], tokenizer, val_pairs
