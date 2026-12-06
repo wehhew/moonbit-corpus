@@ -164,18 +164,57 @@ def _cmd_proxy_eval(args: argparse.Namespace) -> int:
         )
         cfg = ProxyTrainingConfig(
             base_model=args.base_model,
+            lora_r=int(getattr(args, "lora_r", 16)),
+            lora_alpha=int(getattr(args, "lora_alpha", 32)),
             cpt_max_steps=args.cpt_max_steps,
             sft_max_steps=args.sft_max_steps,
             rlvr_max_steps=args.rlvr_max_steps,
+            learning_rate=float(getattr(args, "learning_rate", 2e-4)),
+            rlvr_learning_rate=float(getattr(args, "rlvr_learning_rate", 5e-6)),
+            per_device_train_batch_size=int(getattr(args, "per_device_train_batch_size", 2)),
+            gradient_accumulation_steps=int(getattr(args, "gradient_accumulation_steps", 4)),
             replay_ratio=float(args.replay_ratio),
             fim_rate=float(args.fim_rate),
             bf16=not bool(args.no_bf16),
             fp16=not bool(getattr(args, "no_fp16", False)),
+            load_in_4bit=bool(getattr(args, "load_in_4bit", False)),
             gradient_checkpointing=bool(getattr(args, "gradient_checkpointing", False)),
             max_eval_tasks=getattr(args, "max_eval_tasks", None),
+            eval_batch_size=int(getattr(args, "eval_batch_size", 16)),
+            use_vllm_eval=not bool(getattr(args, "no_vllm_eval", False)),
+            vllm_gpu_memory_utilization=float(getattr(args, "vllm_gpu_memory_utilization", 0.75)),
+            vllm_enforce_eager=bool(getattr(args, "vllm_enforce_eager", False)),
+            use_vllm_grpo=bool(getattr(args, "use_vllm_grpo", False)),
+            grpo_vllm_mode=str(getattr(args, "grpo_vllm_mode", "colocate")),
+            grpo_vllm_gpu_memory_utilization=float(
+                getattr(args, "grpo_vllm_gpu_memory_utilization", 0.35)
+            ),
+            max_seq_length=int(getattr(args, "max_seq_length", 2048)),
+            max_new_tokens=int(getattr(args, "max_new_tokens", 512)),
+            pack_cpt_sequences=not bool(getattr(args, "no_pack_cpt", False)),
+            grpo_num_generations=int(getattr(args, "grpo_num_generations", 4)),
+            resume=not bool(getattr(args, "no_resume", False)),
+            skip_post_train_decontam=bool(getattr(args, "skip_post_train_decontam", False)),
+            sandbox_pool_size=int(getattr(args, "sandbox_pool_size", 0)),
             seed=args.seed,
         )
         runner = HfPeftTrlProxyRunner(config=cfg)
+        if bool(getattr(args, "baseline_only", False)):
+            metrics = runner.run_baseline(
+                staging_dir=Path(args.staging_dir),
+                output_dir=out_dir,
+                holdout_config_path=holdout_cfg,
+            )
+            payload = {
+                "mode": "baseline_only",
+                "base_model": args.base_model,
+                "metrics": metrics.to_dict(),
+                "markdown_report": str(out_dir / "baseline_table.md"),
+                "json_report": str(out_dir / "baseline_report.json"),
+            }
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+            return 0
+
         verdict = runner.run(
             staging_dir=Path(args.staging_dir),
             output_dir=out_dir,
@@ -282,7 +321,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_prx = sub.add_parser(
         "proxy-eval",
-        help="Run Layer 5 1.5B small-model proxy ablation (or --demo-sandbox verification)",
+        help="Run Layer 5 1.5B-12B proxy ablation, --baseline-only eval, or --demo-sandbox verification",
     )
     p_prx.add_argument(
         "--staging-dir",
@@ -292,21 +331,43 @@ def build_parser() -> argparse.ArgumentParser:
     p_prx.add_argument(
         "--base-model",
         default="Qwen/Qwen2.5-Coder-1.5B",
-        help="Base causal LM checkpoint for proxy ablation",
+        help="Base causal LM checkpoint for ablation or baseline evaluation",
     )
     p_prx.add_argument(
         "--output-dir",
         default="data/reports/proxy_eval",
-        help="Directory to write proxy_ablation_table.md and proxy_ablation_report.json",
+        help="Directory to write proxy_ablation_table.md / baseline_table.md and JSON reports",
     )
     p_prx.add_argument("--holdout-config", default="", help="Optional path to holdout_benchmarks.yaml")
     p_prx.add_argument("--replay-jsonl", default="", help="Optional JSONL with 'text' replay documents")
     p_prx.add_argument("--replay-ratio", type=float, default=0.20, help="General-code replay mix ratio")
     p_prx.add_argument("--fim-rate", type=float, default=0.50, help="FIM span formatting probability")
+    p_prx.add_argument("--lora-r", type=int, default=16, help="PEFT LoRA rank r")
+    p_prx.add_argument("--lora-alpha", type=int, default=32, help="PEFT LoRA alpha")
+    p_prx.add_argument("--learning-rate", type=float, default=2e-4, help="Base LoRA learning rate")
+    p_prx.add_argument("--rlvr-learning-rate", type=float, default=5e-6, help="GRPO learning rate")
+    p_prx.add_argument("--per-device-train-batch-size", type=int, default=2, help="Per-device train micro-batch size")
+    p_prx.add_argument("--gradient-accumulation-steps", type=int, default=4, help="Gradient accumulation steps")
+    p_prx.add_argument("--max-seq-length", type=int, default=2048, help="Maximum sequence length for packing/SFT/eval")
+    p_prx.add_argument("--max-new-tokens", type=int, default=512, help="Max generated tokens for eval and RLVR")
+    p_prx.add_argument("--grpo-num-generations", type=int, default=4, help="GRPO group size G")
     p_prx.add_argument("--no-bf16", action="store_true", help="Disable BF16 mixed precision")
     p_prx.add_argument("--no-fp16", action="store_true", help="Disable FP16 fallback on non-BF16 GPUs (e.g. Colab T4)")
+    p_prx.add_argument("--load-in-4bit", action="store_true", help="Enable 4-bit NF4 QLoRA loading (e.g. 12B on 40GB)")
     p_prx.add_argument("--gradient-checkpointing", action="store_true", help="Enable gradient checkpointing to save GPU VRAM")
     p_prx.add_argument("--max-eval-tasks", type=int, default=None, help="Optional stratified holdout task cap for fast pilot evals")
+    p_prx.add_argument("--eval-batch-size", type=int, default=16, help="Batch size for HF fallback greedy evaluation")
+    p_prx.add_argument("--no-vllm-eval", action="store_true", help="Disable isolated vLLM batch eval and force HF batched generate")
+    p_prx.add_argument("--vllm-gpu-memory-utilization", type=float, default=0.75, help="GPU memory fraction for vLLM eval worker")
+    p_prx.add_argument("--vllm-enforce-eager", action="store_true", help="Pass --enforce-eager to vLLM eval worker")
+    p_prx.add_argument("--use-vllm-grpo", action="store_true", help="Enable TRL GRPOConfig(use_vllm=True) when supported")
+    p_prx.add_argument("--grpo-vllm-mode", default="colocate", help="TRL GRPO vLLM mode ('colocate' or 'server')")
+    p_prx.add_argument("--grpo-vllm-gpu-memory-utilization", type=float, default=0.35, help="GPU memory fraction for colocated GRPO vLLM")
+    p_prx.add_argument("--no-pack-cpt", action="store_true", help="Disable token-level CPT packing/windowing")
+    p_prx.add_argument("--no-resume", action="store_true", help="Ignore cached stage checkpoints/metrics and run from scratch")
+    p_prx.add_argument("--skip-post-train-decontam", action="store_true", help="Skip post-train full corpus decontam rescan when Stage 6 QA already passed")
+    p_prx.add_argument("--sandbox-pool-size", type=int, default=0, help="Parallel MoonBit Wasm sandbox worker count (0 = auto)")
+    p_prx.add_argument("--baseline-only", action="store_true", help="Evaluate ONLY the untouched base model on holdouts and rl_val")
     p_prx.add_argument("--cpt-max-steps", type=int, default=200, help="LoRA CPT steps")
     p_prx.add_argument("--sft-max-steps", type=int, default=200, help="LoRA SFT steps")
     p_prx.add_argument("--rlvr-max-steps", type=int, default=60, help="TRL GRPO steps")
