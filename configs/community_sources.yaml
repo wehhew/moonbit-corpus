@@ -1,0 +1,20 @@
+# Community-submitted permissive MoonBit 1.0 repositories & mooncakes.io modules.
+#
+# HOW TO CONTRIBUTE A DATA SOURCE:
+#   1. Do NOT commit raw `.mbt` source files into this Git repository.
+#   2. Append an entry under `community_permissive_repos` below with a verified
+#      permissive SPDX license (`Apache-2.0`, `MIT`, `BSD-*`, `ISC`, `0BSD`, `Zlib`).
+#   3. Run pre-ingestion deduplication locally before opening a PR against `dev`:
+#        uv run mbcorpus precheck-incoming --index <dedup_index.json.gz> \
+#          --sources-yaml configs/community_sources.yaml --fail-on-reject
+#
+# Entry schema:
+#   - repo: "owner/repo-name"
+#     url: "https://github.com/owner/repo-name"
+#     spdx: "Apache-2.0"            # Must be in configs/licenses.yaml permissive allowlist
+#     commit_sha: ""                # Optional 40-char SHA pin for reproducibility
+#     module_name: ""               # Optional mooncakes.io `author/module` identifier
+#     stage_lock: "auto"            # "auto" (default) | "cpt_only" | "cpt_or_sft"
+#     notes: "Short description"
+
+community_permissive_repos: []
