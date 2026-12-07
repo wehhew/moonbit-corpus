@@ -1,0 +1,43 @@
+name: Submit MoonBit Data Source
+description: Suggest a permissive open-source MoonBit 1.0 repository or mooncakes.io module for moonbit-corpus.
+title: "[Data Source]: "
+labels: ["data-source"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for helping expand **moonbit-corpus**!
+        **Important:** Do **not** paste or upload raw `.mbt` source files directly into this repository — provide only the upstream repository URL / `mooncakes.io` identifier and SPDX license below (or open a PR adding an entry to `configs/community_sources.yaml`).
+  - type: input
+    id: repo_url
+    attributes:
+      label: Repository URL or mooncakes.io Module
+      description: Canonical GitHub URL (e.g. `https://github.com/owner/repo`) or `mooncakes.io` module (`author/module`).
+      placeholder: "https://github.com/owner/repo"
+    validations:
+      required: true
+  - type: input
+    id: spdx
+    attributes:
+      label: Verified SPDX License
+      description: Must be a permissive open-source license (`Apache-2.0`, `MIT`, `BSD-2-Clause`, `BSD-3-Clause`, `ISC`, `0BSD`, `Zlib`, etc.). Copyleft (`GPL`/`LGPL`/`AGPL`/`MPL`) and non-commercial licenses cannot enter permissive splits.
+      placeholder: "Apache-2.0"
+    validations:
+      required: true
+  - type: input
+    id: commit_sha
+    attributes:
+      label: Optional Commit SHA / Tag
+      description: Optional pinned 40-char Git commit SHA or version tag for reproducibility.
+      placeholder: "Optional"
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Eligibility Confirmation
+      options:
+        - label: Repository contains a physical `LICENSE` or `NOTICE` file confirming the permissive license above.
+          required: true
+        - label: Repository is NOT derived from any locked holdout benchmark (`HumanEval`, `MBPP`, `McEval-Hard`, `SWE-AGI`, `LeetCode`).
+          required: true
+        - label: I understand the repository will pass automated 4-layer pre-ingestion deduplication and RL-cluster isolation before entering the cleaning pipeline.
+          required: true

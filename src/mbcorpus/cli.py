@@ -238,6 +238,93 @@ def _cmd_proxy_eval(args: argparse.Namespace) -> int:
     return 0 if verdict.passed else 1
 
 
+def _cmd_build_dedup_index(args: argparse.Namespace) -> int:
+    from mbcorpus.quality.precheck import build_precheck_index
+
+    parquet_dir = Path(args.parquet_dir).resolve() if getattr(args, "parquet_dir", "") else None
+    manifests_dir = Path(args.manifests_dir).resolve() if getattr(args, "manifests_dir", "") else None
+    raw_dirs = [Path(p).resolve() for p in (getattr(args, "raw_dir", None) or []) if str(p).strip()]
+    sources_yaml = Path(args.sources_yaml).resolve() if getattr(args, "sources_yaml", "") else None
+    holdout_yaml = Path(args.holdout_yaml).resolve() if getattr(args, "holdout_yaml", "") else None
+    output_path = Path(args.output).resolve()
+
+    idx = build_precheck_index(
+        parquet_dir=parquet_dir,
+        manifests_dir=manifests_dir,
+        raw_dirs=raw_dirs,
+        sources_yaml=sources_yaml,
+        holdout_yaml=holdout_yaml,
+    )
+    saved = idx.save(output_path)
+    payload = {
+        "ok": True,
+        "output": str(saved),
+        "size_bytes": saved.stat().st_size,
+        "stats": idx.stats,
+    }
+    print(json.dumps(payload, ensure_ascii=False, indent=2))
+    return 0
+
+
+def _cmd_precheck_incoming(args: argparse.Namespace) -> int:
+    from mbcorpus.quality.precheck import (
+        PrecheckIndex,
+        precheck_incoming_bundle,
+        precheck_sources_yaml,
+        render_precheck_markdown,
+    )
+
+    index = PrecheckIndex.load(Path(args.index).resolve())
+    results = []
+    if getattr(args, "sources_yaml", ""):
+        results.extend(
+            precheck_sources_yaml(
+                Path(args.sources_yaml).resolve(),
+                index,
+                licenses_yaml=Path(args.licenses_yaml).resolve() if getattr(args, "licenses_yaml", "") else None,
+            )
+        )
+    if getattr(args, "incoming_dir", ""):
+        results.extend(
+            precheck_incoming_bundle(
+                Path(args.incoming_dir).resolve(),
+                index,
+                fork_ratio_threshold=float(args.fork_threshold),
+            )
+        )
+
+    accepted = [r for r in results if r.status in ("accept", "accept_partial")]
+    rejected = [r for r in results if r.status == "reject"]
+    payload = {
+        "total_candidates": len(results),
+        "accepted_count": len(accepted),
+        "rejected_count": len(rejected),
+        "index_stats": index.stats,
+        "results": [r.to_dict() for r in results],
+    }
+
+    if getattr(args, "output_dir", ""):
+        out_dir = Path(args.output_dir).resolve()
+        out_dir.mkdir(parents=True, exist_ok=True)
+        (out_dir / "precheck_report.json").write_text(
+            json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        (out_dir / "precheck_summary.md").write_text(
+            render_precheck_markdown(results, index.stats),
+            encoding="utf-8",
+            newline="\n",
+        )
+        payload["report_json"] = str(out_dir / "precheck_report.json")
+        payload["summary_md"] = str(out_dir / "precheck_summary.md")
+
+    print(json.dumps(payload, ensure_ascii=False, indent=2))
+    if args.fail_on_reject and rejected:
+        return 1
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="mbcorpus", description="MoonBit 1.0 LLM training corpus pipeline")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -380,6 +467,31 @@ def build_parser() -> argparse.ArgumentParser:
         help="Run deterministic 4-stage completions through the live MoonBit 1.0 Wasm sandbox",
     )
     p_prx.set_defaults(func=_cmd_proxy_eval)
+
+    p_bidx = sub.add_parser(
+        "build-dedup-index",
+        help="Build a zero-source-text read-only fingerprint index (URLs, SHA-256, MinHash, RL clusters) for pre-ingest dedup",
+    )
+    p_bidx.add_argument("--parquet-dir", default="", help="Existing 4-config Parquet directory (e.g. data/full_scale/parquet)")
+    p_bidx.add_argument("--manifests-dir", default="", help="Existing Stage-1 manifests directory (e.g. data/full_scale/manifests)")
+    p_bidx.add_argument("--raw-dir", action="append", default=[], help="Optional raw unpacked repos directory (repeatable)")
+    p_bidx.add_argument("--sources-yaml", default="", help="Path to configs/sources.yaml (defaults to repo config)")
+    p_bidx.add_argument("--holdout-yaml", default="", help="Path to configs/holdout_benchmarks.yaml (defaults to repo config)")
+    p_bidx.add_argument("--output", required=True, help="Output index file path (.json or .json.gz)")
+    p_bidx.set_defaults(func=_cmd_build_dedup_index)
+
+    p_pre = sub.add_parser(
+        "precheck-incoming",
+        help="Run 4-layer pre-cleaning dedup & RL-isolation check on community YAML manifests or local drop-in source bundles",
+    )
+    p_pre.add_argument("--index", required=True, help="Path to fingerprint index built by build-dedup-index (.json or .json.gz)")
+    p_pre.add_argument("--sources-yaml", default="", help="Community sources YAML manifest to validate (e.g. configs/community_sources.yaml)")
+    p_pre.add_argument("--incoming-dir", default="", help="Local drop-in bundle directory containing <owner>__<repo>/ folders")
+    p_pre.add_argument("--licenses-yaml", default="", help="Optional path to configs/licenses.yaml")
+    p_pre.add_argument("--fork-threshold", type=float, default=0.80, help="Duplicate file ratio threshold to reject whole Fork repo (default: 0.80)")
+    p_pre.add_argument("--output-dir", default="", help="Optional directory to write precheck_report.json and precheck_summary.md")
+    p_pre.add_argument("--fail-on-reject", action="store_true", help="Exit with code 1 if any candidate is rejected (for CI gates)")
+    p_pre.set_defaults(func=_cmd_precheck_incoming)
 
     return parser
 
