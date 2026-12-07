@@ -1,10 +1,20 @@
 name: CI
 
+permissions:
+  contents: read
+
 on:
   pull_request:
     branches: [main, dev]
   push:
-    branches: [main, dev, "feat/**", "fix/**"]
+    branches: [main, dev]
+  schedule:
+    - cron: "0 3 * * 1"
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && github.ref != 'refs/heads/dev' }}
 
 jobs:
   verify-stage0:
@@ -32,3 +42,49 @@ jobs:
         run: |
           uv sync --extra dev
           uv run pytest -v
+
+  verify-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install MoonBit toolchain
+        uses: hustcer/setup-moonbit@v1
+
+      - name: Set up uv & Python
+        uses: astral-sh/setup-uv@v4
+        with:
+          python-version: "3.12"
+
+      - name: Check & test MoonBit semantic core (mbt_core)
+        run: |
+          moon -C mbt_core update
+          moon -C mbt_core check --deny-warn
+          moon -C mbt_core test --target wasm
+          moon -C mbt_core build --target wasm --release
+
+      - name: Run Python sandbox & bridge test suite
+        run: |
+          uv sync --extra dev
+          uv run pytest -v
+
+  lint-and-hygiene:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv & Python
+        uses: astral-sh/setup-uv@v4
+        with:
+          python-version: "3.12"
+
+      - name: Sync dev dependencies
+        run: uv sync --extra dev
+
+      - name: Run repository hygiene & manifest checks
+        run: uv run python scripts/check_repo_hygiene.py
+
+      - name: Run fatal Python lint checks (ruff E9/F63/F7/F82)
+        run: uvx ruff check --select E9,F63,F7,F82 src scripts tests

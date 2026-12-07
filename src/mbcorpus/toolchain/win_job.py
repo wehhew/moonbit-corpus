@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import ctypes
-from ctypes import wintypes
 from dataclasses import dataclass
 import os
 from pathlib import Path
@@ -12,7 +11,7 @@ import subprocess
 import sys
 import threading
 import time
-from typing import Mapping, Sequence
+from typing import Any, Mapping, Sequence
 
 
 @dataclass(frozen=True)
@@ -26,6 +25,8 @@ class SubprocessResult:
 
 
 if sys.platform == "win32":
+    from ctypes import wintypes
+
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 
     JobObjectExtendedLimitInformation = 9
