@@ -11,11 +11,19 @@ import os
 from pathlib import Path, PurePosixPath
 import queue
 import re
+import tempfile
 import threading
 from typing import Any, Callable, Literal, Mapping, Sequence
 
 import yaml
 
+from mbcorpus._resources import (
+    default_work_pool_dir,
+    find_source_repo_root,
+    get_config_path,
+    get_empty_wasm_policy_path,
+    is_writable_source_checkout,
+)
 from mbcorpus.io_utils import EXCLUDED_DIRS, force_rmtree, read_text_bom_safe, write_text_lf_nobom
 from mbcorpus.mbt_bridge import MbtCoreBridge, find_moon_binaries
 from mbcorpus.toolchain.win_job import run_bounded_subprocess
@@ -25,7 +33,7 @@ RewardMode = Literal["binary", "curriculum_shaped"]
 CURRICULUM_COMPILE_BONUS_CAP: float = 0.05
 DEFAULT_DATA_SOURCE: str = "moonbit_corpus_rlvr"
 
-_DEFAULT_REPO_ROOT: Path = Path(__file__).resolve().parents[3]
+_DEFAULT_REPO_ROOT: Path = find_source_repo_root() or Path(__file__).resolve().parents[3]
 
 _FORBIDDEN_TARGET_BASENAMES: frozenset[str] = frozenset(
     {
@@ -158,9 +166,7 @@ class RewardVerifierConfig:
     memory_limit_mb: int = 1024
     max_output_bytes: int = 1_048_576
     lru_cache_size: int = 4096
-    wasm_policy_path: Path = field(
-        default_factory=lambda: _DEFAULT_REPO_ROOT / "configs" / "empty_wasm_policy.json"
-    )
+    wasm_policy_path: Path = field(default_factory=get_empty_wasm_policy_path)
     reward_mode: RewardMode = "binary"
     curriculum_compile_bonus: float = CURRICULUM_COMPILE_BONUS_CAP
     blackbox: bool = True
@@ -206,7 +212,12 @@ class RewardVerifierConfig:
     ) -> RewardVerifierConfig:
         """Load verifier settings from `configs/pipeline.yaml` merged with explicit overrides."""
         root = (Path(repo_root) if repo_root is not None else _DEFAULT_REPO_ROOT).resolve()
-        cfg_file = (Path(config_path) if config_path is not None else root / "configs" / "pipeline.yaml").resolve()
+        if config_path is not None:
+            cfg_file = Path(config_path).resolve()
+        elif repo_root is not None and (root / "configs" / "pipeline.yaml").is_file():
+            cfg_file = (root / "configs" / "pipeline.yaml").resolve()
+        else:
+            cfg_file = get_config_path("pipeline.yaml")
 
         raw_cfg: dict[str, Any] = {}
         if cfg_file.is_file():
@@ -221,14 +232,25 @@ class RewardVerifierConfig:
         rel_policy = paths_sec.get("wasm_policy_file", "configs/empty_wasm_policy.json")
         policy_path = Path(rel_policy)
         if not policy_path.is_absolute():
-            policy_path = root / policy_path
+            candidate_policy = root / policy_path
+            if candidate_policy.is_file():
+                policy_path = candidate_policy
+            elif len(policy_path.parts) >= 2 and policy_path.parts[0] == "configs":
+                policy_path = get_config_path(policy_path.name)
+            elif policy_path.name == "empty_wasm_policy.json":
+                policy_path = get_empty_wasm_policy_path()
+            else:
+                policy_path = candidate_policy
 
         rel_work_pool = paths_sec.get("work_pool_dir")
         default_pool_dir: Path | None = None
         if isinstance(rel_work_pool, str) and rel_work_pool.strip():
             wp = Path(rel_work_pool)
             if not wp.is_absolute():
-                wp = root / wp
+                if is_writable_source_checkout(root):
+                    wp = root / wp
+                else:
+                    wp = Path(tempfile.gettempdir()) / "mbcorpus_work_pool"
             default_pool_dir = wp / "rl_verifier" / f"pid_{os.getpid()}"
 
         params: dict[str, Any] = {
@@ -862,18 +884,20 @@ class RlvrRewardVerifier:
             if self._pool_initialized:
                 return
             if self._bridge is None:
-                self._bridge = MbtCoreBridge(repo_root=self.config.repo_root)
+                bridge_root = (
+                    self.config.repo_root
+                    if (self.config.repo_root / "mbt_core" / "moon.mod").is_file()
+                    else None
+                )
+                self._bridge = MbtCoreBridge(repo_root=bridge_root)
             self._bridge.ensure_built()
             moon_bin, _ = find_moon_binaries()
             self._moon_bin = moon_bin
 
             if self._pool_dir is None:
+                base_work_pool = default_work_pool_dir(self.config.repo_root)
                 self._pool_dir = (
-                    self.config.repo_root
-                    / "data"
-                    / "work_pool"
-                    / "rl_verifier"
-                    / f"pid_{os.getpid()}"
+                    base_work_pool / "rl_verifier" / f"pid_{os.getpid()}"
                 ).resolve()
             self._pool_dir.mkdir(parents=True, exist_ok=True)
 

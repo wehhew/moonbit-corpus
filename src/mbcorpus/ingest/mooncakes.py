@@ -17,6 +17,7 @@ import zipfile
 import httpx
 import yaml
 
+from mbcorpus._resources import get_config_path
 from mbcorpus.io_utils import (
     EXCLUDED_DIRS,
     read_text_bom_safe,
@@ -115,8 +116,10 @@ class MooncakesSyncSummary:
 def load_mooncakes_config(sources_yaml: Path | None = None) -> MooncakesSourceConfig:
     """Load `mooncakes_registry` settings from `configs/sources.yaml`."""
     if sources_yaml is None:
-        default_path = Path(__file__).resolve().parents[3] / "configs" / "sources.yaml"
-        sources_yaml = default_path if default_path.is_file() else None
+        try:
+            sources_yaml = get_config_path("sources.yaml")
+        except FileNotFoundError:
+            sources_yaml = None
     if sources_yaml is None or not sources_yaml.is_file():
         return MooncakesSourceConfig()
 

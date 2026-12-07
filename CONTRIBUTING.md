@@ -88,7 +88,12 @@ Before external repositories enter expensive `moonc 1.0` compilation, AST migrat
 4. **Layer 3 (RL-Exclusive Cluster Isolation)**: Any incoming repository matching an existing `rl_verifiable` URL, file SHA-256, or MinHash signature is **hard-blocked from entering CPT/SFT**, preserving `(CPT ∪ SFT) ∩ RL = ∅`.
 
 ```bash
-# 1. Build a lightweight read-only fingerprint index (stores hashes & MinHash signatures only, zero source code)
+# 1a. Download the pre-built v1.0 read-only fingerprint index (hashes & MinHash signatures only, zero source code)
+huggingface-cli download wehhew/moonbit-corpus reports/v1_dedup_index.json.gz \
+  --repo-type dataset --local-dir data
+# (Or direct HTTPS: https://huggingface.co/datasets/wehhew/moonbit-corpus/resolve/main/reports/v1_dedup_index.json.gz)
+
+# 1b. Or rebuild the lightweight fingerprint index locally from your own staging artifacts
 uv run mbcorpus build-dedup-index \
   --parquet-dir data/full_scale/parquet \
   --manifests-dir data/full_scale/manifests \

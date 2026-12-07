@@ -24,12 +24,11 @@ from typing import Any, Literal, Mapping, Sequence
 from datasketch import MinHash
 import yaml
 
+from mbcorpus._resources import get_config_path
 from mbcorpus.io_utils import iter_project_files, read_text_bom_safe
 from mbcorpus.quality.decontaminate import CandidateFileInput
 
-DEFAULT_PIPELINE_CONFIG: Path = (
-    Path(__file__).resolve().parents[3] / "configs" / "pipeline.yaml"
-)
+DEFAULT_PIPELINE_CONFIG: Path = get_config_path("pipeline.yaml")
 
 _TEST_FILE_NAMES: frozenset[str] = frozenset({"test.mbt", "tests.mbt"})
 

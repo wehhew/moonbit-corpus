@@ -343,11 +343,12 @@ def _load_eval_bench_tasks(args: argparse.Namespace) -> list:
             bname_raw, pq_str = spec.split("=", 1)
             tasks.extend(load_parquet_benchmark(Path(pq_str).resolve(), bname_raw))
     else:
-        default_cfg = Path(__file__).resolve().parents[2] / "configs" / "holdout_benchmarks.yaml"
+        from mbcorpus._resources import get_config_path
+
         cfg_path = (
             Path(args.holdout_config).resolve()
             if getattr(args, "holdout_config", "")
-            else default_cfg
+            else get_config_path("holdout_benchmarks.yaml")
         )
         cache_dir = Path(args.cache_dir).resolve() if getattr(args, "cache_dir", "") else None
         tasks = download_and_load_hf_benchmarks(cfg_path, cache_dir=cache_dir)

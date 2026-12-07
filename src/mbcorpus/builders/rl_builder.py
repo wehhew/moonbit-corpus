@@ -42,6 +42,7 @@ from mbcorpus.io_utils import (
     sha256_bytes,
     write_text_lf_nobom,
 )
+from mbcorpus._resources import get_config_path
 from mbcorpus.mbt_bridge import MbtCoreBridge, find_moon_binaries
 from mbcorpus.quality.decontaminate import CandidateFileInput
 from mbcorpus.quality.split_router import RoutedCandidateRecord
@@ -52,9 +53,7 @@ RLVR_DATA_SOURCE: str = "moonbit_corpus_rlvr"
 RLVR_EVAL_TEST_FILENAME: str = "rl_eval_test.mbt"
 DEFAULT_TARGET_FILE: str = "impl.mbt"
 DEFAULT_MOONC_VERSION: str = "v1.0.0-rc1+3c0520448"
-DEFAULT_SOURCES_CONFIG: Path = (
-    Path(__file__).resolve().parents[3] / "configs" / "sources.yaml"
-)
+DEFAULT_SOURCES_CONFIG: Path = get_config_path("sources.yaml")
 DEFAULT_SANDBOX_MOD: str = 'name = "sandbox/eval"\nversion = "0.1.0"\n'
 
 RLVR_SYSTEM_PROMPT: str = (

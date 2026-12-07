@@ -36,6 +36,7 @@ from mbcorpus.io_utils import (
     read_text_bom_safe,
     write_text_lf_nobom,
 )
+from mbcorpus._resources import get_config_path
 from mbcorpus.quality.decontaminate import (
     CandidateDecontamResult,
     CandidateFileInput,
@@ -45,12 +46,8 @@ from mbcorpus.quality.decontaminate import (
     tokenize_moonbit_for_decontam,
 )
 
-DEFAULT_PIPELINE_CONFIG: Path = (
-    Path(__file__).resolve().parents[3] / "configs" / "pipeline.yaml"
-)
-DEFAULT_SOURCES_CONFIG: Path = (
-    Path(__file__).resolve().parents[3] / "configs" / "sources.yaml"
-)
+DEFAULT_PIPELINE_CONFIG: Path = get_config_path("pipeline.yaml")
+DEFAULT_SOURCES_CONFIG: Path = get_config_path("sources.yaml")
 
 AssignedCluster = Literal["cpt_cluster", "rl_exclusive_cluster"]
 StageLockKind = Literal["cpt_only", "cpt_or_sft", "auto", "docs_cc_by_sa"]
