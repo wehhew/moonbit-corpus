@@ -1,0 +1,26 @@
+name: Bug Report
+description: Report a bug in the corpus pipeline, Wasm sandbox, pre-ingest dedup CLI, or evaluation harness.
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Concise description of the bug and expected behavior.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Reproduction Steps & Command
+      placeholder: "uv run mbcorpus ..."
+    validations:
+      required: true
+  - type: input
+    id: env
+    attributes:
+      label: Environment
+      placeholder: "OS, Python version, moon version --all, GPU (if applicable)"
+    validations:
+      required: true

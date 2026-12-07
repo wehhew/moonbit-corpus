@@ -874,7 +874,7 @@ def test_audit_regressions_private_fn_attributes_pkg_json_imports_and_moonc_fall
     assert len(cands) == 1
     assert "moonbitlang/core/strconv" in cands[0].scaffold_files["moon.pkg"]
     assert not any(k.startswith("cmd/") for k in cands[0].scaffold_files)
-    assert "v1.0.0-rc1" in detect_moonc_version()
+    assert detect_moonc_version().startswith("v1.0.0")
 
 
 def test_rc1_syntax_upgrade_sibling_subpkgs_and_multifile_broken_package_fast_fail_precheck() -> None:

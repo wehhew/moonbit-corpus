@@ -5,52 +5,80 @@
 > 经编译器与 Wasm 沙箱严格验证的 **MoonBit 1.0** 大模型训练语料流水线（**CPT**、**SFT**、可验证 **RLVR**），完全基于官方与社区宽松协议开源 MoonBit 仓库构建。
 
 [![在线评测看板](https://img.shields.io/badge/Dashboard-在线实测看板-2563EB?style=flat&logo=googlechrome&logoColor=white)](https://wehhew.github.io/moonbit-corpus-site/)
-[![Hugging Face 数据集（私有预发布）](https://img.shields.io/badge/Hugging_Face-私有预发布-gray?style=flat&logo=huggingface&logoColor=white)](https://huggingface.co/datasets/wehhew/moonbit-corpus)
+[![Hugging Face 数据集](https://img.shields.io/badge/Hugging_Face-Datasets-FFD21E?style=flat&logo=huggingface&logoColor=black)](https://huggingface.co/datasets/wehhew/moonbit-corpus)
+[![魔搭社区镜像](https://img.shields.io/badge/ModelScope-魔搭镜像-624AFF?style=flat)](https://modelscope.cn/datasets/wehhew/moonbit-corpus)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![MoonBit 1.0](https://img.shields.io/badge/Toolchain-MoonBit_1.0_(moonc_v1.0.0--rc1+)-7B61FF)](https://www.moonbitlang.com/)
 
-[![moonbit-corpus 在线评测看板首屏](docs/assets/dashboard_hero.png)](https://wehhew.github.io/moonbit-corpus-site/)
+[![moonbit-corpus 三家族在线评测看板首屏](docs/assets/dashboard_hero.png)](https://wehhew.github.io/moonbit-corpus-site/)
+
+### 真机对比实录（`HumanEval_29_filter_by_prefix` · 贪婪单次盲写 `@1` · 零重试）
+
+![Seed-Coder-8B 裸基线 vs 喂入 moonbit-corpus 左右分屏编译与单测实录](docs/assets/before_after_demo.gif)
 
 `moonbit-corpus` 用来构建一套可复现、无污染、经工具链验证的训练语料，目标是让大模型真正掌握 **MoonBit 1.0**（`moonc v1.0.0-rc1+`）。项目提供 5 层质量门禁、零权限 Wasm RLVR 奖励服务（原生兼容 `verl` 与 `TRL GRPOTrainer`），以及自动化的多模型四阶段代理消融实验框架。
 
 ---
 
-## 1. 全量 v1 语料真机实测结果（736 道锁定保留评测题）
+## 1. 三大家族全量 v1 真机实测结果（12 / 12 阶段收官 · 736 题锁定评测）
 
-全部评测采用**原生 BF16**（`Liger-Kernel` + `vLLM`，零 4-bit 量化损失）与确定性单次盲写贪婪解码（`@1`，`max_new_tokens=512`，零编译器反馈重试），在真实 MoonBit 1.0 Wasm 沙箱中跑完 **736 道锁定保留题**（`HumanEval-MoonBit` 154 题、`MBPP-MoonBit` 355 题、`McEval-Hard` 227 题），后置查重确认 **0 条训练泄露（`leaked_training_docs = 0`）**：
+**阿里 `Qwen`、字节 `Seed-Coder`、Google `Gemma 4`** 三大独立模型家族锁定**完全一致的数据切分、原生 BF16 精度（`Liger-Kernel`，零 4-bit 量化损失）、`LoRA r=16` 与单卡 L4 非满轮预算**：
+- `+CPT`：`120` 步（`3.93M / 47.63M` tokens = 仅 **8.2%** 轮）
+- `+SFT`：`200` 步（**0.44** 轮，`1,600 / 3,607` 样本）
+- `+RLVR`：`24` 步 GRPO（`192` 次零权限 Wasm 沙箱实时单测奖励）
 
-### `ByteDance-Seed/Seed-Coder-8B-Base`（四阶段全部收官 · 第 5 层总判定：**PASS**）
+全部采用确定性单次盲写贪婪解码（`@1`，`max_new_tokens=512`，零编译器重试）在真实 MoonBit 1.0 Wasm 沙箱中跑完 **736 道锁定保留题**（`HumanEval` 154、`MBPP` 355、`McEval-Hard` 227）。**全部 15 / 15 项第 5 层质量门禁 PASS（三大家族均 `leaked_training_docs = 0`）。**
 
-> 仅在单张 24GB NVIDIA L4 上以**轻量 LoRA（`r=16, alpha=32`）与非满轮预算**训练：`120` 步 CPT（`3.93M / 47.63M` tokens = 仅 **8.2%** 轮）→ `200` 步 SFT（`0.44` 轮）→ `24` 步 GRPO RLVR（`192` 次真实 Wasm 沙箱验证）。
+### 跨家族横向汇总（`Baseline` → `+CPT +SFT +RLVR`）
 
-| 阶段 | `val_ppl` ↓ | `compile@1` | `strict_compile@1`（`--deny-warn`） | **总 `pass@1`（736 题）** | HumanEval（154） | MBPP（355） | McEval-Hard（227） |
-| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **Baseline**（`Seed-Coder-8B-Base`） | `1.35` | `5.71%` | `4.35%` | **`3.26%`**（24/736） | `6.49%` | `2.82%` | `1.76%` |
-| **+CPT**（`120` 步 · 8.2% 轮） | **`1.28`**（`-0.07`） | `6.52%`（`+0.82pp`） | `1.09%`（`-3.26pp`） | `4.35%`（`+1.09pp`） | `14.29%`（`+7.79pp`） | `1.13%`（`-1.69pp`） | `2.64%`（`+0.88pp`） |
-| **+SFT**（`200` 步 · 0.44 轮） | `1.28`（`-0.07`） | `63.04%`（`+57.34pp`） | `60.19%`（`+55.84pp`） | `39.95%`（`+36.68pp`） | `46.75%`（`+40.26pp`） | **`52.68%`**（`+49.86pp`） | `15.42%`（`+13.66pp`） |
-| **+RLVR**（`24` 步 GRPO） | **`1.28`**（`-0.07`） | **`64.67%`**（`+58.97pp`） | **`61.41%`**（`+57.07pp`） | **`41.03%`**（`+37.77pp`，**12.59×**） | **`48.70%`**（`+42.21pp`） | `52.39%`（`+49.58pp`） | **`18.06%`**（`+16.30pp`，**10.26×**） |
+| 模型家族 | 参数量 | Baseline `pass@1` | 最终 `+RLVR` `pass@1` | 净涨幅（`Δpp` / 倍数） | `strict_compile@1`（`--deny-warn`） | HumanEval（154） | MBPP（355） | McEval-Hard（227） | 第 5 层门禁 |
+| :--- | :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |
+| **`Qwen/Qwen2.5-Coder-7B`** | 7B | `2.17%` (16) | **`42.12%`** (310) *（+SFT 峰值 `42.93%`）* | **`+39.95pp` · `19.41×`** | **`65.49%`** | `44.81%` | **`55.77%`** | **`18.94%`** (`14.35×`) | **5/5 PASS** |
+| **`ByteDance-Seed/Seed-Coder-8B-Base`** | 8B | `3.26%` (24) | **`41.03%`** (302) | **`+37.77pp` · `12.59×`** | **`61.41%`** | **`48.70%`** | `52.39%` | **`18.06%`** (`10.26×`) | **5/5 PASS** |
+| **`google/gemma-4-E4B`** | 4B 有效 | `0.54%` (4) | **`26.22%`** (193) | **`+25.68pp` · `48.56×`** | **`62.64%`** | `27.92%` | `39.15%` | `4.85%` (`11.02×`) | **5/5 PASS** |
 
-- **第 5 层 5/5 质量门禁全绿**：`cpt_reduced_val_ppl = PASS`、`sft_improved_compile_at_1 = PASS`、`net_gains_met = PASS`、`rlvr_non_regressive = PASS`、`zero_contamination = PASS`（`leaked_training_docs = 0`）。
-- **McEval-Hard 横向参照**：前沿通用大模型裸跑 MoonBit McEval-Hard 均值约 ~1%，IEEE TSE 官方论文使用 4 倍参数量的 `Qwen2.5-Coder-32B + CPT` 达到 ~25.86%；本语料仅用 8B 非满轮 LoRA 即从 `1.76%` 跃升至 **`18.06%`（+16.30pp，10.26×）**，其中 `+RLVR` 阶段在最难的 McEval-Hard 上再净增 **`+2.64pp`**。
-
-### 跨模型家族验证（`Qwen/Qwen2.5-Coder-7B`）
-
-| 阶段 | `val_ppl` ↓ | `compile@1` | `strict_compile@1` | **总 `pass@1`（736 题）** | HumanEval（154） | MBPP（355） | McEval-Hard（227） |
-| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **Baseline**（`Qwen2.5-Coder-7B`） | `1.37` | `4.21%` | `2.85%` | **`2.17%`**（16/736） | `4.55%` | `1.69%` | `1.32%` |
-| **+CPT / +SFT / +RLVR** | *进行中* | — | — | — | — | — | — |
+**核心跨家族发现：**
+- **语料驱动的语法收敛**：三家截然不同的基座（包含通用多模态 `Gemma-4-E4B`），在仅吃不足 1 轮语料后，零警告编译率 `strict_compile@1` 全部紧密收敛至 **`61.41% – 65.49%`**，直接证明 MoonBit 1.0 语法掌握源于编译器验证语料本身；而语义 `pass@1` 随代码基座容量平滑扩展（`26.22% → 41.03% → 42.12%`）。
+- **McEval-Hard 对比业内已发表论文**：前沿通用大模型裸跑 MoonBit McEval-Hard 均值约 ~0–1%（IEEE TSE 论文 *No Resource, No Benchmarks, No Problem?*），官方论文用 4 倍参数量的 `Qwen2.5-Coder-32B + MoonBit CPT` 达到 `25.86%`。本语料仅用 `7B/8B LoRA (r=16)` 与不到 10% CPT 语料即分别达到 **`18.94%`（Qwen-7B）** 与 **`18.06%`（Seed-8B）**，已逼近 4 倍大模型的 70–73%。
 
 <details>
-<summary>先导试点归档（Tesla T4 · 1.2% 语料小样本 · 36 题）</summary>
+<summary>展开三大家族完整四阶段明细表（Qwen2.5-Coder-7B · Seed-Coder-8B · Gemma-4-E4B · 1.5B 先导）</summary>
 
-即便在最初仅占 `mooncakes.io` `1.2%` 的试点小样本上（`52` 个 CPT 包 / `997k` Token、`50` 条 SFT、`12` 个 RLVR 任务），Google Colab Tesla T4 上的四阶段消融已通过全部 5 项第 5 层门禁（`leaked_training_docs = 0`）：
+#### `Qwen/Qwen2.5-Coder-7B`（736 题 · 5/5 第 5 层门禁 PASS）
 
-| 阶段 | `val_ppl` | `compile@1` | `strict_compile@1` | `pass@1` | HumanEval `pass@1` | MBPP `pass@1` |
+| 阶段 | `val_ppl` ↓ | `compile@1` | `strict_compile@1` | **总 `pass@1`** | HumanEval（154） | MBPP（355） | McEval-Hard（227） |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Baseline** | `1.372` | `4.21%` | `2.85%` | `2.17%` (16/736) | `4.55%` | `1.69%` | `1.32%` |
+| **+CPT**（120 步） | **`1.290`** | `8.29%` | `0.82%` | `2.85%` (21/736) | `4.55%` | `3.94%` | `0.00%` |
+| **+SFT**（200 步） | `1.302` | **`68.89%`** | **`65.49%`** | **`42.93%`** (316/736) | `44.81%` | **`57.75%`** | `18.50%` |
+| **+RLVR**（24 步 GRPO） | `1.302` | `68.75%` | **`65.49%`** | **`42.12%`** (310/736) | **`44.81%`** | `55.77%` | **`18.94%`** |
+
+#### `ByteDance-Seed/Seed-Coder-8B-Base`（736 题 · 5/5 第 5 层门禁 PASS）
+
+| 阶段 | `val_ppl` ↓ | `compile@1` | `strict_compile@1` | **总 `pass@1`** | HumanEval（154） | MBPP（355） | McEval-Hard（227） |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Baseline** | `1.347` | `5.71%` | `4.35%` | `3.26%` (24/736) | `6.49%` | `2.82%` | `1.76%` |
+| **+CPT**（120 步） | **`1.278`** | `6.52%` | `1.09%` | `4.35%` (32/736) | `14.29%` | `1.13%` | `2.64%` |
+| **+SFT**（200 步） | `1.279` | `63.04%` | `60.19%` | `39.95%` (294/736) | `46.75%` | **`52.68%`** | `15.42%` |
+| **+RLVR**（24 步 GRPO） | `1.279` | **`64.67%`** | **`61.41%`** | **`41.03%`** (302/736) | **`48.70%`** | `52.39%` | **`18.06%`** |
+
+#### `google/gemma-4-E4B`（736 题 · 5/5 第 5 层门禁 PASS）
+
+| 阶段 | `val_ppl` ↓ | `compile@1` | `strict_compile@1` | **总 `pass@1`** | HumanEval（154） | MBPP（355） | McEval-Hard（227） |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Baseline** | `1.580` | `1.36%` | `0.54%` | `0.54%` (4/736) | `0.65%` | `0.56%` | `0.44%` |
+| **+CPT**（120 步） | **`1.312`** | `10.05%` | `2.58%` | `3.67%` (27/736) | `7.14%` | `4.23%` | `0.44%` |
+| **+SFT**（200 步） | `1.330` | **`66.03%`** | `62.36%` | `26.09%` (192/736) | **`28.57%`** | `38.31%` | **`5.29%`** |
+| **+RLVR**（24 步 GRPO） | `1.330` | `65.90%` | **`62.64%`** | **`26.22%`** (193/736) | `27.92%` | **`39.15%`** | `4.85%` |
+
+#### 先导试点归档（`Qwen/Qwen2.5-Coder-1.5B` · Tesla T4 · 1.2% 小样本 · 36 题）
+
+| 阶段 | `val_ppl` | `compile@1` | `strict_compile@1` | `pass@1` | HumanEval | MBPP |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **Baseline**（`Qwen2.5-Coder-1.5B`） | 1.78 | 0.00% | 0.00% | 0.00% | 0.00% | 0.00% |
-| **+CPT**（60 步） | **1.75** | **22.22%** | 0.00% | 0.00% | 0.00% | 0.00% |
-| **+SFT**（60 步） | 2.30 | **38.89%** | **36.11%** | **22.22%** | **25.00%** | **35.29%** |
-| **+RLVR**（15 步 GRPO） | 2.30 | **36.11%** | **33.33%** | **22.22%** | **25.00%** | **35.29%** |
+| **Baseline** | `1.78` | `0.00%` | `0.00%` | `0.00%` | `0.00%` | `0.00%` |
+| **+CPT**（60 步） | **`1.75`** | `22.22%` | `0.00%` | `0.00%` | `0.00%` | `0.00%` |
+| **+SFT**（60 步） | `2.30` | **`38.89%`** | **`36.11%`** | **`22.22%`** | `25.00%` | `35.29%` |
+| **+RLVR**（15 步 GRPO） | `2.30` | `36.11%` | `33.33%` | **`22.22%`** | `25.00%` | `35.29%` |
 
 </details>
 
@@ -71,17 +99,25 @@
 
 ---
 
-## 3. 快速开始
+## 3. 快速开始与本地试玩
 
-### 从 Hugging Face 加载语料*（私有预发布阶段）*
+### 一行命令本地试玩已训好的 MoonBit 1.0 模型（Ollama `Q4_K_M` GGUF）
 
-> [!NOTE]
-> `wehhew/moonbit-corpus` 目前处于**私有预发布**阶段（正等待跨模型家族 `Qwen2.5-Coder-7B` 验证与最终发布收尾）。在正式转公开前，匿名访问会返回 HTTP 401；如需访问需使用已授权账号登录（`hf auth login`），也可直接按下方命令在本地完整复现全量 Parquet 语料。
+```bash
+# 通过 Hugging Face 直接拉取运行
+ollama run hf.co/wehhew/Qwen2.5-Coder-7B-MoonBit-1.0-GGUF:Q4_K_M
+ollama run hf.co/wehhew/Seed-Coder-8B-MoonBit-1.0-GGUF:Q4_K_M
+```
+
+**已公开发布的权重仓库：**
+- GGUF（`Q4_K_M`）：[`wehhew/Qwen2.5-Coder-7B-MoonBit-1.0-GGUF`](https://huggingface.co/wehhew/Qwen2.5-Coder-7B-MoonBit-1.0-GGUF)、[`wehhew/Seed-Coder-8B-MoonBit-1.0-GGUF`](https://huggingface.co/wehhew/Seed-Coder-8B-MoonBit-1.0-GGUF)
+- 原生 BF16 LoRA（`r=16`）：[`wehhew/Qwen2.5-Coder-7B-MoonBit-1.0-LoRA`](https://huggingface.co/wehhew/Qwen2.5-Coder-7B-MoonBit-1.0-LoRA)、[`wehhew/Seed-Coder-8B-MoonBit-1.0-LoRA`](https://huggingface.co/wehhew/Seed-Coder-8B-MoonBit-1.0-LoRA)、[`wehhew/Gemma-4-E4B-MoonBit-1.0-LoRA`](https://huggingface.co/wehhew/Gemma-4-E4B-MoonBit-1.0-LoRA)
+
+### 从 Hugging Face 加载语料
 
 ```python
 from datasets import load_dataset
 
-# 私有预发布阶段需已授权 HF 账号登录；正式公开发布后支持免登录直接加载
 cpt = load_dataset("wehhew/moonbit-corpus", "cpt_permissive", split="train")
 sft = load_dataset("wehhew/moonbit-corpus", "sft_permissive", split="train")
 rl  = load_dataset("wehhew/moonbit-corpus", "rl_verifiable", split="train")
@@ -120,17 +156,15 @@ uv run python scripts/run_full_harvest.py --output-dir ./data/full_scale --worke
 4. **Stage 3：CPT 构建**：`moonc` 1.0 编译检查和基于 AST 的旧版 `!` 语法安全迁移，启发式清洗，MinHash 近重复去重，AST FIM 片段提取，单簇不超过 8% 的封顶。
 5. **Stage 4：SFT 构建**：从源码签名生成样本（`docstring_to_code`），基于编译器诊断合成修复样本（`compiler_repair`），全部经 `moon check --deny-warn` 验证。
 6. **Stage 5：RLVR 构建与奖励服务**：构建多文件任务，配正向参考探针、常量桩负向探针和 AST/词法反作弊扫描，在 `configs/empty_wasm_policy.json`（`{}`）零权限 Wasm 环境中执行（`verl` 用 `compute_score`，`TRL` 用 `trl_reward_func`）。
-7. **Stage 6：5 层质检、HF 打包与代理消融**：自动生成 `quality_report.json`、`THIRD_PARTY_NOTICES.md`、`spot_check_samples.md`，本地 `datasets.load_dataset` 校验，以及多家族 7B/8B 四阶段真机消融（`Baseline -> +CPT -> +SFT -> +RLVR`，支持 vLLM 批量推理与 Liger-Kernel 纯 BF16 训练）。
+7. **Stage 6：5 层质检、HF 打包与代理消融**：自动生成 `quality_report.json`、`THIRD_PARTY_NOTICES.md`、`spot_check_samples.md`，本地 `datasets.load_dataset` 校验，以及多家族四阶段真机消融（`Baseline -> +CPT -> +SFT -> +RLVR`，支持 vLLM 批量推理与 Liger-Kernel 纯 BF16 训练）。
 
 ---
 
-## 5. 路线图与算力赞助
+## 5. 开放排行榜、社区语料共建与路线图
 
-- **双模型家族收官**：以完全一致的超参数补齐 `Qwen/Qwen2.5-Coder-7B` 完整四阶段消融（当前 Baseline `2.17%` 已锁定）。
-- **满轮训练与大模型扩展**：突破当前 8.2% CPT / 0.44 轮 SFT 代理预算，推进**全量 1+ Epoch CPT（47.63M tokens）**、**多轮 SFT**、**更大 GRPO 组数（`G=8`）**以及 **12B–32B** 基座（`Gemma-4-12B`、`Qwen2.5-Coder-32B`）。
-- **开源权重发布**：开放经 Wasm 实测验证的 MoonBit 1.0 LoRA（及 GGUF 量化权重），让 MoonBit 开发者本地一行命令即可体验。
-
-> **算力赞助说明**：当前 736 题全量验证均基于个人 Google Colab L4 算力完成。如果您愿意赞助 A100/H100 算力用于满轮 7B/8B/32B MoonBit 1.0 开源权重训练，欢迎通过 [GitHub Sponsors](https://github.com/sponsors/wehhew) 支持或在 Issue 中联系。
+- **开放社区排行榜**：欢迎提交任意开源、闭源或自训模型（DeepSeek / Claude / GPT / Qwen / Gemma 等）在锁死 736 题 MoonBit 1.0 基准（`Greedy @1`、`max_new_tokens=512`、零重试、零泄露）上的实测结果，向 [`wehhew/moonbit-corpus-site`](https://github.com/wehhew/moonbit-corpus-site/pulls) 提交 `metrics/benchmarks.json` PR 即可上榜。
+- **推荐宽松协议数据源**：欢迎向 [`configs/community_sources.yaml`](configs/community_sources.yaml) 提 PR 推荐更多宽松协议 MoonBit 1.0 仓库（仅交清单不交源码，自动过 `mbcorpus precheck-incoming` 4 层预查重门禁）。
+- **满轮训练与大模型扩展**：突破当前单卡 L4 非满轮代理预算（8.2% CPT / 0.44 轮 SFT），推进**全量 1+ Epoch CPT（47.63M tokens）**、**多轮 SFT**、**更大 GRPO 组数（`G=8`）**以及 **12B–32B** 基座。欢迎在 Issue 中交流算力或面向其他新兴语言/私有 DSL 的编译器验证语料与 RLVR 沙箱合作。
 
 ---
 
