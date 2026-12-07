@@ -23,7 +23,7 @@ import gc
 import json
 from pathlib import Path
 import tempfile
-from typing import Any, Iterable, Mapping, Sequence
+from typing import Any, Iterable, Literal, Mapping, Sequence
 
 import datasets
 from huggingface_hub import HfApi
