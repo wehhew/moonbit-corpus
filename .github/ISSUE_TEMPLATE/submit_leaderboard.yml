@@ -1,0 +1,39 @@
+name: Submit Open Leaderboard Result
+description: Submit a model's verified 736-task MoonBit 1.0 holdout evaluation result for the public dashboard.
+title: "[Leaderboard]: "
+labels: ["leaderboard"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Welcome to the **MoonBit 1.0 Open Leaderboard** (`https://wehhew.github.io/moonbit-corpus-site/`)!
+        You can open this issue or directly submit a PR to `wehhew/moonbit-corpus-site` updating `metrics/benchmarks.json`.
+  - type: input
+    id: model_name
+    attributes:
+      label: Model Identifier
+      placeholder: "e.g. Qwen/Qwen2.5-Coder-32B-Instruct or org/custom-moonbit-model"
+    validations:
+      required: true
+  - type: textarea
+    id: scores
+    attributes:
+      label: Locked 736-Task Holdout Metrics (Greedy @1, max_new_tokens=512, 0 Retries)
+      description: Report overall pass@1, compile@1, strict_compile@1 (`--deny-warn`), and per-benchmark breakdown (HumanEval 154, MBPP 355, McEval-Hard 227).
+      value: |
+        - Overall `pass@1` (736):
+        - `compile@1`:
+        - `strict_compile@1` (`--deny-warn`):
+        - HumanEval-MoonBit (154):
+        - MBPP-MoonBit (355):
+        - McEval-Hard-MoonBit (227):
+        - Hardware & Precision:
+    validations:
+      required: true
+  - type: textarea
+    id: proof
+    attributes:
+      label: Reproducibility Artifacts
+      description: Link to `metrics.json`, evaluation command, checkpoint URL (if open weights), and confirmation that `leaked_training_docs = 0`.
+    validations:
+      required: true
