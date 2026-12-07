@@ -6,6 +6,7 @@
 
 [![在线评测看板](https://img.shields.io/badge/Dashboard-在线实测看板-2563EB?style=flat&logo=googlechrome&logoColor=white)](https://wehhew.github.io/moonbit-corpus-site/)
 [![Hugging Face 数据集（私有预发布）](https://img.shields.io/badge/Hugging_Face-私有预发布-gray?style=flat&logo=huggingface&logoColor=white)](https://huggingface.co/datasets/wehhew/moonbit-corpus)
+[![魔搭社区镜像（私有预发布）](https://img.shields.io/badge/ModelScope-魔搭私有预发布-gray?style=flat)](https://modelscope.cn/datasets/wehhew/moonbit-corpus)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![MoonBit 1.0](https://img.shields.io/badge/Toolchain-MoonBit_1.0_(moonc_v1.0.0--rc1+)-7B61FF)](https://www.moonbitlang.com/)
 
@@ -163,12 +164,11 @@ uv run python scripts/run_full_harvest.py --output-dir ./data/full_scale --worke
 
 ---
 
-## 5. 开放排行榜、路线图与算力赞助
+## 5. 开放排行榜、社区语料共建与路线图
 
 - **开放社区排行榜**：欢迎提交任意开源、闭源或自训模型（DeepSeek / Claude / GPT / Qwen / Gemma 等）在锁死 736 题 MoonBit 1.0 基准（`Greedy @1`、`max_new_tokens=512`、零重试、零泄露）上的实测结果，向 [`wehhew/moonbit-corpus-site`](https://github.com/wehhew/moonbit-corpus-site/pulls) 提交 `metrics/benchmarks.json` PR 即可上榜。
-- **满轮训练与大模型扩展**：突破当前单卡 L4 非满轮代理预算（8.2% CPT / 0.44 轮 SFT），推进**全量 1+ Epoch CPT（47.63M tokens）**、**多轮 SFT**、**更大 GRPO 组数（`G=8`）**以及 **12B–32B** 基座。
-
-> **算力赞助与技术合作**：每赞助 $50 约可支持 **+1 轮完整 47.63M CPT epoch** 或 **+500 道新增 Wasm RLVR 可验证题**（将在展示站首页、README 与 HF Dataset Card 置顶 `Compute Sponsored by` 致谢）。欢迎通过 [GitHub Sponsors](https://github.com/sponsors/wehhew) 支持，或在 Issue 中探讨面向其他新兴语言/私有 DSL 的编译器验证语料与 RLVR 沙箱定制合作。
+- **推荐宽松协议数据源**：欢迎向 [`configs/community_sources.yaml`](configs/community_sources.yaml) 提 PR 推荐更多宽松协议 MoonBit 1.0 仓库（仅交清单不交源码，自动过 `mbcorpus precheck-incoming` 4 层预查重门禁）。
+- **满轮训练与大模型扩展**：突破当前单卡 L4 非满轮代理预算（8.2% CPT / 0.44 轮 SFT），推进**全量 1+ Epoch CPT（47.63M tokens）**、**多轮 SFT**、**更大 GRPO 组数（`G=8`）**以及 **12B–32B** 基座。欢迎在 Issue 中交流算力或面向其他新兴语言/私有 DSL 的编译器验证语料与 RLVR 沙箱合作。
 
 ---
 

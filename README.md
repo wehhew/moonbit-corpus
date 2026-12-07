@@ -6,6 +6,7 @@
 
 [![Live Dashboard](https://img.shields.io/badge/Dashboard-Live_Benchmarks-2563EB?style=flat&logo=googlechrome&logoColor=white)](https://wehhew.github.io/moonbit-corpus-site/)
 [![Hugging Face Dataset (Private Pre-Release)](https://img.shields.io/badge/Hugging_Face-Private_Pre--Release-gray?style=flat&logo=huggingface&logoColor=white)](https://huggingface.co/datasets/wehhew/moonbit-corpus)
+[![ModelScope Mirror (Private Pre-Release)](https://img.shields.io/badge/ModelScope-Private_Pre--Release-gray?style=flat)](https://modelscope.cn/datasets/wehhew/moonbit-corpus)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![MoonBit 1.0](https://img.shields.io/badge/Toolchain-MoonBit_1.0_(moonc_v1.0.0--rc1+)-7B61FF)](https://www.moonbitlang.com/)
 
@@ -163,12 +164,11 @@ uv run python scripts/run_full_harvest.py --output-dir ./data/full_scale --worke
 
 ---
 
-## 5. Open Leaderboard, Roadmap & Compute Sponsorship
+## 5. Open Leaderboard, Community Sources & Roadmap
 
 - **Open Community Leaderboard**: Evaluate any open, frontier, or fine-tuned model (DeepSeek, Claude, GPT, Qwen, Gemma, or custom checkpoints) on our locked 736-task MoonBit 1.0 benchmark (`Greedy @1`, `max_new_tokens=512`, zero retries, zero leaks) and open a PR to [`wehhew/moonbit-corpus-site`](https://github.com/wehhew/moonbit-corpus-site/pulls) (`metrics/benchmarks.json`) to appear on the live dashboard.
-- **Full-Epoch & Scaling Roadmap**: Scale beyond our current partial-epoch single-L4 proxy budget (`8.2%` CPT / `0.44` ep SFT) to **full-epoch CPT (47.63M tokens)**, **multi-epoch SFT**, **larger GRPO group sizes (`G=8`)**, and **12B–32B** backbones.
-
-> **Sponsor Compute & Collaboration**: Every $50 sponsored funds roughly **+1 full 47.63M CPT epoch** or **+500 new Wasm-verified RLVR tasks** (featured `Compute Sponsored by` credit on the live dashboard, README, and HF Dataset Card). Support via [GitHub Sponsors](https://github.com/sponsors/wehhew) or open an issue to discuss custom compiler-verified corpus / RLVR sandbox pipelines for other languages or DSLs.
+- **Contribute Permissive Sources**: Suggest additional permissive MoonBit 1.0 repositories via [`configs/community_sources.yaml`](configs/community_sources.yaml) (manifest-only, screened by our 4-layer pre-cleaning dedup CLI `mbcorpus precheck-incoming`).
+- **Full-Epoch & Scaling Roadmap**: Scale beyond our current partial-epoch single-L4 proxy budget (`8.2%` CPT / `0.44` ep SFT) to **full-epoch CPT (47.63M tokens)**, **multi-epoch SFT**, **larger GRPO group sizes (`G=8`)**, and **12B–32B** backbones. Open an issue to discuss compute or custom compiler-verified corpus / RLVR sandbox collaborations.
 
 ---
 
