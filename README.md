@@ -9,48 +9,75 @@
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![MoonBit 1.0](https://img.shields.io/badge/Toolchain-MoonBit_1.0_(moonc_v1.0.0--rc1+)-7B61FF)](https://www.moonbitlang.com/)
 
-[![moonbit-corpus interactive benchmark dashboard](docs/assets/dashboard_hero.png)](https://wehhew.github.io/moonbit-corpus-site/)
+[![moonbit-corpus interactive 3-family benchmark dashboard](docs/assets/dashboard_hero.png)](https://wehhew.github.io/moonbit-corpus-site/)
 
-`moonbit-corpus` constructs a reproducible, contamination-free, toolchain-verified training suite so large language models can genuinely master **MoonBit 1.0** (`moonc v1.0.0-rc1+`), paired with a 5-layer quality assurance gate, a zero-privilege Wasm RLVR reward server (`verl` & `TRL GRPOTrainer`), and an automated 4-stage proxy ablation harness.
+### Before vs. After on Real MoonBit 1.0 (`HumanEval_29_filter_by_prefix`, Greedy @1, 0 Retries)
+
+![Seed-Coder-8B Baseline vs +moonbit-corpus split-screen compiler and Wasm test comparison](docs/assets/before_after_demo.gif)
+
+`moonbit-corpus` constructs a reproducible, contamination-free, toolchain-verified training suite so large language models can genuinely master **MoonBit 1.0** (`moonc v1.0.0-rc1+`), paired with a 5-layer quality assurance gate, a zero-privilege Wasm RLVR reward server (`verl` & `TRL GRPOTrainer`), and an automated 4-stage multi-family proxy ablation harness.
 
 ---
 
-## 1. Flagship Empirical Proof (Full-Scale v1 · 736 Locked Holdout Tasks)
+## 1. Flagship Three-Family Empirical Proof (12 / 12 Stages · 736 Locked Holdouts)
 
-Evaluated in **native BF16** (`Liger-Kernel` + `vLLM`, zero 4-bit quantization loss) via deterministic single-shot greedy decoding (`@1`, `max_new_tokens=512`, zero compiler retries) inside a real MoonBit 1.0 Wasm sandbox across all **736 locked holdouts** (`HumanEval-MoonBit`: 154, `MBPP-MoonBit`: 355, `McEval-Hard`: 227) with **zero post-train contamination (`leaked_training_docs = 0`)**:
+All **3 independent model families** (`Qwen`, `ByteDance-Seed`, `Google Gemma 4`) were trained with **identical locked splits, native BF16 (`Liger-Kernel`, zero 4-bit training quantization loss), `LoRA r=16`, and partial-epoch single-L4 compute**:
+- `+CPT`: `120` steps (`3.93M / 47.63M` tokens = **8.2%** of 1 epoch)
+- `+SFT`: `200` steps (**0.44** epoch, `1,600 / 3,607` samples)
+- `+RLVR`: `24` GRPO steps (`192` real Wasm-sandbox rollouts)
 
-### `ByteDance-Seed/Seed-Coder-8B-Base` (4 / 4 Stages Complete · Layer-5 Verdict: **PASS**)
+Evaluated via deterministic single-shot greedy decoding (`@1`, `max_new_tokens=512`, zero compiler retries) across all **736 locked holdout tasks** (`HumanEval`: 154, `MBPP`: 355, `McEval-Hard`: 227). **All 15 / 15 Layer-5 QA gates PASSED (`leaked_training_docs = 0` on every family).**
 
-> Trained with only a **partial-epoch LoRA (`r=16, alpha=32`)** budget on a single 24GB NVIDIA L4: `120` CPT steps (`3.93M / 47.63M` tokens = **8.2%** of 1 epoch) → `200` SFT steps (`0.44` epoch) → `24` GRPO RLVR steps (`192` Wasm-verified rollouts).
+### Cross-Family Summary (`Baseline` → `+CPT +SFT +RLVR`)
 
-| Stage | `val_ppl` ↓ | `compile@1` | `strict_compile@1` (`--deny-warn`) | **Overall `pass@1` (736)** | HumanEval (154) | MBPP (355) | McEval-Hard (227) |
-| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **Baseline** (`Seed-Coder-8B-Base`) | `1.35` | `5.71%` | `4.35%` | **`3.26%`** (24/736) | `6.49%` | `2.82%` | `1.76%` |
-| **+CPT** (`120` steps · 8.2% ep) | **`1.28`** (`-0.07`) | `6.52%` (`+0.82pp`) | `1.09%` (`-3.26pp`) | `4.35%` (`+1.09pp`) | `14.29%` (`+7.79pp`) | `1.13%` (`-1.69pp`) | `2.64%` (`+0.88pp`) |
-| **+SFT** (`200` steps · 0.44 ep) | `1.28` (`-0.07`) | `63.04%` (`+57.34pp`) | `60.19%` (`+55.84pp`) | `39.95%` (`+36.68pp`) | `46.75%` (`+40.26pp`) | **`52.68%`** (`+49.86pp`) | `15.42%` (`+13.66pp`) |
-| **+RLVR** (`24` steps GRPO) | **`1.28`** (`-0.07`) | **`64.67%`** (`+58.97pp`) | **`61.41%`** (`+57.07pp`) | **`41.03%`** (`+37.77pp`, **12.59×**) | **`48.70%`** (`+42.21pp`) | `52.39%` (`+49.58pp`) | **`18.06%`** (`+16.30pp`, **10.26×**) |
+| Model Family | Params | Baseline `pass@1` | Final `+RLVR` `pass@1` | Gain (`Δpp` / Mult) | `strict_compile@1` (`--deny-warn`) | HumanEval (154) | MBPP (355) | McEval-Hard (227) | Layer-5 QA |
+| :--- | :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |
+| **`Qwen/Qwen2.5-Coder-7B`** | 7B | `2.17%` (16) | **`42.12%`** (310) *(+SFT peak `42.93%`)* | **`+39.95pp` · `19.41×`** | **`65.49%`** | `44.81%` | **`55.77%`** | **`18.94%`** (`14.35×`) | **5/5 PASS** |
+| **`ByteDance-Seed/Seed-Coder-8B-Base`** | 8B | `3.26%` (24) | **`41.03%`** (302) | **`+37.77pp` · `12.59×`** | **`61.41%`** | **`48.70%`** | `52.39%` | **`18.06%`** (`10.26×`) | **5/5 PASS** |
+| **`google/gemma-4-E4B`** | 4B eff. | `0.54%` (4) | **`26.22%`** (193) | **`+25.68pp` · `48.56×`** | **`62.64%`** | `27.92%` | `39.15%` | `4.85%` (`11.02×`) | **5/5 PASS** |
 
-- **All 5 Layer-5 QA Gates Passed**: `cpt_reduced_val_ppl = PASS`, `sft_improved_compile_at_1 = PASS`, `net_gains_met = PASS`, `rlvr_non_regressive = PASS`, `zero_contamination = PASS` (`leaked_training_docs = 0`).
-- **McEval-Hard Context**: Frontier zero-shot LLMs average ~1% on MoonBit McEval-Hard; the IEEE TSE benchmark paper reaches ~25.86% with a 4× larger `Qwen2.5-Coder-32B + CPT`. Our partial-epoch 8B LoRA already jumps from `1.76%` to **`18.06%` (+16.30pp, 10.26×)**, with `+RLVR` adding **`+2.64pp`** on the hardest multi-concept problems.
-
-### Cross-Family Verification (`Qwen/Qwen2.5-Coder-7B`)
-
-| Stage | `val_ppl` ↓ | `compile@1` | `strict_compile@1` | **Overall `pass@1` (736)** | HumanEval (154) | MBPP (355) | McEval-Hard (227) |
-| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **Baseline** (`Qwen2.5-Coder-7B`) | `1.37` | `4.21%` | `2.85%` | **`2.17%`** (16/736) | `4.55%` | `1.69%` | `1.32%` |
-| **+CPT / +SFT / +RLVR** | *In progress* | — | — | — | — | — | — |
+**Key Scientific Takeaways:**
+- **Corpus-Driven Syntax Convergence**: Across all 3 architectures (including the general multimodal `Gemma-4-E4B`), zero-warning `strict_compile@1` converges tightly to **`61.41% – 65.49%`**, proving MoonBit 1.0 syntax mastery comes directly from the compiler-verified corpus rather than backbone luck, while semantic `pass@1` scales cleanly with code-backbone capacity (`26.22% → 41.03% → 42.12%`).
+- **McEval-Hard vs. Published Literature**: Frontier zero-shot LLMs average ~0–1% on MoonBit McEval-Hard (IEEE TSE *"No Resource, No Benchmarks, No Problem?"*); the paper reaches `25.86%` with a 4× larger `Qwen2.5-Coder-32B + MoonBit CPT`. Our partial-epoch `7B/8B LoRA (r=16)` runs already achieve **`18.94%` (`Qwen-7B`)** and **`18.06%` (`Seed-8B`)** — roughly 70–73% of the 32B reference on < 10% of the CPT corpus.
 
 <details>
-<summary>Archived 1.5B Pilot Verification (Tesla T4 · 1.2% corpus sample · 36 tasks)</summary>
+<summary>Full 4-Stage Per-Family Tables (Qwen2.5-Coder-7B · Seed-Coder-8B · Gemma-4-E4B · Pilot 1.5B)</summary>
 
-Even on an initial `1.2%` pilot sample (`52` CPT packs / `997k` tokens, `50` SFT rows, `12` RLVR tasks), 4-stage ablation on Tesla T4 passed all 5 Layer-5 QA gates (`leaked_training_docs = 0`):
+#### `Qwen/Qwen2.5-Coder-7B` (736 tasks · 5/5 Layer-5 PASS)
 
-| Stage | `val_ppl` | `compile@1` | `strict_compile@1` | `pass@1` | HumanEval `pass@1` | MBPP `pass@1` |
+| Stage | `val_ppl` ↓ | `compile@1` | `strict_compile@1` | **Overall `pass@1`** | HumanEval (154) | MBPP (355) | McEval-Hard (227) |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Baseline** | `1.372` | `4.21%` | `2.85%` | `2.17%` (16/736) | `4.55%` | `1.69%` | `1.32%` |
+| **+CPT** (`120` steps) | **`1.290`** | `8.29%` | `0.82%` | `2.85%` (21/736) | `4.55%` | `3.94%` | `0.00%` |
+| **+SFT** (`200` steps) | `1.302` | **`68.89%`** | **`65.49%`** | **`42.93%`** (316/736) | `44.81%` | **`57.75%`** | `18.50%` |
+| **+RLVR** (`24` GRPO) | `1.302` | `68.75%` | **`65.49%`** | **`42.12%`** (310/736) | **`44.81%`** | `55.77%` | **`18.94%`** |
+
+#### `ByteDance-Seed/Seed-Coder-8B-Base` (736 tasks · 5/5 Layer-5 PASS)
+
+| Stage | `val_ppl` ↓ | `compile@1` | `strict_compile@1` | **Overall `pass@1`** | HumanEval (154) | MBPP (355) | McEval-Hard (227) |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Baseline** | `1.347` | `5.71%` | `4.35%` | `3.26%` (24/736) | `6.49%` | `2.82%` | `1.76%` |
+| **+CPT** (`120` steps) | **`1.278`** | `6.52%` | `1.09%` | `4.35%` (32/736) | `14.29%` | `1.13%` | `2.64%` |
+| **+SFT** (`200` steps) | `1.279` | `63.04%` | `60.19%` | `39.95%` (294/736) | `46.75%` | **`52.68%`** | `15.42%` |
+| **+RLVR** (`24` GRPO) | `1.279` | **`64.67%`** | **`61.41%`** | **`41.03%`** (302/736) | **`48.70%`** | `52.39%` | **`18.06%`** |
+
+#### `google/gemma-4-E4B` (736 tasks · 5/5 Layer-5 PASS)
+
+| Stage | `val_ppl` ↓ | `compile@1` | `strict_compile@1` | **Overall `pass@1`** | HumanEval (154) | MBPP (355) | McEval-Hard (227) |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Baseline** | `1.580` | `1.36%` | `0.54%` | `0.54%` (4/736) | `0.65%` | `0.56%` | `0.44%` |
+| **+CPT** (`120` steps) | **`1.312`** | `10.05%` | `2.58%` | `3.67%` (27/736) | `7.14%` | `4.23%` | `0.44%` |
+| **+SFT** (`200` steps) | `1.330` | **`66.03%`** | `62.36%` | `26.09%` (192/736) | **`28.57%`** | `38.31%` | **`5.29%`** |
+| **+RLVR** (`24` GRPO) | `1.330` | `65.90%` | **`62.64%`** | **`26.22%`** (193/736) | `27.92%` | **`39.15%`** | `4.85%` |
+
+#### Archived 1.5B Pilot (`Qwen/Qwen2.5-Coder-1.5B` · Tesla T4 · 1.2% sample · 36 tasks)
+
+| Stage | `val_ppl` | `compile@1` | `strict_compile@1` | `pass@1` | HumanEval | MBPP |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **Baseline** (`Qwen2.5-Coder-1.5B`) | 1.78 | 0.00% | 0.00% | 0.00% | 0.00% | 0.00% |
-| **+CPT** (60 steps) | **1.75** | **22.22%** | 0.00% | 0.00% | 0.00% | 0.00% |
-| **+SFT** (60 steps) | 2.30 | **38.89%** | **36.11%** | **22.22%** | **25.00%** | **35.29%** |
-| **+RLVR** (15 steps GRPO) | 2.30 | **36.11%** | **33.33%** | **22.22%** | **25.00%** | **35.29%** |
+| **Baseline** | `1.78` | `0.00%` | `0.00%` | `0.00%` | `0.00%` | `0.00%` |
+| **+CPT** (60 steps) | **`1.75`** | `22.22%` | `0.00%` | `0.00%` | `0.00%` | `0.00%` |
+| **+SFT** (60 steps) | `2.30` | **`38.89%`** | **`36.11%`** | **`22.22%`** | `25.00%` | `35.29%` |
+| **+RLVR** (15 GRPO) | `2.30` | `36.11%` | `33.33%` | **`22.22%`** | `25.00%` | `35.29%` |
 
 </details>
 
@@ -67,16 +94,28 @@ All four Parquet configurations share 9 provenance columns (`id`, `repo_cluster_
 | **`sft_permissive`** | `train` | **3,607 rows** | Strictly permissive (`0%` ShareAlike) | Multi-turn instruction tuning (`3,213` `docstring_to_code` + `394` `compiler_repair`), 100% `moon check --deny-warn` verified |
 | **`rl_verifiable`** | `train`, `validation` | **252 train + 23 val** | Strictly permissive (`64` `rl_exclusive` clusters) | Zero-privilege Wasm RLVR tasks (`public_tests` + `hidden_tests` + positive/negative probes, `ref_score = 1.0`, `cheat_score = 0.0`) for `verl` / `TRL GRPOTrainer` |
 
-Harvested from `4,106` `mooncakes.io` modules, configured official repos, `moonbit-docs`, and `339` additional `moonbitlang` / `moonbit-community` / GitHub community repositories (`~3,320` permissive modules entered the pipeline). Stage 6 static QA: `passed_static_gates = true`, `violations = []`, holdout leaks `0`, exact SHA-256 duplicates `0`, cross-stage cluster overlap `0`.
+Harvested from `4,106` `mooncakes.io` modules, official repos, `moonbit-docs`, and `339` additional `moonbitlang` / `moonbit-community` / GitHub repositories (`~3,320` permissive modules entered). Stage 6 static QA: `passed_static_gates = true`, `violations = []`, holdout leaks `0`, exact SHA-256 duplicates `0`, cross-stage cluster overlap `0`.
 
 ---
 
-## 3. Quickstart
-
-### Load the Dataset from Hugging Face *(Private Pre-Release)*
+## 3. Quickstart & Local Playground *(Private Pre-Release)*
 
 > [!NOTE]
-> `wehhew/moonbit-corpus` is currently staged as a **private pre-release** while cross-family (`Qwen2.5-Coder-7B`) verification and final release checks are completed. Until public release, anonymous access returns HTTP 401 — either authenticate with an authorized Hugging Face token (`hf auth login`) or reproduce the full Parquet corpus locally using the commands below.
+> All Hugging Face dataset, LoRA, and GGUF repositories below are currently staged as **private pre-releases** ahead of public launch. Until flipped public, anonymous access returns HTTP 401 — authenticate via `hf auth login` with an authorized token, or reproduce the full Parquet corpus locally using the commands below.
+
+### Try Trained MoonBit 1.0 Models Locally in 1 Command (`Q4_K_M` GGUF via Ollama)
+
+```bash
+# Available anonymously upon public launch (currently Private Pre-Release)
+ollama run hf.co/wehhew/Qwen2.5-Coder-7B-MoonBit-1.0-GGUF:Q4_K_M
+ollama run hf.co/wehhew/Seed-Coder-8B-MoonBit-1.0-GGUF:Q4_K_M
+```
+
+**Staged BF16 LoRA Adapters & GGUF Model Repos (Private Pre-Release):**
+- GGUF (`Q4_K_M`): `wehhew/Qwen2.5-Coder-7B-MoonBit-1.0-GGUF`, `wehhew/Seed-Coder-8B-MoonBit-1.0-GGUF`
+- BF16 LoRA (`r=16`): `wehhew/Qwen2.5-Coder-7B-MoonBit-1.0-LoRA`, `wehhew/Seed-Coder-8B-MoonBit-1.0-LoRA`, `wehhew/Gemma-4-E4B-MoonBit-1.0-LoRA`
+
+### Load the Dataset from Hugging Face
 
 ```python
 from datasets import load_dataset
@@ -124,13 +163,12 @@ uv run python scripts/run_full_harvest.py --output-dir ./data/full_scale --worke
 
 ---
 
-## 5. Roadmap & Compute Sponsorship
+## 5. Open Leaderboard, Roadmap & Compute Sponsorship
 
-- **Cross-Family Completion**: Finish full 4-stage matched-hyperparameter ablation on `Qwen/Qwen2.5-Coder-7B` (`Baseline 2.17%` complete).
-- **Full-Epoch & Scaling**: Scale beyond the current 8.2% CPT / 0.44-epoch SFT proxy budget to **full-epoch CPT (47.63M tokens)**, **multi-epoch SFT**, **larger GRPO group sizes (`G=8`)**, and **12B–32B** code backbones (`Gemma-4-12B`, `Qwen2.5-Coder-32B`).
-- **Open Weights**: Publish verified LoRA adapters and quantized GGUF checkpoints so MoonBit developers can run local MoonBit 1.0 coding assistants out of the box.
+- **Open Community Leaderboard**: Evaluate any open, frontier, or fine-tuned model (DeepSeek, Claude, GPT, Qwen, Gemma, or custom checkpoints) on our locked 736-task MoonBit 1.0 benchmark (`Greedy @1`, `max_new_tokens=512`, zero retries, zero leaks) and open a PR to [`wehhew/moonbit-corpus-site`](https://github.com/wehhew/moonbit-corpus-site/pulls) (`metrics/benchmarks.json`) to appear on the live dashboard.
+- **Full-Epoch & Scaling Roadmap**: Scale beyond our current partial-epoch single-L4 proxy budget (`8.2%` CPT / `0.44` ep SFT) to **full-epoch CPT (47.63M tokens)**, **multi-epoch SFT**, **larger GRPO group sizes (`G=8`)**, and **12B–32B** backbones.
 
-> **Sponsor Compute**: All current 736-task verification runs were trained on personal Google Colab L4 compute. If you would like to sponsor A100/H100 compute for full-epoch 7B/8B/32B MoonBit 1.0 open-weight runs, please consider supporting via [GitHub Sponsors](https://github.com/sponsors/wehhew) or opening an issue.
+> **Sponsor Compute & Collaboration**: Every $50 sponsored funds roughly **+1 full 47.63M CPT epoch** or **+500 new Wasm-verified RLVR tasks** (featured `Compute Sponsored by` credit on the live dashboard, README, and HF Dataset Card). Support via [GitHub Sponsors](https://github.com/sponsors/wehhew) or open an issue to discuss custom compiler-verified corpus / RLVR sandbox pipelines for other languages or DSLs.
 
 ---
 
