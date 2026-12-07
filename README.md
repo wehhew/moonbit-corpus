@@ -5,8 +5,8 @@
 > Compiler- and Wasm-sandbox-verified **MoonBit 1.0** LLM training corpus (**CPT**, **SFT**, and verifiable **RLVR**), built strictly from official and community permissive open-source MoonBit repositories.
 
 [![Live Dashboard](https://img.shields.io/badge/Dashboard-Live_Benchmarks-2563EB?style=flat&logo=googlechrome&logoColor=white)](https://wehhew.github.io/moonbit-corpus-site/)
-[![Hugging Face Dataset (Private Pre-Release)](https://img.shields.io/badge/Hugging_Face-Private_Pre--Release-gray?style=flat&logo=huggingface&logoColor=white)](https://huggingface.co/datasets/wehhew/moonbit-corpus)
-[![ModelScope Mirror (Private Pre-Release)](https://img.shields.io/badge/ModelScope-Private_Pre--Release-gray?style=flat)](https://modelscope.cn/datasets/wehhew/moonbit-corpus)
+[![Hugging Face Dataset](https://img.shields.io/badge/Hugging_Face-Datasets-FFD21E?style=flat&logo=huggingface&logoColor=black)](https://huggingface.co/datasets/wehhew/moonbit-corpus)
+[![ModelScope Mirror](https://img.shields.io/badge/ModelScope-Dataset_Mirror-624AFF?style=flat)](https://modelscope.cn/datasets/wehhew/moonbit-corpus)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![MoonBit 1.0](https://img.shields.io/badge/Toolchain-MoonBit_1.0_(moonc_v1.0.0--rc1+)-7B61FF)](https://www.moonbitlang.com/)
 
@@ -99,29 +99,25 @@ Harvested from `4,106` `mooncakes.io` modules, official repos, `moonbit-docs`, a
 
 ---
 
-## 3. Quickstart & Local Playground *(Private Pre-Release)*
-
-> [!NOTE]
-> All Hugging Face dataset, LoRA, and GGUF repositories below are currently staged as **private pre-releases** ahead of public launch. Until flipped public, anonymous access returns HTTP 401 — authenticate via `hf auth login` with an authorized token, or reproduce the full Parquet corpus locally using the commands below.
+## 3. Quickstart & Local Playground
 
 ### Try Trained MoonBit 1.0 Models Locally in 1 Command (`Q4_K_M` GGUF via Ollama)
 
 ```bash
-# Available anonymously upon public launch (currently Private Pre-Release)
+# Direct via Hugging Face
 ollama run hf.co/wehhew/Qwen2.5-Coder-7B-MoonBit-1.0-GGUF:Q4_K_M
 ollama run hf.co/wehhew/Seed-Coder-8B-MoonBit-1.0-GGUF:Q4_K_M
 ```
 
-**Staged BF16 LoRA Adapters & GGUF Model Repos (Private Pre-Release):**
-- GGUF (`Q4_K_M`): `wehhew/Qwen2.5-Coder-7B-MoonBit-1.0-GGUF`, `wehhew/Seed-Coder-8B-MoonBit-1.0-GGUF`
-- BF16 LoRA (`r=16`): `wehhew/Qwen2.5-Coder-7B-MoonBit-1.0-LoRA`, `wehhew/Seed-Coder-8B-MoonBit-1.0-LoRA`, `wehhew/Gemma-4-E4B-MoonBit-1.0-LoRA`
+**Public Open-Weight Checkpoints:**
+- GGUF (`Q4_K_M`): [`wehhew/Qwen2.5-Coder-7B-MoonBit-1.0-GGUF`](https://huggingface.co/wehhew/Qwen2.5-Coder-7B-MoonBit-1.0-GGUF), [`wehhew/Seed-Coder-8B-MoonBit-1.0-GGUF`](https://huggingface.co/wehhew/Seed-Coder-8B-MoonBit-1.0-GGUF)
+- BF16 LoRA (`r=16`): [`wehhew/Qwen2.5-Coder-7B-MoonBit-1.0-LoRA`](https://huggingface.co/wehhew/Qwen2.5-Coder-7B-MoonBit-1.0-LoRA), [`wehhew/Seed-Coder-8B-MoonBit-1.0-LoRA`](https://huggingface.co/wehhew/Seed-Coder-8B-MoonBit-1.0-LoRA), [`wehhew/Gemma-4-E4B-MoonBit-1.0-LoRA`](https://huggingface.co/wehhew/Gemma-4-E4B-MoonBit-1.0-LoRA)
 
 ### Load the Dataset from Hugging Face
 
 ```python
 from datasets import load_dataset
 
-# Requires authorized HF access during private pre-release (anonymous access enabled upon public release)
 cpt = load_dataset("wehhew/moonbit-corpus", "cpt_permissive", split="train")
 sft = load_dataset("wehhew/moonbit-corpus", "sft_permissive", split="train")
 rl  = load_dataset("wehhew/moonbit-corpus", "rl_verifiable", split="train")
