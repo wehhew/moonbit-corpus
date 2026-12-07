@@ -88,3 +88,57 @@ jobs:
 
       - name: Run fatal Python lint checks (ruff E9/F63/F7/F82)
         run: uvx ruff check --select E9,F63,F7,F82 src scripts tests
+
+  verify-wheel-install:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install MoonBit toolchain
+        uses: hustcer/setup-moonbit@v1
+
+      - name: Set up uv & Python
+        uses: astral-sh/setup-uv@v4
+        with:
+          python-version: "3.12"
+
+      - name: Build self-contained wheel with bundled configs and mbt_core Wasm
+        run: |
+          moon -C mbt_core update
+          uv build --wheel --out-dir dist_wheel
+
+      - name: Install wheel into isolated venv and verify read-only site-packages execution
+        run: |
+          uv venv /tmp/mbcorpus_wheel_venv --python 3.12
+          uv pip install --python /tmp/mbcorpus_wheel_venv/bin/python dist_wheel/*.whl
+          SITE_PKG=$(/tmp/mbcorpus_wheel_venv/bin/python -c "import mbcorpus, pathlib; print(pathlib.Path(mbcorpus.__file__).resolve().parent)")
+          chmod -R a-w "$SITE_PKG"
+          trap 'chmod -R u+w "$SITE_PKG" 2>/dev/null || true' EXIT
+          cd /tmp
+          /tmp/mbcorpus_wheel_venv/bin/mbcorpus doctor
+          /tmp/mbcorpus_wheel_venv/bin/python -m mbcorpus.export.vllm_eval_worker --help
+          /tmp/mbcorpus_wheel_venv/bin/python -c "
+          from pathlib import Path
+          import tempfile
+          from mbcorpus._resources import BUNDLED_CONFIG_FILENAMES, get_config_path
+          from mbcorpus.mbt_bridge import MbtCoreBridge
+          from mbcorpus.rl_verifier.reward_server import RewardVerifierConfig
+          from mbcorpus.toolchain.snippet_pool import SnippetSandboxPool
+          for name in BUNDLED_CONFIG_FILENAMES:
+              assert get_config_path(name).is_file(), name
+          bridge = MbtCoreBridge()
+          wasm = bridge.ensure_built()
+          assert '_bundled' in wasm.parts, wasm
+          res = bridge.analyze_source('smoke.mbt', 'pub fn add(a : Int, b : Int) -> Int { a + b }\n')
+          assert res.get('has_parse_error') is False
+          cfg = RewardVerifierConfig.from_yaml()
+          assert cfg.wasm_policy_path.is_file()
+          assert cfg.pool_dir is not None
+          assert str(cfg.pool_dir).startswith(str(Path(tempfile.gettempdir()).resolve()))
+          with tempfile.TemporaryDirectory() as td:
+              pool = SnippetSandboxPool(pool_dir=Path(td), bridge=bridge, pool_size=1)
+              chk = pool.check_impl_only('pub fn ok(x : Int) -> Int { x + 1 }\n')
+              assert chk.passed
+          print('WHEEL_READONLY_VERIFY_OK')
+          "

@@ -11,6 +11,7 @@ import queue
 import threading
 from typing import Any, Mapping
 
+from mbcorpus._resources import get_empty_wasm_policy_path
 from mbcorpus.io_utils import force_rmtree, write_text_lf_nobom
 from mbcorpus.mbt_bridge import MbtCoreBridge, find_moon_binaries
 from mbcorpus.toolchain.win_job import run_bounded_subprocess
@@ -145,10 +146,7 @@ class SnippetSandboxPool:
         self.max_output_bytes = max_output_bytes
 
         if wasm_policy_path is None:
-            default_policy = self.bridge.repo_root / "configs" / "empty_wasm_policy.json"
-            if not default_policy.exists():
-                write_text_lf_nobom(default_policy, "{}\n")
-            self.wasm_policy_path = default_policy.resolve()
+            self.wasm_policy_path = get_empty_wasm_policy_path()
         else:
             self.wasm_policy_path = wasm_policy_path.resolve()
 

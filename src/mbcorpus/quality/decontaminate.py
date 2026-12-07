@@ -33,6 +33,7 @@ from typing import Any, Callable, Iterable, Literal, Mapping, Sequence
 
 import yaml
 
+from mbcorpus._resources import get_config_path
 from mbcorpus.export.eval_harness import (
     HoldoutBenchmarkTask,
     SweAgiBlocklist,
@@ -48,12 +49,8 @@ from mbcorpus.io_utils import (
 from mbcorpus.mbt_bridge import MbtCoreBridge, find_moon_binaries
 from mbcorpus.toolchain.win_job import run_bounded_subprocess
 
-DEFAULT_HOLDOUT_CONFIG: Path = (
-    Path(__file__).resolve().parents[3] / "configs" / "holdout_benchmarks.yaml"
-)
-DEFAULT_SOURCES_CONFIG: Path = (
-    Path(__file__).resolve().parents[3] / "configs" / "sources.yaml"
-)
+DEFAULT_HOLDOUT_CONFIG: Path = get_config_path("holdout_benchmarks.yaml")
+DEFAULT_SOURCES_CONFIG: Path = get_config_path("sources.yaml")
 
 DecontamReasonKind = Literal[
     "blocked_repo",

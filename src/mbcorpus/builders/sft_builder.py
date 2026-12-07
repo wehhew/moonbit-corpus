@@ -31,6 +31,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import yaml
 
+from mbcorpus._resources import get_config_path
 from mbcorpus.io_utils import (
     iter_project_files,
     read_text_bom_safe,
@@ -51,9 +52,7 @@ from mbcorpus.toolchain.win_job import run_bounded_subprocess
 
 SftTaskType = Literal["docstring_to_code", "compiler_repair", "verified_translation"]
 
-DEFAULT_SOURCES_CONFIG: Path = (
-    Path(__file__).resolve().parents[3] / "configs" / "sources.yaml"
-)
+DEFAULT_SOURCES_CONFIG: Path = get_config_path("sources.yaml")
 DEFAULT_MOONC_VERSION: str = "v1.0.0-rc1+3c0520448"
 
 SYSTEM_PROMPT_DOCSTRING_TO_CODE: str = (

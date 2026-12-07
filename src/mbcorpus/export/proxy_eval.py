@@ -38,6 +38,7 @@ from typing import Any, Callable, Iterator, Literal, Mapping, Sequence
 
 import polars as pl
 
+from mbcorpus._resources import get_config_path
 from mbcorpus.export.eval_harness import (
     HoldoutBenchmarkTask,
     adapt_benchmark_tests_to_1_0,
@@ -1886,10 +1887,6 @@ class HfPeftTrlProxyRunner:
         lora_adapter_dir: Path | None = None,
     ) -> dict[str, str]:
         """Execute vLLM offline batch decoding inside an isolated child process for 100% VRAM cleanup."""
-        worker_script = Path(__file__).resolve().parents[3] / "scripts" / "vllm_eval_worker.py"
-        if not worker_script.is_file():
-            raise FileNotFoundError(f"vLLM worker script not found: {worker_script}")
-
         stop_ids = self._collect_stop_token_ids(tokenizer)
         with tempfile.TemporaryDirectory(prefix="mbcorpus_vllm_eval_") as tmp_dir:
             tmp = Path(tmp_dir)
@@ -1908,7 +1905,8 @@ class HfPeftTrlProxyRunner:
 
             cmd = [
                 sys.executable,
-                str(worker_script),
+                "-m",
+                "mbcorpus.export.vllm_eval_worker",
                 "--input-jsonl",
                 str(in_jsonl),
                 "--output-jsonl",
@@ -2369,9 +2367,7 @@ class HfPeftTrlProxyRunner:
 
         active_tasks = list(holdout_tasks) if holdout_tasks is not None else []
         if not active_tasks:
-            cfg_path = holdout_config_path or (
-                Path(__file__).resolve().parents[3] / "configs" / "holdout_benchmarks.yaml"
-            )
+            cfg_path = holdout_config_path or get_config_path("holdout_benchmarks.yaml")
             active_tasks = download_and_load_hf_benchmarks(cfg_path)
         active_tasks = self._stratified_subsample_holdouts(
             active_tasks, self.config.max_eval_tasks, seed=self.config.seed
@@ -2496,9 +2492,7 @@ class HfPeftTrlProxyRunner:
 
         active_tasks = list(holdout_tasks) if holdout_tasks is not None else []
         if not active_tasks:
-            cfg_path = holdout_config_path or (
-                Path(__file__).resolve().parents[3] / "configs" / "holdout_benchmarks.yaml"
-            )
+            cfg_path = holdout_config_path or get_config_path("holdout_benchmarks.yaml")
             active_tasks = download_and_load_hf_benchmarks(cfg_path)
         active_tasks = self._stratified_subsample_holdouts(
             active_tasks, self.config.max_eval_tasks, seed=self.config.seed

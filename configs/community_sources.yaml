@@ -4,8 +4,15 @@
 #   1. Do NOT commit raw `.mbt` source files into this Git repository.
 #   2. Append an entry under `community_permissive_repos` below with a verified
 #      permissive SPDX license (`Apache-2.0`, `MIT`, `BSD-*`, `ISC`, `0BSD`, `Zlib`).
-#   3. Run pre-ingestion deduplication locally before opening a PR against `dev`:
-#        uv run mbcorpus precheck-incoming --index <dedup_index.json.gz> \
+#   3. Download the read-only v1.0 fingerprint index (hashes & MinHash signatures only,
+#      zero source text) and run pre-ingestion deduplication locally before opening a PR
+#      against `dev`:
+#        huggingface-cli download wehhew/moonbit-corpus reports/v1_dedup_index.json.gz \
+#          --repo-type dataset --local-dir data
+#        # Or direct HTTPS:
+#        #   curl -L -o data/reports/v1_dedup_index.json.gz \
+#        #     https://huggingface.co/datasets/wehhew/moonbit-corpus/resolve/main/reports/v1_dedup_index.json.gz
+#        uv run mbcorpus precheck-incoming --index data/reports/v1_dedup_index.json.gz \
 #          --sources-yaml configs/community_sources.yaml --fail-on-reject
 #
 # Entry schema:
