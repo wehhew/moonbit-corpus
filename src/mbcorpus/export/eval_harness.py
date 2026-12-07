@@ -6,17 +6,38 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 import json
 import math
+import os
 from pathlib import Path
 import re
-from typing import Any, Literal, Mapping, Sequence
+import time
+from typing import Any, Literal, Mapping, Protocol, Sequence, runtime_checkable
+from urllib.parse import urlparse
 
+import httpx
 from huggingface_hub import hf_hub_download
 import polars as pl
+from scipy.stats import binomtest
 import yaml
 
-from mbcorpus.io_utils import iter_project_files, read_jsonl, read_text_bom_safe
+from mbcorpus.io_utils import (
+    iter_project_files,
+    read_jsonl,
+    read_text_bom_safe,
+    write_jsonl,
+    write_text_lf_nobom,
+)
+from mbcorpus.rl_verifier.reward_server import (
+    _FENCE_OPEN_LINE_RE,
+    _INLINE_FENCE_RE,
+    _scan_commonmark_fences,
+    strip_thinking_blocks,
+)
 from mbcorpus.toolchain.migrator import SafeSyntaxMigrator
-from mbcorpus.toolchain.snippet_pool import SnippetSandboxPool
+from mbcorpus.toolchain.snippet_pool import (
+    CompilerDiagnostic,
+    ImplCheckResult,
+    SnippetSandboxPool,
+)
 
 CanonicalBenchmark = Literal["humaneval", "mbpp", "mceval_hard"]
 
@@ -106,18 +127,14 @@ _TOP_FN_DECL_RE = re.compile(
     r"(?m)^[ \t]*(?:pub(?:\([^)]*\))?[ \t]+)?(?:async[ \t]+)?fn(?:[ \t]*\[[^\n\]]+\])?[ \t]+([A-Za-z_][A-Za-z0-9_]*)\b"
 )
 
-_FENCED_BLOCK_LINE_RE = re.compile(
-    r"^[ \t]*```([A-Za-z0-9_+-]*)[ \t]*\n(.*?)^[ \t]*```[ \t]*$",
-    re.MULTILINE | re.DOTALL,
-)
-_FENCED_BLOCK_GLUED_CLOSE_RE = re.compile(
-    r"^[ \t]*```([A-Za-z0-9_+-]*)[ \t]*\n(.*?)^[ \t]*```[^\n]*$",
-    re.MULTILINE | re.DOTALL,
+_TOP_DECL_KEY_RE = re.compile(
+    r"^[ \t]*(?:pub(?:\([^)]*\))?[ \t]+)?"
+    r"(?:(let)(?:[ \t]+mut)?|(const)|(struct)|(enum)|(type!?)|(suberror)|(trait)|(?:async[ \t]+)?(fn)(?:[ \t]*\[[^\n\]]+\])?)"
+    r"[ \t]+([A-Za-z_][A-Za-z0-9_]*)\b"
 )
 
-_FENCED_WHOLE_RE = re.compile(
-    r"^\s*```([A-Za-z0-9_+-]*)[ \t]*\n?(.*?)\n?```\s*$",
-    re.DOTALL,
+EVAL_SYSTEM_PROMPT: str = (
+    "You are an expert MoonBit 1.0 engineer. Return valid MoonBit 1.0 code only."
 )
 
 _GITHUB_HTTPS_RE = re.compile(
@@ -178,6 +195,11 @@ class SampleEvalRecord:
     timed_out: bool
     anticheat_violations: list[str] = field(default_factory=list)
     stderr: str = ""
+    turns_used: int = 1
+    turn1_compile_passed: bool | None = None
+    repaired_compile_passed: bool = False
+    turn_diagnostics: list[str] = field(default_factory=list)
+    raw_completion: str = ""
 
 
 @dataclass(frozen=True)
@@ -222,8 +244,46 @@ class HoldoutEvalReport:
     by_benchmark: dict[str, BenchmarkEvalSummary] = field(default_factory=dict)
     task_reports: list[TaskEvalReport] = field(default_factory=list)
 
-    def to_dict(self) -> dict[str, Any]:
+    def multi_turn_summary(self) -> dict[str, Any]:
+        all_samples = [s for tr in self.task_reports for s in tr.samples]
+        if not all_samples:
+            return {
+                "total_samples": 0,
+                "max_turns_observed": 0,
+                "avg_turns_used": 0.0,
+                "turn1_compile_at_1": 0.0,
+                "turn1_compile_failures": 0,
+                "repaired_compile_count": 0,
+                "repair_compile_recovery_rate": 0.0,
+                "repaired_pass_count": 0,
+                "repair_pass_recovery_rate": 0.0,
+            }
+        total_samples = len(all_samples)
+        max_turns_obs = max(s.turns_used for s in all_samples)
+        avg_turns = sum(s.turns_used for s in all_samples) / total_samples
+        t1_pass = [
+            s.compile_passed if s.turn1_compile_passed is None else bool(s.turn1_compile_passed)
+            for s in all_samples
+        ]
+        t1_compile_rate = sum(1 for ok in t1_pass if ok) / total_samples
+        t1_failures = [s for s, ok in zip(all_samples, t1_pass) if not ok]
+        n_fail = len(t1_failures)
+        repaired_compile = sum(1 for s in t1_failures if s.compile_passed)
+        repaired_pass = sum(1 for s in t1_failures if s.tests_passed)
         return {
+            "total_samples": total_samples,
+            "max_turns_observed": max_turns_obs,
+            "avg_turns_used": avg_turns,
+            "turn1_compile_at_1": t1_compile_rate,
+            "turn1_compile_failures": n_fail,
+            "repaired_compile_count": repaired_compile,
+            "repair_compile_recovery_rate": (repaired_compile / n_fail) if n_fail else 0.0,
+            "repaired_pass_count": repaired_pass,
+            "repair_pass_recovery_rate": (repaired_pass / n_fail) if n_fail else 0.0,
+        }
+
+    def to_dict(self) -> dict[str, Any]:
+        payload: dict[str, Any] = {
             "total_tasks": self.total_tasks,
             "compile_at_1": self.compile_at_1,
             "strict_compile_at_1": self.strict_compile_at_1,
@@ -241,6 +301,10 @@ class HoldoutEvalReport:
                 for bname, summary in sorted(self.by_benchmark.items())
             },
         }
+        all_samples = [s for tr in self.task_reports for s in tr.samples]
+        if any(s.turns_used > 1 or s.turn1_compile_passed is not None for s in all_samples):
+            payload["multi_turn_stats"] = self.multi_turn_summary()
+        return payload
 
 
 @dataclass(frozen=True)
@@ -399,42 +463,61 @@ def download_and_load_hf_benchmarks(
 
 
 def _strip_markdown_code_fences(completion: str, target_fn_name: str | None = None) -> str:
-    """Extract raw MoonBit source code if `completion` contains Markdown triple-backtick fences."""
-    norm = _normalize_lf(completion)
+    """Strip `<think>` blocks and extract MoonBit code via unified CommonMark fence scanning.
 
-    blocks = _FENCED_BLOCK_LINE_RE.findall(norm)
-    if not blocks:
-        glued = _FENCED_BLOCK_GLUED_CLOSE_RE.findall(norm)
-        if glued:
-            blocks = glued[:1]
+    Delegates `<think>` stripping to `reward_server.strip_thinking_blocks` (unclosed `<think>` -> `""`)
+    and fence scanning to `reward_server._scan_commonmark_fences` (preserving the `glued[:1]`
+    first-block rescue for degenerate base-model repetition loops). For strict CommonMark multi-block
+    outputs, picks the **last** MoonBit/unlabeled candidate declaring `target_fn_name`, else falls
+    back to the **last** explicit MoonBit block, unlabeled block, or non-empty block.
+    """
+    cleaned = strip_thinking_blocks(completion)
+    if not cleaned:
+        return ""
+
+    blocks = _scan_commonmark_fences(cleaned)
     if blocks:
-        mbt_blocks = [
-            body for lang, body in blocks if lang.strip().lower() in ("", "moonbit", "mbt")
+        mbt_or_unlabeled = [
+            (lang, body)
+            for lang, body in blocks
+            if lang in ("", "moonbit", "mbt", "moon") and body.strip()
         ]
-        candidates = mbt_blocks if mbt_blocks else [body for _, body in blocks]
-        if target_fn_name and len(candidates) > 1:
+        if target_fn_name and mbt_or_unlabeled:
             fn_pat = re.compile(
                 rf"(?m)^[ \t]*(?:pub(?:\([^)]*\))?[ \t]+)?(?:async[ \t]+)?fn(?:[ \t]*\[[^\n\]]+\])?[ \t]+{re.escape(target_fn_name)}\b"
             )
-            for cand in candidates:
-                if fn_pat.search(cand):
-                    return cand
-        return candidates[0]
+            matching = [body for _, body in mbt_or_unlabeled if fn_pat.search(body)]
+            if matching:
+                return matching[-1]
 
-    m_whole = _FENCED_WHOLE_RE.match(norm)
-    if m_whole:
-        return m_whole.group(2)
+        explicit_mbt = [
+            body for lang, body in blocks if lang in ("moonbit", "mbt", "moon") and body.strip()
+        ]
+        if explicit_mbt:
+            return explicit_mbt[-1]
+        unlabeled = [body for lang, body in blocks if lang == "" and body.strip()]
+        if unlabeled:
+            return unlabeled[-1]
+        non_empty = [body for _, body in blocks if body.strip()]
+        return non_empty[-1] if non_empty else ""
 
-    stripped_lead = norm.lstrip()
-    if stripped_lead.startswith("```"):
-        first_nl = stripped_lead.find("\n")
-        if first_nl != -1:
-            body = stripped_lead[first_nl + 1 :]
-            if body.rstrip().endswith("```"):
-                body = body.rstrip()[:-3]
+    m_inline = _INLINE_FENCE_RE.match(cleaned)
+    if m_inline:
+        return m_inline.group(2)
+
+    # Rescue an unclosed opening fence (e.g. generation truncated at max_new_tokens).
+    lines = cleaned.split("\n")
+    for idx, line in enumerate(lines):
+        m_open = _FENCE_OPEN_LINE_RE.match(line)
+        if m_open and idx + 1 < len(lines):
+            marker = m_open.group(1)
+            body = "\n".join(lines[idx + 1 :])
+            rbody = body.rstrip()
+            if rbody.endswith(marker):
+                body = rbody[: -len(marker)]
             return body
 
-    return norm
+    return cleaned
 
 
 def _lexical_brace_delta(source: str) -> int:
@@ -541,18 +624,69 @@ def _extract_prompt_target_fn_and_preamble(prompt: str) -> tuple[str | None, str
     return fn_name, preamble
 
 
+def _extract_top_level_decl_key(line: str) -> tuple[str, str] | None:
+    """Return normalized `(kind_group, symbol_name)` for a top-level MoonBit declaration line."""
+    m = _TOP_DECL_KEY_RE.match(line)
+    if not m:
+        return None
+    sym = m.group(9)
+    if m.group(1) or m.group(2):
+        return ("val", sym)
+    if m.group(8):
+        return ("fn", sym)
+    return ("type", sym)
+
+
+def _collect_top_level_decl_keys(source: str) -> set[tuple[str, str]]:
+    """Collect all top-level (brace-depth 0) declaration keys from MoonBit source."""
+    keys: set[tuple[str, str]] = set()
+    depth = 0
+    for line in source.splitlines():
+        if depth == 0:
+            decl_key = _extract_top_level_decl_key(line)
+            if decl_key is not None:
+                keys.add(decl_key)
+        depth = max(0, depth + _lexical_brace_delta(line))
+    return keys
+
+
+def _missing_preamble_lines(preamble: str, body: str) -> str:
+    """Return only preamble lines not already declared in `body` (guards `mceval_hard/196` `let memo`)."""
+    if not preamble.strip():
+        return ""
+    norm_body = re.sub(r"\s+", " ", body)
+    declared_top = _collect_top_level_decl_keys(body)
+    missing: list[str] = []
+    for ln in preamble.splitlines():
+        s = ln.strip()
+        if not s:
+            continue
+        if s in body:
+            continue
+        if re.sub(r"\s+", " ", s) in norm_body:
+            continue
+        decl_key = _extract_top_level_decl_key(ln)
+        if decl_key is not None and decl_key in declared_top:
+            continue
+        missing.append(ln)
+    return ("\n".join(missing) + "\n") if missing else ""
+
+
 def assemble_prompt_and_completion(prompt: str, completion: str) -> str:
     """Assemble a benchmark `prompt` and model `completion` into a standalone MoonBit 1.0 source file.
 
     Handles:
-    1. Markdown code fences (` ```moonbit ... ``` `, ` ```mbt ... ``` `, ` ``` ... ``` `) with optional prose.
+    1. `<think>...</think>` stripping (unclosed `<think>` -> `""`) and CommonMark code fences.
     2. Legacy generic prompt headers (`fn f[T](...)` -> `fn[T] f(...)` on the benchmark prompt only).
     3. Full-function completions (model repeats `fn <target_name>... { ... }`) vs body-only completions
-       (with or without the trailing `}` closing the prompt's function signature).
+       (with or without the trailing `}` closing the prompt's function signature), without duplicating
+       non-comment top-level preambles (such as `mceval_hard/196`'s `let memo : Map[...] = {}`).
     """
     upgraded_prompt = _upgrade_legacy_generic_fn_headers(_normalize_lf(prompt)).rstrip()
     target_fn, preamble = _extract_prompt_target_fn_and_preamble(upgraded_prompt)
     clean_comp = _strip_markdown_code_fences(completion, target_fn_name=target_fn)
+    if not clean_comp.strip():
+        return ""
 
     is_full_fn = False
     if target_fn:
@@ -566,8 +700,9 @@ def assemble_prompt_and_completion(prompt: str, completion: str) -> str:
 
     if is_full_fn:
         body = clean_comp.strip("\n")
-        if preamble and preamble.strip() not in body:
-            return f"{preamble}{body}\n"
+        missing_pre = _missing_preamble_lines(preamble, body)
+        if missing_pre:
+            return f"{missing_pre}{body}\n"
         return f"{body}\n"
 
     # Body-only completion attached to `upgraded_prompt`
@@ -762,6 +897,10 @@ def evaluate_predictions(
                     timed_out=ev.timed_out,
                     anticheat_violations=list(ev.anticheat_violations),
                     stderr=ev.stderr,
+                    turns_used=1,
+                    turn1_compile_passed=ev.compile_passed,
+                    repaired_compile_passed=False,
+                    raw_completion=raw_comp,
                 )
             )
 
@@ -1077,3 +1216,1594 @@ def extract_swe_agi_blocklist(
         blocked_modules=sorted(mod_seen_lower.values(), key=str.lower),
         task_names=task_seen,
     )
+
+
+# ---------------------------------------------------------------------------
+# Protocol Metadata, Paired McNemar Exact Test, HTTP Clients & Zero-Leak Eval
+# ---------------------------------------------------------------------------
+
+EvalProvider = Literal["openai", "ollama", "jsonl"]
+ChatTemplateMode = Literal["auto", "true", "false"]
+RawPromptStyle = Literal["completion", "fallback_chat"]
+
+_HOST_PATH_SANITIZE_RE = re.compile(
+    r"(?:[A-Za-z]:\\[^\s:\"']+|/(?:tmp|var|home|Users|root|opt|mnt|workspace|content)[^\s:\"']*)[/\\]([^/\\\s:\"']+\.mbt)"
+)
+
+
+@dataclass(frozen=True)
+class EvalProtocolMetadata:
+    """Explicit evaluation protocol fields emitted into every JSON and Markdown report."""
+
+    model: str
+    max_new_tokens: int
+    max_turns: int
+    num_samples: int
+    temperature: float
+    chat_template: bool
+    thinking_enabled: bool
+    provider: str = "jsonl"
+    chat_template_mode: str = "auto"
+    reasoning_budget: str | int | None = None
+    endpoint: str = ""
+    raw_prompt_style: str = "completion"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "model": self.model,
+            "max_new_tokens": int(self.max_new_tokens),
+            "max_turns": int(self.max_turns),
+            "num_samples": int(self.num_samples),
+            "temperature": float(self.temperature),
+            "chat_template": bool(self.chat_template),
+            "thinking_enabled": bool(self.thinking_enabled),
+            "provider": self.provider,
+            "chat_template_mode": self.chat_template_mode,
+            "reasoning_budget": self.reasoning_budget,
+            "endpoint": self.endpoint,
+            "raw_prompt_style": self.raw_prompt_style,
+        }
+
+
+def parse_reasoning_budget(raw: str | int | None) -> tuple[bool, str | int | None]:
+    """Parse `--reasoning-budget` into `(thinking_enabled, normalized_budget)`."""
+    if raw is None:
+        return False, None
+    if isinstance(raw, bool):
+        return bool(raw), ("enabled" if raw else 0)
+    if isinstance(raw, int):
+        if raw > 0:
+            return True, raw
+        return False, 0
+    s = str(raw).strip().lower()
+    if not s:
+        return False, None
+    if s in ("0", "off", "none", "false", "disabled"):
+        return False, 0
+    if s in ("minimal", "low", "medium", "high", "xhigh"):
+        return True, s
+    if s in ("on", "true", "enabled"):
+        return True, "enabled"
+    if s.isdigit():
+        val = int(s)
+        return (val > 0), val
+    raise ValueError(
+        f"Unsupported --reasoning-budget value {raw!r}; expected positive integer, "
+        "'0'/'off'/'none', or effort ('low', 'medium', 'high')."
+    )
+
+
+def resolve_use_chat_template(mode: str, *, provider: str) -> bool:
+    """Resolve `--use-chat-template auto|true|false` into an explicit boolean."""
+    norm = str(mode).strip().lower()
+    if norm == "true":
+        return True
+    if norm == "false":
+        return False
+    if norm == "auto":
+        return provider != "jsonl"
+    raise ValueError(
+        f"Unsupported --use-chat-template value {mode!r}; expected 'auto', 'true', or 'false'."
+    )
+
+
+def _is_loopback_url(url: str) -> bool:
+    try:
+        host = (urlparse(url).hostname or "").lower()
+    except ValueError:
+        return False
+    return host in ("127.0.0.1", "localhost", "::1")
+
+
+def _extract_openai_message_text(message_obj: Mapping[str, Any]) -> str:
+    content = message_obj.get("content")
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for item in content:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, Mapping):
+                txt = item.get("text")
+                if isinstance(txt, str):
+                    parts.append(txt)
+        return "".join(parts)
+    return ""
+
+
+def _resolve_openai_endpoint(base_url: str, *, use_chat_template: bool) -> str:
+    base = base_url.strip().rstrip("/")
+    if not base:
+        base = "https://api.openai.com/v1"
+    if use_chat_template:
+        if base.endswith("/chat/completions"):
+            return base
+        if base.endswith("/completions"):
+            return base[: -len("/completions")] + "/chat/completions"
+        if base.endswith("/v1"):
+            return f"{base}/chat/completions"
+        return f"{base}/v1/chat/completions"
+
+    if base.endswith("/chat/completions"):
+        return base[: -len("/chat/completions")] + "/completions"
+    if base.endswith("/completions"):
+        return base
+    if base.endswith("/v1"):
+        return f"{base}/completions"
+    return f"{base}/v1/completions"
+
+
+def _resolve_ollama_endpoint(base_url: str, *, use_chat_template: bool) -> str:
+    base = base_url.strip().rstrip("/")
+    if not base:
+        base = "http://127.0.0.1:11434"
+    for suffix in ("/api/chat", "/api/generate"):
+        if base.endswith(suffix):
+            base = base[: -len(suffix)]
+            break
+    return f"{base}/api/chat" if use_chat_template else f"{base}/api/generate"
+
+
+@runtime_checkable
+class EvalModelClient(Protocol):
+    """Minimal generation protocol shared across OpenAI-compatible, Ollama, and mock eval clients."""
+
+    def endpoint_url(self, *, use_chat_template: bool) -> str:
+        ...
+
+    def generate_chat(
+        self,
+        messages: Sequence[Mapping[str, str]],
+        *,
+        max_new_tokens: int,
+        temperature: float,
+        seed: int | None = None,
+    ) -> str:
+        ...
+
+    def generate_raw(
+        self,
+        prompt: str,
+        *,
+        max_new_tokens: int,
+        temperature: float,
+        seed: int | None = None,
+    ) -> str:
+        ...
+
+    def close(self) -> None:
+        ...
+
+
+class OpenAICompatibleEvalClient:
+    """HTTP client supporting OpenAI-compatible `/v1/chat/completions` and raw `/v1/completions`."""
+
+    def __init__(
+        self,
+        *,
+        model: str,
+        base_url: str = "https://api.openai.com/v1",
+        api_key: str | None = None,
+        api_key_env: str = "OPENAI_API_KEY",
+        reasoning_budget: str | int | None = None,
+        timeout_sec: float = 120.0,
+        max_retries: int = 3,
+        client: httpx.Client | None = None,
+        transport: httpx.BaseTransport | None = None,
+    ) -> None:
+        self.model = model
+        self.base_url = base_url.strip() or "https://api.openai.com/v1"
+        self._api_key = (api_key if api_key is not None else os.environ.get(api_key_env, "")).strip()
+        self.thinking_enabled, self.reasoning_budget = parse_reasoning_budget(reasoning_budget)
+        self.timeout_sec = float(timeout_sec)
+        self.max_retries = max(1, int(max_retries))
+        self._owns_client = client is None
+        if client is not None:
+            self._client = client
+        else:
+            trust_env = not _is_loopback_url(self.base_url)
+            self._client = httpx.Client(
+                timeout=self.timeout_sec,
+                trust_env=trust_env,
+                transport=transport,
+            )
+
+    def endpoint_url(self, *, use_chat_template: bool) -> str:
+        return _resolve_openai_endpoint(self.base_url, use_chat_template=use_chat_template)
+
+    def _headers(self) -> dict[str, str]:
+        headers = {"Content-Type": "application/json"}
+        if self._api_key:
+            headers["Authorization"] = f"Bearer {self._api_key}"
+        return headers
+
+    def _post_json(self, url: str, payload: Mapping[str, Any]) -> dict[str, Any]:
+        last_err: Exception | None = None
+        for attempt in range(self.max_retries):
+            try:
+                resp = self._client.post(url, json=dict(payload), headers=self._headers())
+                if resp.status_code in (429, 500, 502, 503, 504) and attempt + 1 < self.max_retries:
+                    time.sleep(min(8.0, 0.5 * (2**attempt)))
+                    continue
+                resp.raise_for_status()
+                data = resp.json()
+                if not isinstance(data, dict):
+                    raise RuntimeError(f"Expected JSON object from {url}, got {type(data).__name__}")
+                return data
+            except (httpx.TimeoutException, httpx.TransportError) as exc:
+                last_err = exc
+                if attempt + 1 < self.max_retries:
+                    time.sleep(min(8.0, 0.5 * (2**attempt)))
+                    continue
+                raise RuntimeError(f"HTTP request to {url} failed after {self.max_retries} attempts: {exc}") from exc
+            except httpx.HTTPStatusError as exc:
+                body_preview = (exc.response.text or "")[:400]
+                raise RuntimeError(
+                    f"HTTP {exc.response.status_code} from {url}: {body_preview}"
+                ) from exc
+        raise RuntimeError(f"HTTP request to {url} failed: {last_err}")
+
+    def generate_chat(
+        self,
+        messages: Sequence[Mapping[str, str]],
+        *,
+        max_new_tokens: int,
+        temperature: float,
+        seed: int | None = None,
+    ) -> str:
+        url = self.endpoint_url(use_chat_template=True)
+        payload: dict[str, Any] = {
+            "model": self.model,
+            "messages": [
+                {"role": str(m["role"]), "content": str(m["content"])}
+                for m in messages
+            ],
+            "max_tokens": int(max_new_tokens),
+            "temperature": float(temperature),
+        }
+        if seed is not None:
+            payload["seed"] = int(seed)
+        if isinstance(self.reasoning_budget, str) and self.reasoning_budget in (
+            "minimal",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+        ):
+            payload["reasoning_effort"] = self.reasoning_budget
+        elif isinstance(self.reasoning_budget, int) and self.reasoning_budget > 0:
+            payload["reasoning"] = {"max_tokens": int(self.reasoning_budget)}
+
+        data = self._post_json(url, payload)
+        choices = data.get("choices") or []
+        if not choices or not isinstance(choices[0], Mapping):
+            return ""
+        msg = choices[0].get("message")
+        if isinstance(msg, Mapping):
+            return _extract_openai_message_text(msg)
+        return str(choices[0].get("text") or "")
+
+    def generate_raw(
+        self,
+        prompt: str,
+        *,
+        max_new_tokens: int,
+        temperature: float,
+        seed: int | None = None,
+    ) -> str:
+        url = self.endpoint_url(use_chat_template=False)
+        payload: dict[str, Any] = {
+            "model": self.model,
+            "prompt": prompt,
+            "max_tokens": int(max_new_tokens),
+            "temperature": float(temperature),
+        }
+        if seed is not None:
+            payload["seed"] = int(seed)
+
+        data = self._post_json(url, payload)
+        choices = data.get("choices") or []
+        if not choices or not isinstance(choices[0], Mapping):
+            return ""
+        return str(choices[0].get("text") or "")
+
+    def close(self) -> None:
+        if self._owns_client:
+            self._client.close()
+
+
+class OllamaEvalClient:
+    """HTTP client supporting Ollama `/api/chat` and raw `/api/generate` (`raw: true`)."""
+
+    def __init__(
+        self,
+        *,
+        model: str,
+        base_url: str = "http://127.0.0.1:11434",
+        reasoning_budget: str | int | None = None,
+        timeout_sec: float = 120.0,
+        max_retries: int = 3,
+        client: httpx.Client | None = None,
+        transport: httpx.BaseTransport | None = None,
+    ) -> None:
+        self.model = model
+        self.base_url = base_url.strip() or "http://127.0.0.1:11434"
+        self.thinking_enabled, self.reasoning_budget = parse_reasoning_budget(reasoning_budget)
+        self.timeout_sec = float(timeout_sec)
+        self.max_retries = max(1, int(max_retries))
+        self._owns_client = client is None
+        if client is not None:
+            self._client = client
+        else:
+            trust_env = not _is_loopback_url(self.base_url)
+            self._client = httpx.Client(
+                timeout=self.timeout_sec,
+                trust_env=trust_env,
+                transport=transport,
+            )
+
+    def endpoint_url(self, *, use_chat_template: bool) -> str:
+        return _resolve_ollama_endpoint(self.base_url, use_chat_template=use_chat_template)
+
+    def _post_json(self, url: str, payload: Mapping[str, Any]) -> dict[str, Any]:
+        last_err: Exception | None = None
+        for attempt in range(self.max_retries):
+            try:
+                resp = self._client.post(
+                    url,
+                    json=dict(payload),
+                    headers={"Content-Type": "application/json"},
+                )
+                if resp.status_code in (429, 500, 502, 503, 504) and attempt + 1 < self.max_retries:
+                    time.sleep(min(8.0, 0.5 * (2**attempt)))
+                    continue
+                resp.raise_for_status()
+                data = resp.json()
+                if not isinstance(data, dict):
+                    raise RuntimeError(f"Expected JSON object from {url}, got {type(data).__name__}")
+                return data
+            except (httpx.TimeoutException, httpx.TransportError) as exc:
+                last_err = exc
+                if attempt + 1 < self.max_retries:
+                    time.sleep(min(8.0, 0.5 * (2**attempt)))
+                    continue
+                raise RuntimeError(f"Ollama request to {url} failed after {self.max_retries} attempts: {exc}") from exc
+            except httpx.HTTPStatusError as exc:
+                body_preview = (exc.response.text or "")[:400]
+                raise RuntimeError(
+                    f"Ollama HTTP {exc.response.status_code} from {url}: {body_preview}"
+                ) from exc
+        raise RuntimeError(f"Ollama request to {url} failed: {last_err}")
+
+    def _build_options(
+        self,
+        *,
+        max_new_tokens: int,
+        temperature: float,
+        seed: int | None,
+    ) -> dict[str, Any]:
+        opts: dict[str, Any] = {
+            "num_predict": int(max_new_tokens),
+            "temperature": float(temperature),
+        }
+        if seed is not None:
+            opts["seed"] = int(seed)
+        return opts
+
+    def generate_chat(
+        self,
+        messages: Sequence[Mapping[str, str]],
+        *,
+        max_new_tokens: int,
+        temperature: float,
+        seed: int | None = None,
+    ) -> str:
+        url = self.endpoint_url(use_chat_template=True)
+        payload: dict[str, Any] = {
+            "model": self.model,
+            "messages": [
+                {"role": str(m["role"]), "content": str(m["content"])}
+                for m in messages
+            ],
+            "stream": False,
+            "options": self._build_options(
+                max_new_tokens=max_new_tokens,
+                temperature=temperature,
+                seed=seed,
+            ),
+        }
+        if self.reasoning_budget is not None:
+            payload["think"] = bool(self.thinking_enabled)
+        data = self._post_json(url, payload)
+        msg = data.get("message")
+        if isinstance(msg, Mapping):
+            return str(msg.get("content") or "")
+        return str(data.get("response") or "")
+
+    def generate_raw(
+        self,
+        prompt: str,
+        *,
+        max_new_tokens: int,
+        temperature: float,
+        seed: int | None = None,
+    ) -> str:
+        url = self.endpoint_url(use_chat_template=False)
+        payload: dict[str, Any] = {
+            "model": self.model,
+            "prompt": prompt,
+            "raw": True,
+            "stream": False,
+            "options": self._build_options(
+                max_new_tokens=max_new_tokens,
+                temperature=temperature,
+                seed=seed,
+            ),
+        }
+        if self.reasoning_budget is not None:
+            payload["think"] = bool(self.thinking_enabled)
+        data = self._post_json(url, payload)
+        return str(data.get("response") or "")
+
+    def close(self) -> None:
+        if self._owns_client:
+            self._client.close()
+
+
+def render_fallback_chat_prompt(
+    messages: Sequence[Mapping[str, str]],
+    *,
+    add_generation_prompt: bool = True,
+) -> str:
+    """Deterministic `### Role:` prompt format matching `proxy_eval.py:1659-1662`."""
+    chunks = [
+        f"### {str(m.get('role', 'user')).strip().capitalize()}:\n{str(m.get('content', ''))}"
+        for m in messages
+    ]
+    if add_generation_prompt:
+        chunks.append("### Assistant:\n")
+    return "\n\n".join(chunks)
+
+
+def build_holdout_turn1_messages(task: HoldoutBenchmarkTask) -> list[dict[str, str]]:
+    """Construct Turn-1 chat messages aligned with `proxy_eval.py:1688-1699`."""
+    user_msg = (
+        "Complete the following MoonBit 1.0 function cleanly with zero compiler warnings:\n\n"
+        f"```moonbit\n{task.raw_prompt}\n```"
+    )
+    return [
+        {"role": "system", "content": EVAL_SYSTEM_PROMPT},
+        {"role": "user", "content": user_msg},
+    ]
+
+
+def build_holdout_raw_prompt(
+    task: HoldoutBenchmarkTask,
+    *,
+    raw_prompt_style: RawPromptStyle = "completion",
+) -> str:
+    """Build Turn-1 raw completion prompt (`completion` or `fallback_chat`)."""
+    if raw_prompt_style == "fallback_chat":
+        return render_fallback_chat_prompt(
+            build_holdout_turn1_messages(task),
+            add_generation_prompt=True,
+        )
+    return task.raw_prompt
+
+
+def build_repair_user_message(diag_text: str) -> str:
+    """Build a zero-leak compiler-error repair prompt containing `moon check` diagnostics only."""
+    return (
+        "Your previous MoonBit 1.0 code failed `moon check` with the following compiler error(s):\n\n"
+        f"```text\n{diag_text.strip()}\n```\n\n"
+        "Fix all compiler errors and return the complete, corrected MoonBit 1.0 implementation "
+        "inside a single ```moonbit code block."
+    )
+
+
+def build_raw_repair_prompt(
+    raw_task_prompt: str,
+    previous_assembled_code: str,
+    diag_text: str,
+    *,
+    raw_prompt_style: RawPromptStyle = "completion",
+) -> str:
+    """Build a raw-endpoint multi-turn repair prompt with zero test leakage."""
+    prev_block = previous_assembled_code.rstrip()
+    if raw_prompt_style == "fallback_chat":
+        msgs = [
+            {"role": "system", "content": EVAL_SYSTEM_PROMPT},
+            {
+                "role": "user",
+                "content": (
+                    "Complete the following MoonBit 1.0 function cleanly with zero compiler warnings:\n\n"
+                    f"```moonbit\n{raw_task_prompt}\n```"
+                ),
+            },
+            {"role": "assistant", "content": f"```moonbit\n{prev_block}\n```"},
+            {"role": "user", "content": build_repair_user_message(diag_text)},
+        ]
+        return render_fallback_chat_prompt(msgs, add_generation_prompt=True)
+
+    return (
+        f"// Original specification:\n{raw_task_prompt}\n\n"
+        f"// Previous attempt failed `moon check`:\n```moonbit\n{prev_block}\n```\n\n"
+        f"// Compiler errors:\n{diag_text.strip()}\n\n"
+        "// Corrected MoonBit 1.0 implementation:\n"
+    )
+
+
+def _format_zero_leak_diagnostics(
+    error_diags: Sequence[CompilerDiagnostic],
+    chk: ImplCheckResult,
+    *,
+    max_diags: int = 8,
+    max_chars: int = 2000,
+) -> str:
+    if error_diags:
+        parts = [d.format_for_prompt() for d in error_diags[:max_diags]]
+        rendered = "\n\n".join(parts)
+    else:
+        raw_clean = _HOST_PATH_SANITIZE_RE.sub(r"\1", _normalize_lf(chk.raw_output).strip())
+        if chk.timed_out:
+            rendered = "ERROR impl.mbt:1:1: `moon check` timed out."
+        elif raw_clean:
+            rendered = raw_clean
+        else:
+            rendered = f"ERROR impl.mbt:1:1: `moon check` failed with exit code {chk.returncode}."
+
+    if len(rendered) > max_chars:
+        rendered = rendered[: max_chars - 16].rstrip() + "\n... [truncated]"
+    return rendered
+
+
+def _assert_zero_leak_diagnostics(diag_text: str) -> None:
+    low = diag_text.lower()
+    if "eval_wbtest" in low or "eval_test" in low:
+        raise RuntimeError(
+            "Zero-leak invariant violated: repair diagnostics referenced test file."
+        )
+
+
+def _evaluate_assembled_sample_final(
+    task: HoldoutBenchmarkTask,
+    target_fn: str | None,
+    assembled: str,
+    pool: SnippetSandboxPool,
+    *,
+    sample_index: int,
+    raw_completion: str,
+    turns_used: int,
+    turn1_compile_passed: bool | None,
+    turn_diagnostics: list[str],
+) -> SampleEvalRecord:
+    """Run official final `verify_submission` (`eval_wbtest.mbt` + anticheat + strict check)."""
+    ev = pool.verify_submission(
+        task_id=task.task_id,
+        impl_code=assembled,
+        test_code=task.adapted_1_0_tests,
+        test_filename="eval_wbtest.mbt",
+        expected_test_count=task.expected_test_count,
+        enforce_anticheat=True,
+        deny_warn=False,
+    )
+
+    strict_ok = False
+    if ev.compile_passed:
+        strict_impl = _promote_entry_to_pub_for_strict_check(assembled, target_fn)
+        ev_strict = pool.verify_submission(
+            task_id=f"{task.task_id}:strict",
+            impl_code=strict_impl,
+            test_code=task.adapted_1_0_tests,
+            test_filename="eval_wbtest.mbt",
+            expected_test_count=task.expected_test_count,
+            enforce_anticheat=False,
+            deny_warn=True,
+        )
+        strict_ok = ev_strict.compile_passed
+
+    resolved_t1 = ev.compile_passed if turn1_compile_passed is None else bool(turn1_compile_passed)
+    repaired_compile = bool((not resolved_t1) and ev.compile_passed)
+    return SampleEvalRecord(
+        sample_index=sample_index,
+        assembled_code=assembled,
+        compile_passed=ev.compile_passed,
+        strict_compile_passed=strict_ok,
+        tests_passed=bool(ev.tests_passed and ev.anticheat_passed),
+        anticheat_passed=ev.anticheat_passed,
+        timed_out=ev.timed_out,
+        anticheat_violations=list(ev.anticheat_violations),
+        stderr=ev.stderr,
+        turns_used=turns_used,
+        turn1_compile_passed=resolved_t1,
+        repaired_compile_passed=repaired_compile,
+        turn_diagnostics=list(turn_diagnostics),
+        raw_completion=raw_completion,
+    )
+
+
+def _aggregate_task_reports(
+    task_reports: Sequence[TaskEvalReport],
+    k_values: Sequence[int],
+) -> HoldoutEvalReport:
+    def _summarize(subset: Sequence[TaskEvalReport]) -> tuple[float, float, float, dict[int, float]]:
+        if not subset:
+            return 0.0, 0.0, 0.0, {k: 0.0 for k in k_values}
+        denom = len(subset)
+        mean_c1 = sum(r.compile_at_1 for r in subset) / denom
+        mean_sc1 = sum(r.strict_compile_at_1 for r in subset) / denom
+        mean_p1 = sum(r.pass_at_1 for r in subset) / denom
+        mean_pk = {
+            k: sum(r.pass_at_k[k] for r in subset) / denom
+            for k in k_values
+        }
+        return mean_c1, mean_sc1, mean_p1, mean_pk
+
+    overall_c1, overall_sc1, overall_p1, overall_pk = _summarize(task_reports)
+    by_bench: dict[str, BenchmarkEvalSummary] = {}
+    for bname in sorted({r.benchmark for r in task_reports}):
+        b_subset = [r for r in task_reports if r.benchmark == bname]
+        bc1, bsc1, bp1, bpk = _summarize(b_subset)
+        by_bench[bname] = BenchmarkEvalSummary(
+            benchmark=bname,
+            total_tasks=len(b_subset),
+            compile_at_1=bc1,
+            strict_compile_at_1=bsc1,
+            pass_at_1=bp1,
+            pass_at_k=bpk,
+        )
+
+    return HoldoutEvalReport(
+        total_tasks=len(task_reports),
+        compile_at_1=overall_c1,
+        strict_compile_at_1=overall_sc1,
+        pass_at_1=overall_p1,
+        pass_at_k=overall_pk,
+        by_benchmark=by_bench,
+        task_reports=list(task_reports),
+    )
+
+
+def evaluate_model_with_repair(
+    tasks: Sequence[HoldoutBenchmarkTask],
+    client: EvalModelClient,
+    pool: SnippetSandboxPool,
+    *,
+    max_turns: int = 1,
+    max_new_tokens: int = 512,
+    use_chat_template: bool = True,
+    raw_prompt_style: RawPromptStyle = "completion",
+    num_samples: int = 1,
+    temperature: float = 0.0,
+    ks: Sequence[int] = (1,),
+    seed: int | None = None,
+    concurrency: int = 1,
+) -> HoldoutEvalReport:
+    """Evaluate a live LLM client on MoonBit 1.0 holdouts with optional zero-leak multi-turn repair.
+
+    Zero-leak guarantees during repair turns (`1 .. max_turns`):
+    1. Promotes private benchmark entry `fn` via `_promote_entry_to_pub_for_strict_check` before
+       calling `pool.check_impl_only(..., deny_warn=False)`.
+    2. Never mounts `eval_wbtest.mbt` / `eval_test.mbt`, never runs `moon test`, and never feeds
+       test/assertion output into repair turns.
+    3. Triggers subsequent repair turns ONLY on `level == "error"` compiler diagnostics (or empty /
+       unclosed `<think>` / non-JSON compiler failure), never on warnings.
+    4. Always re-assembles against the original `task.raw_prompt` with top-level preamble
+       deduplication (`_missing_preamble_lines`) so preambles like `mceval_hard/196`'s `let memo`
+       are never duplicated across turns.
+    5. Final scoring (`compile@1`, `strict_compile@1`, `pass@k`) always goes through
+       `pool.verify_submission`.
+    """
+    if max_turns < 1:
+        raise ValueError(f"max_turns must be >= 1, got {max_turns}")
+    if num_samples < 1:
+        raise ValueError(f"num_samples must be >= 1, got {num_samples}")
+    k_values = sorted({int(k) for k in ks})
+    if not k_values or any(k < 1 for k in k_values):
+        raise ValueError(f"ks must contain positive integers, got {ks!r}")
+    if any(k > num_samples for k in k_values):
+        raise ValueError(f"All k in ks={k_values} must be <= num_samples={num_samples}")
+
+    def _run_single_task(task: HoldoutBenchmarkTask) -> TaskEvalReport:
+        upgraded_prompt = _upgrade_legacy_generic_fn_headers(_normalize_lf(task.raw_prompt))
+        target_fn, _ = _extract_prompt_target_fn_and_preamble(upgraded_prompt)
+
+        sample_records: list[SampleEvalRecord] = []
+        num_compiled = 0
+        num_strict_compiled = 0
+        num_passed = 0
+
+        for s_idx in range(num_samples):
+            sample_seed = (
+                seed + s_idx
+                if (seed is not None and num_samples > 1 and temperature > 0.0)
+                else seed
+            )
+            messages: list[dict[str, str]] = []
+            if use_chat_template:
+                messages = build_holdout_turn1_messages(task)
+                raw_comp = client.generate_chat(
+                    messages,
+                    max_new_tokens=max_new_tokens,
+                    temperature=temperature,
+                    seed=sample_seed,
+                )
+            else:
+                raw_prompt = build_holdout_raw_prompt(task, raw_prompt_style=raw_prompt_style)
+                raw_comp = client.generate_raw(
+                    raw_prompt,
+                    max_new_tokens=max_new_tokens,
+                    temperature=temperature,
+                    seed=sample_seed,
+                )
+
+            assembled = assemble_prompt_and_completion(task.raw_prompt, raw_comp)
+            turns_used = 1
+            turn1_compile_ok: bool | None = None
+            turn_diags: list[str] = []
+
+            if max_turns > 1:
+                for turn_idx in range(1, max_turns + 1):
+                    if not assembled.strip():
+                        needs_repair = True
+                        diag_text = (
+                            "ERROR impl.mbt:1:1: Empty output or unclosed <think> block; "
+                            "no MoonBit 1.0 implementation produced."
+                        )
+                    else:
+                        check_code = _promote_entry_to_pub_for_strict_check(assembled, target_fn)
+                        chk = pool.check_impl_only(check_code, deny_warn=False)
+                        error_diags = [d for d in chk.diagnostics if d.level.lower() == "error"]
+                        needs_repair = bool(error_diags) or ((not chk.passed) and (not chk.diagnostics))
+                        diag_text = (
+                            _format_zero_leak_diagnostics(error_diags, chk) if needs_repair else ""
+                        )
+
+                    if turn_idx == 1:
+                        turn1_compile_ok = not needs_repair
+
+                    if not needs_repair or turn_idx >= max_turns:
+                        if needs_repair and diag_text:
+                            _assert_zero_leak_diagnostics(diag_text)
+                            turn_diags.append(diag_text)
+                        break
+
+                    _assert_zero_leak_diagnostics(diag_text)
+                    turn_diags.append(diag_text)
+
+                    if use_chat_template:
+                        assistant_turn = (
+                            f"```moonbit\n{assembled.rstrip()}\n```"
+                            if assembled.strip()
+                            else raw_comp
+                        )
+                        messages.append({"role": "assistant", "content": assistant_turn})
+                        messages.append({"role": "user", "content": build_repair_user_message(diag_text)})
+                        raw_comp = client.generate_chat(
+                            messages,
+                            max_new_tokens=max_new_tokens,
+                            temperature=temperature,
+                            seed=sample_seed,
+                        )
+                    else:
+                        repair_prompt = build_raw_repair_prompt(
+                            task.raw_prompt,
+                            assembled,
+                            diag_text,
+                            raw_prompt_style=raw_prompt_style,
+                        )
+                        raw_comp = client.generate_raw(
+                            repair_prompt,
+                            max_new_tokens=max_new_tokens,
+                            temperature=temperature,
+                            seed=sample_seed,
+                        )
+
+                    assembled = assemble_prompt_and_completion(task.raw_prompt, raw_comp)
+                    turns_used = turn_idx + 1
+
+            rec = _evaluate_assembled_sample_final(
+                task,
+                target_fn,
+                assembled,
+                pool,
+                sample_index=s_idx,
+                raw_completion=raw_comp,
+                turns_used=turns_used,
+                turn1_compile_passed=turn1_compile_ok,
+                turn_diagnostics=turn_diags,
+            )
+            if rec.compile_passed:
+                num_compiled += 1
+            if rec.strict_compile_passed:
+                num_strict_compiled += 1
+            if rec.tests_passed:
+                num_passed += 1
+            sample_records.append(rec)
+
+        n_samples = len(sample_records)
+        c_at_1 = num_compiled / n_samples
+        sc_at_1 = num_strict_compiled / n_samples
+        p_at_k = {k: estimate_pass_at_k(n_samples, num_passed, k) for k in k_values}
+        p_at_1 = p_at_k.get(1, estimate_pass_at_k(n_samples, num_passed, 1))
+        return TaskEvalReport(
+            benchmark=task.benchmark,
+            task_id=task.task_id,
+            original_id=task.original_id,
+            num_samples=n_samples,
+            num_compiled=num_compiled,
+            num_strict_compiled=num_strict_compiled,
+            num_passed=num_passed,
+            compile_at_1=c_at_1,
+            strict_compile_at_1=sc_at_1,
+            pass_at_1=p_at_1,
+            pass_at_k=p_at_k,
+            samples=sample_records,
+        )
+
+    workers = max(1, int(concurrency))
+    if workers > 1 and len(tasks) > 1:
+        bridge_obj = getattr(pool, "bridge", None)
+        if bridge_obj is not None and hasattr(bridge_obj, "ensure_built"):
+            bridge_obj.ensure_built()
+        with ThreadPoolExecutor(max_workers=min(workers, len(tasks))) as executor:
+            task_reports = list(executor.map(_run_single_task, tasks))
+    else:
+        task_reports = [_run_single_task(task) for task in tasks]
+
+    return _aggregate_task_reports(task_reports, k_values)
+
+
+# ---------------------------------------------------------------------------
+# Paired Exact McNemar Significance Test (scipy.stats.binomtest)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class BenchmarkMcNemarSummary:
+    """Paired McNemar exact two-sided test metrics for a single benchmark or overall split."""
+
+    label: str
+    total_paired_tasks: int
+    n11_both_pass: int
+    n10_a_only: int
+    n01_b_only: int
+    n00_both_fail: int
+    a_pass_count: int
+    b_pass_count: int
+    a_pass_rate: float
+    b_pass_rate: float
+    delta_pass_rate: float
+    net_gain_tasks: int
+    discordant_pairs: int
+    exact_p_value: float
+    significant_0_05: bool
+    significant_0_01: bool
+    a_mean_pass_at_1: float | None = None
+    b_mean_pass_at_1: float | None = None
+    delta_mean_pass_at_1: float | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "label": self.label,
+            "total_paired_tasks": self.total_paired_tasks,
+            "n11_both_pass": self.n11_both_pass,
+            "n10_a_only": self.n10_a_only,
+            "n01_b_only": self.n01_b_only,
+            "n00_both_fail": self.n00_both_fail,
+            "a_pass_count": self.a_pass_count,
+            "b_pass_count": self.b_pass_count,
+            "a_pass_rate": self.a_pass_rate,
+            "b_pass_rate": self.b_pass_rate,
+            "delta_pass_rate": self.delta_pass_rate,
+            "net_gain_tasks": self.net_gain_tasks,
+            "discordant_pairs": self.discordant_pairs,
+            "exact_p_value": self.exact_p_value,
+            "significant_0_05": self.significant_0_05,
+            "significant_0_01": self.significant_0_01,
+        }
+        if self.a_mean_pass_at_1 is not None and self.b_mean_pass_at_1 is not None:
+            payload["a_mean_pass_at_1"] = self.a_mean_pass_at_1
+            payload["b_mean_pass_at_1"] = self.b_mean_pass_at_1
+            payload["delta_mean_pass_at_1"] = self.delta_mean_pass_at_1
+        return payload
+
+
+@dataclass(frozen=True)
+class PairedMcNemarResult:
+    """Complete paired McNemar exact test report comparing baseline A vs candidate B."""
+
+    label_a: str
+    label_b: str
+    overall: BenchmarkMcNemarSummary
+    by_benchmark: dict[str, BenchmarkMcNemarSummary] = field(default_factory=dict)
+    missing_in_a: int = 0
+    missing_in_b: int = 0
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "label_a": self.label_a,
+            "label_b": self.label_b,
+            "missing_in_a": self.missing_in_a,
+            "missing_in_b": self.missing_in_b,
+            "overall": self.overall.to_dict(),
+            "by_benchmark": {
+                bname: summary.to_dict()
+                for bname, summary in sorted(self.by_benchmark.items())
+            },
+        }
+
+
+def _compute_mcnemar_summary(
+    label: str,
+    task_ids: Sequence[str],
+    outcomes_a: Mapping[str, bool],
+    outcomes_b: Mapping[str, bool],
+    *,
+    scores_a: Mapping[str, float] | None = None,
+    scores_b: Mapping[str, float] | None = None,
+) -> BenchmarkMcNemarSummary:
+    n11 = 0
+    n10 = 0
+    n01 = 0
+    n00 = 0
+    for tid in task_ids:
+        a_ok = bool(outcomes_a[tid])
+        b_ok = bool(outcomes_b[tid])
+        if a_ok and b_ok:
+            n11 += 1
+        elif a_ok and not b_ok:
+            n10 += 1
+        elif not a_ok and b_ok:
+            n01 += 1
+        else:
+            n00 += 1
+
+    total = len(task_ids)
+    a_pass = n11 + n10
+    b_pass = n11 + n01
+    a_rate = (a_pass / total) if total else 0.0
+    b_rate = (b_pass / total) if total else 0.0
+    discordant = n01 + n10
+    if discordant == 0:
+        exact_p = 1.0
+    else:
+        exact_p = float(binomtest(min(n01, n10), discordant, p=0.5, alternative="two-sided").pvalue)
+
+    a_mean_p1: float | None = None
+    b_mean_p1: float | None = None
+    delta_mean_p1: float | None = None
+    if scores_a is not None and scores_b is not None and total > 0:
+        if all(tid in scores_a and tid in scores_b for tid in task_ids):
+            a_mean_p1 = sum(float(scores_a[tid]) for tid in task_ids) / total
+            b_mean_p1 = sum(float(scores_b[tid]) for tid in task_ids) / total
+            delta_mean_p1 = b_mean_p1 - a_mean_p1
+
+    return BenchmarkMcNemarSummary(
+        label=label,
+        total_paired_tasks=total,
+        n11_both_pass=n11,
+        n10_a_only=n10,
+        n01_b_only=n01,
+        n00_both_fail=n00,
+        a_pass_count=a_pass,
+        b_pass_count=b_pass,
+        a_pass_rate=a_rate,
+        b_pass_rate=b_rate,
+        delta_pass_rate=b_rate - a_rate,
+        net_gain_tasks=n01 - n10,
+        discordant_pairs=discordant,
+        exact_p_value=exact_p,
+        significant_0_05=exact_p < 0.05,
+        significant_0_01=exact_p < 0.01,
+        a_mean_pass_at_1=a_mean_p1,
+        b_mean_pass_at_1=b_mean_p1,
+        delta_mean_pass_at_1=delta_mean_p1,
+    )
+
+
+def _infer_benchmark_from_task_id(task_id: str) -> str | None:
+    if "/" not in task_id:
+        return None
+    prefix = task_id.split("/", 1)[0].strip()
+    try:
+        return normalize_benchmark_name(prefix)
+    except ValueError:
+        return prefix or None
+
+
+def paired_mcnemar_test(
+    outcomes_a: Mapping[str, bool],
+    outcomes_b: Mapping[str, bool],
+    *,
+    benchmark_by_task: Mapping[str, str] | None = None,
+    scores_a: Mapping[str, float] | None = None,
+    scores_b: Mapping[str, float] | None = None,
+    label_a: str = "A",
+    label_b: str = "B",
+    strict_alignment: bool = False,
+) -> PairedMcNemarResult:
+    """Compute exact two-sided paired McNemar significance between binary per-task outcomes A & B."""
+    keys_a = set(outcomes_a.keys())
+    keys_b = set(outcomes_b.keys())
+    common = sorted(keys_a & keys_b)
+    missing_in_a = len(keys_b - keys_a)
+    missing_in_b = len(keys_a - keys_b)
+
+    if strict_alignment and (missing_in_a > 0 or missing_in_b > 0):
+        raise ValueError(
+            f"Task ID mismatch in strict paired McNemar: missing_in_a={missing_in_a}, missing_in_b={missing_in_b}"
+        )
+    if not common:
+        raise ValueError("No overlapping task_ids found between outcome sets A and B.")
+
+    overall = _compute_mcnemar_summary(
+        "overall",
+        common,
+        outcomes_a,
+        outcomes_b,
+        scores_a=scores_a,
+        scores_b=scores_b,
+    )
+
+    bench_groups: dict[str, list[str]] = {}
+    for tid in common:
+        bname = (benchmark_by_task or {}).get(tid) or _infer_benchmark_from_task_id(tid)
+        if bname:
+            bench_groups.setdefault(bname, []).append(tid)
+
+    by_benchmark = {
+        bname: _compute_mcnemar_summary(
+            bname,
+            tids,
+            outcomes_a,
+            outcomes_b,
+            scores_a=scores_a,
+            scores_b=scores_b,
+        )
+        for bname, tids in sorted(bench_groups.items())
+    }
+
+    return PairedMcNemarResult(
+        label_a=label_a,
+        label_b=label_b,
+        overall=overall,
+        by_benchmark=by_benchmark,
+        missing_in_a=missing_in_a,
+        missing_in_b=missing_in_b,
+    )
+
+
+def paired_mcnemar_from_reports(
+    report_a: HoldoutEvalReport,
+    report_b: HoldoutEvalReport,
+    *,
+    label_a: str = "A",
+    label_b: str = "B",
+    strict_alignment: bool = False,
+) -> PairedMcNemarResult:
+    """Run exact paired McNemar test directly on two `HoldoutEvalReport` objects."""
+    outcomes_a = {r.task_id: bool(r.pass_at_1 >= 0.5) for r in report_a.task_reports}
+    outcomes_b = {r.task_id: bool(r.pass_at_1 >= 0.5) for r in report_b.task_reports}
+    scores_a = {r.task_id: float(r.pass_at_1) for r in report_a.task_reports}
+    scores_b = {r.task_id: float(r.pass_at_1) for r in report_b.task_reports}
+    bmap = {r.task_id: r.benchmark for r in report_a.task_reports}
+    for r in report_b.task_reports:
+        bmap.setdefault(r.task_id, r.benchmark)
+    return paired_mcnemar_test(
+        outcomes_a,
+        outcomes_b,
+        benchmark_by_task=bmap,
+        scores_a=scores_a,
+        scores_b=scores_b,
+        label_a=label_a,
+        label_b=label_b,
+        strict_alignment=strict_alignment,
+    )
+
+
+def _extract_outcomes_from_jsonl_rows(
+    rows: Sequence[Mapping[str, Any]],
+) -> tuple[dict[str, bool], dict[str, float], dict[str, str], bool]:
+    outcomes: dict[str, bool] = {}
+    scores: dict[str, float] = {}
+    bmap: dict[str, str] = {}
+    all_have_outcomes = bool(rows)
+
+    for rec in rows:
+        tid_val = rec.get("task_id") if "task_id" in rec else rec.get("original_id")
+        if tid_val is None:
+            raise ValueError(f"Prediction record missing 'task_id': {rec!r}")
+        tid = str(tid_val).strip()
+        b_val = rec.get("benchmark")
+        if b_val and "/" not in tid:
+            tid = f"{normalize_benchmark_name(str(b_val))}/{tid}"
+        if b_val:
+            try:
+                bmap[tid] = normalize_benchmark_name(str(b_val))
+            except ValueError:
+                bmap[tid] = str(b_val).strip()
+        else:
+            inferred = _infer_benchmark_from_task_id(tid)
+            if inferred:
+                bmap[tid] = inferred
+
+        if "passed" in rec and rec["passed"] is not None:
+            passed_bool = bool(rec["passed"])
+            p1 = float(rec["pass_at_1"]) if rec.get("pass_at_1") is not None else (1.0 if passed_bool else 0.0)
+            outcomes[tid] = passed_bool
+            scores[tid] = p1
+        elif "tests_passed" in rec and rec["tests_passed"] is not None:
+            passed_bool = bool(rec["tests_passed"])
+            p1 = float(rec["pass_at_1"]) if rec.get("pass_at_1") is not None else (1.0 if passed_bool else 0.0)
+            outcomes[tid] = passed_bool
+            scores[tid] = p1
+        elif "pass_at_1" in rec and rec["pass_at_1"] is not None:
+            p1 = float(rec["pass_at_1"])
+            outcomes[tid] = p1 >= 0.5
+            scores[tid] = p1
+        elif isinstance(rec.get("samples"), list) and rec["samples"] and isinstance(rec["samples"][0], Mapping) and "tests_passed" in rec["samples"][0]:
+            s_list = rec["samples"]
+            p1 = sum(1 for s in s_list if bool(s.get("tests_passed"))) / len(s_list)
+            outcomes[tid] = p1 >= 0.5
+            scores[tid] = p1
+        else:
+            all_have_outcomes = False
+
+    return outcomes, scores, bmap, all_have_outcomes
+
+
+def paired_mcnemar_from_jsonl(
+    path_a: Path,
+    path_b: Path,
+    *,
+    tasks: Sequence[HoldoutBenchmarkTask] | None = None,
+    pool: SnippetSandboxPool | None = None,
+    label_a: str | None = None,
+    label_b: str | None = None,
+    strict_alignment: bool = False,
+) -> PairedMcNemarResult:
+    """Compute exact paired McNemar significance from two per-task `predictions.jsonl` files.
+
+    If either JSONL lacks precomputed `passed`/`tests_passed`/`pass_at_1` fields (for example raw
+    `proxy_eval.py` stage prediction files), automatically evaluates it when `tasks` and `pool`
+    are provided.
+    """
+    rows_a = load_predictions_jsonl(path_a)
+    rows_b = load_predictions_jsonl(path_b)
+    out_a, sc_a, bmap_a, ok_a = _extract_outcomes_from_jsonl_rows(rows_a)
+    out_b, sc_b, bmap_b, ok_b = _extract_outcomes_from_jsonl_rows(rows_b)
+
+    if not ok_a:
+        if tasks is None or pool is None:
+            raise ValueError(
+                f"{path_a} lacks precomputed per-task pass/fail outcomes; "
+                "provide holdout tasks and a SnippetSandboxPool to evaluate raw predictions."
+            )
+        rep_a = evaluate_predictions(tasks, rows_a, pool, ks=(1,))
+        out_a = {r.task_id: bool(r.pass_at_1 >= 0.5) for r in rep_a.task_reports}
+        sc_a = {r.task_id: float(r.pass_at_1) for r in rep_a.task_reports}
+        bmap_a = {r.task_id: r.benchmark for r in rep_a.task_reports}
+
+    if not ok_b:
+        if tasks is None or pool is None:
+            raise ValueError(
+                f"{path_b} lacks precomputed per-task pass/fail outcomes; "
+                "provide holdout tasks and a SnippetSandboxPool to evaluate raw predictions."
+            )
+        rep_b = evaluate_predictions(tasks, rows_b, pool, ks=(1,))
+        out_b = {r.task_id: bool(r.pass_at_1 >= 0.5) for r in rep_b.task_reports}
+        sc_b = {r.task_id: float(r.pass_at_1) for r in rep_b.task_reports}
+        bmap_b = {r.task_id: r.benchmark for r in rep_b.task_reports}
+
+    merged_bmap = dict(bmap_a)
+    merged_bmap.update(bmap_b)
+    return paired_mcnemar_test(
+        out_a,
+        out_b,
+        benchmark_by_task=merged_bmap,
+        scores_a=sc_a,
+        scores_b=sc_b,
+        label_a=label_a or path_a.name,
+        label_b=label_b or path_b.name,
+        strict_alignment=strict_alignment,
+    )
+
+
+def write_eval_predictions_jsonl(
+    report: HoldoutEvalReport,
+    output_path: Path,
+) -> Path:
+    """Write per-task multi-sample predictions & outcomes to UTF-8 LF JSONL."""
+    rows: list[dict[str, Any]] = []
+    for tr in report.task_reports:
+        completions = [
+            s.raw_completion if s.raw_completion else s.assembled_code
+            for s in tr.samples
+        ]
+        row: dict[str, Any] = {
+            "task_id": tr.task_id,
+            "benchmark": tr.benchmark,
+            "original_id": tr.original_id,
+            "prediction": completions[0] if completions else "",
+            "completions": completions,
+            "num_samples": tr.num_samples,
+            "num_compiled": tr.num_compiled,
+            "num_strict_compiled": tr.num_strict_compiled,
+            "num_passed": tr.num_passed,
+            "compile_passed": bool(tr.compile_at_1 >= 0.5),
+            "strict_compile_passed": bool(tr.strict_compile_at_1 >= 0.5),
+            "passed": bool(tr.pass_at_1 >= 0.5),
+            "any_passed": bool(tr.num_passed > 0),
+            "pass_at_1": float(tr.pass_at_1),
+            "turns_used": [s.turns_used for s in tr.samples],
+            "samples": [
+                {
+                    "sample_index": s.sample_index,
+                    "compile_passed": s.compile_passed,
+                    "strict_compile_passed": s.strict_compile_passed,
+                    "tests_passed": s.tests_passed,
+                    "anticheat_passed": s.anticheat_passed,
+                    "timed_out": s.timed_out,
+                    "turns_used": s.turns_used,
+                    "turn1_compile_passed": s.turn1_compile_passed,
+                    "repaired_compile_passed": s.repaired_compile_passed,
+                }
+                for s in tr.samples
+            ],
+        }
+        rows.append(row)
+    write_jsonl(output_path, rows)
+    return output_path
+
+
+def render_mcnemar_markdown(result: PairedMcNemarResult) -> str:
+    """Render a paired McNemar exact test summary as Markdown."""
+    lines: list[str] = [
+        f"## Paired Exact McNemar Test (`{result.label_a}` vs `{result.label_b}`)",
+        "",
+        "| Split | Paired N | A Pass | B Pass | Delta (B-A) | n11 | n10 (A only) | n01 (B only) | n00 | Exact p-value | Sig (p<0.05) |",
+        "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |",
+    ]
+    rows = [result.overall] + [result.by_benchmark[k] for k in sorted(result.by_benchmark)]
+    for item in rows:
+        sig_str = "yes" if item.significant_0_05 else "no"
+        lines.append(
+            f"| `{item.label}` | {item.total_paired_tasks} | "
+            f"{item.a_pass_rate * 100:.2f}% ({item.a_pass_count}) | "
+            f"{item.b_pass_rate * 100:.2f}% ({item.b_pass_count}) | "
+            f"{item.delta_pass_rate * 100:+.2f}pp ({item.net_gain_tasks:+d}) | "
+            f"{item.n11_both_pass} | {item.n10_a_only} | {item.n01_b_only} | {item.n00_both_fail} | "
+            f"{item.exact_p_value:.6g} | {sig_str} |"
+        )
+    lines.append("")
+    return "\n".join(lines)
+
+
+def render_eval_bench_markdown(
+    report: HoldoutEvalReport,
+    protocol: EvalProtocolMetadata,
+    *,
+    mcnemar: PairedMcNemarResult | None = None,
+) -> str:
+    """Render full `mbcorpus eval-bench` Markdown report including mandatory protocol metadata."""
+    k_sorted = sorted(report.pass_at_k.keys())
+    extra_ks = [k for k in k_sorted if k != 1]
+    extra_hdr = "".join(f" pass@{k} |" for k in extra_ks)
+    extra_sep = "".join(" ---: |" for _ in extra_ks)
+
+    lines: list[str] = [
+        "# MoonBit 1.0 Holdout Benchmark Evaluation (`eval-bench`)",
+        "",
+        "## Evaluation Protocol",
+        "",
+        "| Parameter | Value |",
+        "| :--- | :--- |",
+        f"| `model` | `{protocol.model}` |",
+        f"| `max_new_tokens` | `{protocol.max_new_tokens}` |",
+        f"| `max_turns` | `{protocol.max_turns}` |",
+        f"| `num_samples` | `{protocol.num_samples}` |",
+        f"| `temperature` | `{protocol.temperature}` |",
+        f"| `chat_template` | `{protocol.chat_template}` (`mode={protocol.chat_template_mode}`) |",
+        f"| `thinking_enabled` | `{protocol.thinking_enabled}` (`budget={protocol.reasoning_budget}`) |",
+        f"| `provider` | `{protocol.provider}` |",
+    ]
+    if protocol.endpoint:
+        lines.append(f"| `endpoint` | `{protocol.endpoint}` |")
+    lines.extend(
+        [
+            "",
+            "## Holdout Results",
+            "",
+            f"| Benchmark | Tasks | compile@1 | strict_compile@1 | pass@1 |{extra_hdr}",
+            f"| :--- | ---: | ---: | ---: | ---: |{extra_sep}",
+        ]
+    )
+
+    overall_extra = "".join(f" {report.pass_at_k[k] * 100:.2f}% |" for k in extra_ks)
+    lines.append(
+        f"| **overall** | **{report.total_tasks}** | "
+        f"**{report.compile_at_1 * 100:.2f}%** | "
+        f"**{report.strict_compile_at_1 * 100:.2f}%** | "
+        f"**{report.pass_at_1 * 100:.2f}%** |{overall_extra}"
+    )
+    for bname in sorted(report.by_benchmark):
+        s = report.by_benchmark[bname]
+        b_extra = "".join(f" {s.pass_at_k[k] * 100:.2f}% |" for k in extra_ks)
+        lines.append(
+            f"| `{bname}` | {s.total_tasks} | "
+            f"{s.compile_at_1 * 100:.2f}% | "
+            f"{s.strict_compile_at_1 * 100:.2f}% | "
+            f"{s.pass_at_1 * 100:.2f}% |{b_extra}"
+        )
+
+    if protocol.max_turns > 1:
+        mt = report.multi_turn_summary()
+        lines.extend(
+            [
+                "",
+                "## Zero-Leak Multi-Turn Repair Summary",
+                "",
+                "| Metric | Value |",
+                "| :--- | ---: |",
+                f"| `turn1_compile_at_1` | {mt['turn1_compile_at_1'] * 100:.2f}% |",
+                f"| `turn1_compile_failures` | {mt['turn1_compile_failures']} |",
+                f"| `repaired_compile_count` | {mt['repaired_compile_count']} |",
+                f"| `repair_compile_recovery_rate` | {mt['repair_compile_recovery_rate'] * 100:.2f}% |",
+                f"| `repaired_pass_count` | {mt['repaired_pass_count']} |",
+                f"| `repair_pass_recovery_rate` | {mt['repair_pass_recovery_rate'] * 100:.2f}% |",
+                f"| `avg_turns_used` | {mt['avg_turns_used']:.2f} |",
+            ]
+        )
+
+    if mcnemar is not None:
+        lines.extend(["", render_mcnemar_markdown(mcnemar).rstrip()])
+
+    lines.append("")
+    return "\n".join(lines)
+
+
+@dataclass(frozen=True)
+class EvalBenchRunResult:
+    """Bundled output of `run_eval_bench` including protocol metadata, metrics, and artifact paths."""
+
+    protocol: EvalProtocolMetadata
+    report: HoldoutEvalReport
+    mcnemar: PairedMcNemarResult | None = None
+    json_report_path: Path | None = None
+    markdown_report_path: Path | None = None
+    predictions_path: Path | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "protocol": self.protocol.to_dict(),
+            "metrics": self.report.to_dict(),
+        }
+        if self.mcnemar is not None:
+            payload["mcnemar"] = self.mcnemar.to_dict()
+        if self.json_report_path is not None:
+            payload["json_report"] = str(self.json_report_path)
+        if self.markdown_report_path is not None:
+            payload["markdown_report"] = str(self.markdown_report_path)
+        if self.predictions_path is not None:
+            payload["predictions_jsonl"] = str(self.predictions_path)
+        return payload
+
+
+def run_eval_bench(
+    tasks: Sequence[HoldoutBenchmarkTask],
+    pool: SnippetSandboxPool,
+    *,
+    provider: EvalProvider = "openai",
+    model: str = "",
+    base_url: str = "",
+    api_key: str | None = None,
+    api_key_env: str = "OPENAI_API_KEY",
+    predictions_jsonl: Path | None = None,
+    max_turns: int = 1,
+    max_new_tokens: int = 512,
+    use_chat_template: ChatTemplateMode = "auto",
+    raw_prompt_style: RawPromptStyle = "completion",
+    reasoning_budget: str | int | None = None,
+    num_samples: int = 1,
+    temperature: float = 0.0,
+    ks: Sequence[int] = (1,),
+    seed: int | None = None,
+    concurrency: int = 1,
+    timeout_sec: float = 120.0,
+    output_dir: Path | None = None,
+    compare_baseline_jsonl: Path | None = None,
+    client: EvalModelClient | None = None,
+) -> EvalBenchRunResult:
+    """Run unified MoonBit 1.0 holdout evaluation across OpenAI-compatible APIs, Ollama, or JSONL."""
+    resolved_provider: EvalProvider = "jsonl" if predictions_jsonl is not None else provider
+    chat_enabled = resolve_use_chat_template(use_chat_template, provider=resolved_provider)
+    thinking_enabled, norm_budget = parse_reasoning_budget(reasoning_budget)
+
+    if resolved_provider == "jsonl":
+        if predictions_jsonl is None:
+            raise ValueError("predictions_jsonl is required when provider='jsonl'.")
+        if max_turns > 1:
+            raise ValueError(
+                "Cannot run --max-turns > 1 with static --predictions-jsonl; "
+                "use provider 'openai' or 'ollama'."
+            )
+        raw_rows = load_predictions_jsonl(predictions_jsonl)
+        pred_map = _normalize_predictions_map(tasks, raw_rows)
+        observed_samples = max((len(v) for v in pred_map.values()), default=0)
+        effective_num_samples = max(num_samples, observed_samples) if observed_samples > 0 else num_samples
+        report = evaluate_predictions(tasks, raw_rows, pool, ks=ks)
+        protocol = EvalProtocolMetadata(
+            model=model.strip() or f"jsonl:{predictions_jsonl.name}",
+            max_new_tokens=max_new_tokens,
+            max_turns=1,
+            num_samples=effective_num_samples,
+            temperature=temperature,
+            chat_template=chat_enabled,
+            thinking_enabled=thinking_enabled,
+            provider="jsonl",
+            chat_template_mode=str(use_chat_template),
+            reasoning_budget=norm_budget,
+            endpoint=str(predictions_jsonl),
+            raw_prompt_style=raw_prompt_style,
+        )
+    else:
+        if not model.strip() and client is None:
+            raise ValueError(f"--model is required when provider={resolved_provider!r}.")
+        owns_client = client is None
+        active_client: EvalModelClient
+        if client is not None:
+            active_client = client
+        elif resolved_provider == "openai":
+            active_client = OpenAICompatibleEvalClient(
+                model=model.strip(),
+                base_url=base_url or "https://api.openai.com/v1",
+                api_key=api_key,
+                api_key_env=api_key_env,
+                reasoning_budget=reasoning_budget,
+                timeout_sec=timeout_sec,
+            )
+        elif resolved_provider == "ollama":
+            active_client = OllamaEvalClient(
+                model=model.strip(),
+                base_url=base_url or "http://127.0.0.1:11434",
+                reasoning_budget=reasoning_budget,
+                timeout_sec=timeout_sec,
+            )
+        else:
+            raise ValueError(f"Unsupported provider: {resolved_provider!r}")
+
+        try:
+            endpoint_str = active_client.endpoint_url(use_chat_template=chat_enabled)
+            report = evaluate_model_with_repair(
+                tasks,
+                active_client,
+                pool,
+                max_turns=max_turns,
+                max_new_tokens=max_new_tokens,
+                use_chat_template=chat_enabled,
+                raw_prompt_style=raw_prompt_style,
+                num_samples=num_samples,
+                temperature=temperature,
+                ks=ks,
+                seed=seed,
+                concurrency=concurrency,
+            )
+        finally:
+            if owns_client:
+                active_client.close()
+
+        protocol = EvalProtocolMetadata(
+            model=model.strip() or getattr(active_client, "model", "custom"),
+            max_new_tokens=max_new_tokens,
+            max_turns=max_turns,
+            num_samples=num_samples,
+            temperature=temperature,
+            chat_template=chat_enabled,
+            thinking_enabled=thinking_enabled,
+            provider=resolved_provider,
+            chat_template_mode=str(use_chat_template),
+            reasoning_budget=norm_budget,
+            endpoint=endpoint_str,
+            raw_prompt_style=raw_prompt_style,
+        )
+
+    mcnemar_res: PairedMcNemarResult | None = None
+    json_path: Path | None = None
+    md_path: Path | None = None
+    pred_path: Path | None = None
+
+    if output_dir is not None:
+        out_root = output_dir.resolve()
+        out_root.mkdir(parents=True, exist_ok=True)
+        pred_path = write_eval_predictions_jsonl(report, out_root / "predictions.jsonl")
+
+    if compare_baseline_jsonl is not None:
+        if pred_path is not None:
+            mcnemar_res = paired_mcnemar_from_jsonl(
+                compare_baseline_jsonl,
+                pred_path,
+                tasks=tasks,
+                pool=pool,
+                label_a=compare_baseline_jsonl.name,
+                label_b=protocol.model,
+            )
+        else:
+            base_rows = load_predictions_jsonl(compare_baseline_jsonl)
+            out_a, sc_a, bmap_a, ok_a = _extract_outcomes_from_jsonl_rows(base_rows)
+            if not ok_a:
+                rep_a = evaluate_predictions(tasks, base_rows, pool, ks=(1,))
+                mcnemar_res = paired_mcnemar_from_reports(
+                    rep_a,
+                    report,
+                    label_a=compare_baseline_jsonl.name,
+                    label_b=protocol.model,
+                )
+            else:
+                out_b = {r.task_id: bool(r.pass_at_1 >= 0.5) for r in report.task_reports}
+                sc_b = {r.task_id: float(r.pass_at_1) for r in report.task_reports}
+                bmap = dict(bmap_a)
+                for r in report.task_reports:
+                    bmap.setdefault(r.task_id, r.benchmark)
+                mcnemar_res = paired_mcnemar_test(
+                    out_a,
+                    out_b,
+                    benchmark_by_task=bmap,
+                    scores_a=sc_a,
+                    scores_b=sc_b,
+                    label_a=compare_baseline_jsonl.name,
+                    label_b=protocol.model,
+                )
+
+    result = EvalBenchRunResult(
+        protocol=protocol,
+        report=report,
+        mcnemar=mcnemar_res,
+        json_report_path=json_path,
+        markdown_report_path=md_path,
+        predictions_path=pred_path,
+    )
+
+    if output_dir is not None:
+        out_root = output_dir.resolve()
+        json_path = out_root / "eval_report.json"
+        md_path = out_root / "eval_report.md"
+        result = EvalBenchRunResult(
+            protocol=protocol,
+            report=report,
+            mcnemar=mcnemar_res,
+            json_report_path=json_path,
+            markdown_report_path=md_path,
+            predictions_path=pred_path,
+        )
+        write_text_lf_nobom(
+            json_path,
+            json.dumps(result.to_dict(), ensure_ascii=False, indent=2) + "\n",
+        )
+        write_text_lf_nobom(
+            md_path,
+            render_eval_bench_markdown(report, protocol, mcnemar=mcnemar_res),
+        )
+
+    return result

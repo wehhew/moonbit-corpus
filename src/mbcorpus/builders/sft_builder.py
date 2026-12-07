@@ -40,7 +40,13 @@ from mbcorpus.io_utils import (
 from mbcorpus.mbt_bridge import MbtCoreBridge, find_moon_binaries
 from mbcorpus.quality.decontaminate import CandidateFileInput, HoldoutDecontamIndex
 from mbcorpus.quality.split_router import RoutedCandidateRecord
-from mbcorpus.toolchain.snippet_pool import SnippetEvalResult, SnippetSandboxPool
+from mbcorpus.toolchain.snippet_pool import (
+    CompilerDiagnostic,
+    ImplCheckResult,
+    SnippetEvalResult,
+    SnippetSandboxPool,
+    parse_moonc_json_diagnostics,
+)
 from mbcorpus.toolchain.win_job import run_bounded_subprocess
 
 SftTaskType = Literal["docstring_to_code", "compiler_repair", "verified_translation"]
@@ -244,26 +250,6 @@ class SftAntipatternScan:
     has_abort_or_panic_stub: bool
     has_parse_error: bool
     violations: tuple[str, ...] = ()
-
-
-@dataclass(frozen=True)
-class CompilerDiagnostic:
-    """Normalized `moonc --output-json` diagnostic with host-sanitized relative paths."""
-
-    error_code: int
-    level: str
-    filename: str
-    loc: str
-    message: str
-    context: str = ""
-
-    def format_for_prompt(self) -> str:
-        code_tag = f" [E{self.error_code:04d}]" if self.error_code > 0 else ""
-        loc_tag = f":{self.loc}" if self.loc else ""
-        header = f"{self.level.upper()}{code_tag} {self.filename}{loc_tag}: {self.message}"
-        if self.context.strip():
-            return f"{header}\n{self.context.rstrip()}"
-        return header
 
 
 @dataclass(frozen=True)
@@ -1087,38 +1073,7 @@ def _batch_analyze_sources(
     return [analyze_source_fallback(rel, txt) for rel, txt in files]
 
 
-def _parse_moonc_json_diagnostics(
-    raw_output: str,
-    *,
-    default_filename: str = "impl.mbt",
-) -> list[CompilerDiagnostic]:
-    """Parse `moon check --output-json` JSON lines and strip host temp directory paths."""
-    diags: list[CompilerDiagnostic] = []
-    for line in raw_output.splitlines():
-        s = line.strip()
-        if not (s.startswith("{") and s.endswith("}")):
-            continue
-        try:
-            obj = json.loads(s)
-        except json.JSONDecodeError:
-            continue
-        if not isinstance(obj, dict):
-            continue
-        if obj.get("$message_type") != "diagnostic" and "message" not in obj:
-            continue
-        raw_path = str(obj.get("path") or default_filename)
-        clean_fname = Path(raw_path).name if raw_path else default_filename
-        diags.append(
-            CompilerDiagnostic(
-                error_code=int(obj.get("error_code") or 0),
-                level=str(obj.get("level") or "error"),
-                filename=clean_fname,
-                loc=str(obj.get("loc") or ""),
-                message=str(obj.get("message") or "").strip(),
-                context=_normalize_lf(str(obj.get("context") or "")).rstrip(),
-            )
-        )
-    return diags
+_parse_moonc_json_diagnostics = parse_moonc_json_diagnostics
 
 
 def _run_pool_moon_check(
@@ -1146,38 +1101,22 @@ def _run_pool_moon_check(
         ok_m, diags_m, out_m = mock_res
         return bool(ok_m), bool(ok_m and run_tests_if_present and has_tests), diags_m, out_m
 
+    chk: ImplCheckResult = pool.check_impl_only(
+        impl_code,
+        context_code=context_code,
+        deny_warn=deny_warn,
+    )
+    diags = list(chk.diagnostics)
+    combined = chk.raw_output
+    if not chk.passed or not (run_tests_if_present and has_tests):
+        return chk.passed, False, diags, combined
+
     wdir = pool._workers.get()
     try:
         pool._clean_worker_sources(wdir)
         if context_code.strip():
             write_text_lf_nobom(wdir / "context.mbt", _normalize_lf(context_code))
         write_text_lf_nobom(wdir / "impl.mbt", _normalize_lf(impl_code))
-
-        cmd = [
-            str(pool.moon_bin),
-            "-C",
-            str(wdir),
-            "check",
-            "--frozen",
-            "--target",
-            "wasm",
-            "--output-json",
-        ]
-        if deny_warn:
-            cmd.append("--deny-warn")
-
-        res = run_bounded_subprocess(
-            cmd,
-            timeout_sec=pool.test_timeout_sec,
-            memory_limit_mb=pool.memory_limit_mb,
-            max_output_bytes=pool.max_output_bytes,
-            scrub_sensitive_env=True,
-        )
-        combined = f"{res.stdout}\n{res.stderr}"
-        diags = _parse_moonc_json_diagnostics(combined, default_filename="impl.mbt")
-        passed = (res.returncode == 0) and (not res.timed_out) and (not res.output_truncated)
-        if not passed or not (run_tests_if_present and has_tests):
-            return passed, False, diags, combined
 
         outline_count = pool.count_outline_tests(wdir)
         if outline_count <= 0:
