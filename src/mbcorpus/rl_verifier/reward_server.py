@@ -359,21 +359,16 @@ def _scan_commonmark_fences(text: str) -> list[tuple[str, str]]:
     return blocks
 
 
-def extract_submission_code(completion: str) -> str:
-    """Extract normalized MoonBit source code from an LLM completion string.
+def strip_thinking_blocks(text: str) -> str:
+    """Strip `<think>...</think>` blocks and prompt-prefilled `</think>` prefixes.
 
-    Handles:
-    - UTF-8 BOM stripping and CRLF / CR -> LF normalization.
-    - `<think>...</think>` reasoning blocks (including multiple blocks, prompt-prefilled `</think>`,
-      and unclosed `<think>` truncations).
-    - Markdown 3-backtick, 4-backtick, and N-backtick (`>= 3`) code fences, selecting the **last**
-      MoonBit code fence (`moonbit` / `mbt` / `moon`), or falling back to the last unlabeled fence.
-    - Empty / whitespace-only outputs -> `""`.
+    Returns `""` if input is empty/whitespace or contains an unclosed `<think>` tag
+    (indicating generation truncated mid-thought before answering).
     """
-    if not isinstance(completion, str):
+    if not isinstance(text, str):
         return ""
 
-    norm = _normalize_lf(completion)
+    norm = _normalize_lf(text)
     if not norm.strip():
         return ""
 
@@ -389,6 +384,23 @@ def extract_submission_code(completion: str) -> str:
         return ""
 
     if not cleaned.strip():
+        return ""
+    return cleaned
+
+
+def extract_submission_code(completion: str) -> str:
+    """Extract normalized MoonBit source code from an LLM completion string.
+
+    Handles:
+    - UTF-8 BOM stripping and CRLF / CR -> LF normalization.
+    - `<think>...</think>` reasoning blocks (including multiple blocks, prompt-prefilled `</think>`,
+      and unclosed `<think>` truncations).
+    - Markdown 3-backtick, 4-backtick, and N-backtick (`>= 3`) code fences, selecting the **last**
+      MoonBit code fence (`moonbit` / `mbt` / `moon`), or falling back to the last unlabeled fence.
+    - Empty / whitespace-only outputs -> `""`.
+    """
+    cleaned = strip_thinking_blocks(completion)
+    if not cleaned:
         return ""
 
     # 4. Extract Markdown fenced code blocks (supporting 3+, 4+ backticks/tildes and multiple fences).

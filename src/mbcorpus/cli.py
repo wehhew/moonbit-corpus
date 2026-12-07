@@ -325,6 +325,169 @@ def _cmd_precheck_incoming(args: argparse.Namespace) -> int:
     return 0
 
 
+def _load_eval_bench_tasks(args: argparse.Namespace) -> list:
+    from mbcorpus.export.eval_harness import (
+        download_and_load_hf_benchmarks,
+        load_parquet_benchmark,
+        normalize_benchmark_name,
+    )
+
+    parquet_specs = [str(s).strip() for s in (getattr(args, "parquet", None) or []) if str(s).strip()]
+    if parquet_specs:
+        tasks = []
+        for spec in parquet_specs:
+            if "=" not in spec:
+                raise ValueError(
+                    f"Invalid --parquet spec {spec!r}; expected '<benchmark>=<path>' (e.g. humaneval=path.parquet)."
+                )
+            bname_raw, pq_str = spec.split("=", 1)
+            tasks.extend(load_parquet_benchmark(Path(pq_str).resolve(), bname_raw))
+    else:
+        default_cfg = Path(__file__).resolve().parents[2] / "configs" / "holdout_benchmarks.yaml"
+        cfg_path = (
+            Path(args.holdout_config).resolve()
+            if getattr(args, "holdout_config", "")
+            else default_cfg
+        )
+        cache_dir = Path(args.cache_dir).resolve() if getattr(args, "cache_dir", "") else None
+        tasks = download_and_load_hf_benchmarks(cfg_path, cache_dir=cache_dir)
+
+    bench_filter_raw = str(getattr(args, "benchmarks", "") or "").strip()
+    if bench_filter_raw:
+        allowed = {
+            normalize_benchmark_name(part)
+            for part in bench_filter_raw.split(",")
+            if part.strip()
+        }
+        tasks = [t for t in tasks if t.benchmark in allowed]
+
+    max_tasks = getattr(args, "max_tasks", None)
+    if max_tasks is not None and int(max_tasks) > 0:
+        tasks = tasks[: int(max_tasks)]
+
+    return tasks
+
+
+def _cmd_eval_bench(args: argparse.Namespace) -> int:
+    import os
+    import tempfile
+
+    from mbcorpus.export.eval_harness import (
+        load_predictions_jsonl,
+        paired_mcnemar_from_jsonl,
+        render_mcnemar_markdown,
+        run_eval_bench,
+        _extract_outcomes_from_jsonl_rows,
+    )
+    from mbcorpus.io_utils import force_rmtree, write_text_lf_nobom
+    from mbcorpus.toolchain.snippet_pool import SnippetSandboxPool
+
+    compare_a = str(getattr(args, "compare_a", "") or "").strip()
+    compare_b = str(getattr(args, "compare_b", "") or "").strip()
+    output_dir = Path(args.output_dir).resolve() if getattr(args, "output_dir", "") else None
+
+    if compare_a or compare_b:
+        if not (compare_a and compare_b):
+            raise ValueError("Both --compare-a and --compare-b must be specified for paired McNemar comparison.")
+        path_a = Path(compare_a).resolve()
+        path_b = Path(compare_b).resolve()
+        rows_a = load_predictions_jsonl(path_a)
+        rows_b = load_predictions_jsonl(path_b)
+        _, _, _, ok_a = _extract_outcomes_from_jsonl_rows(rows_a)
+        _, _, _, ok_b = _extract_outcomes_from_jsonl_rows(rows_b)
+
+        tasks = None
+        pool = None
+        temp_pool_dir: Path | None = None
+        try:
+            if not (ok_a and ok_b):
+                tasks = _load_eval_bench_tasks(args)
+                if getattr(args, "pool_dir", ""):
+                    pool_root = Path(args.pool_dir).resolve()
+                elif output_dir is not None:
+                    pool_root = output_dir / "_sandbox_pool"
+                else:
+                    temp_pool_dir = Path(tempfile.mkdtemp(prefix="mbcorpus_mcnemar_pool_"))
+                    pool_root = temp_pool_dir
+                pool_size = int(args.pool_size) if int(args.pool_size) > 0 else min(8, max(2, (os.cpu_count() or 2) - 1))
+                pool = SnippetSandboxPool(pool_dir=pool_root, pool_size=pool_size)
+
+            res = paired_mcnemar_from_jsonl(
+                path_a,
+                path_b,
+                tasks=tasks,
+                pool=pool,
+            )
+            payload = res.to_dict()
+            if output_dir is not None:
+                output_dir.mkdir(parents=True, exist_ok=True)
+                json_out = output_dir / "mcnemar_report.json"
+                md_out = output_dir / "mcnemar_report.md"
+                write_text_lf_nobom(json_out, json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
+                write_text_lf_nobom(md_out, render_mcnemar_markdown(res))
+                payload["json_report"] = str(json_out)
+                payload["markdown_report"] = str(md_out)
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+            return 0
+        finally:
+            if temp_pool_dir is not None and temp_pool_dir.exists():
+                force_rmtree(temp_pool_dir)
+
+    tasks = _load_eval_bench_tasks(args)
+    ks = tuple(int(tok.strip()) for tok in str(args.ks).split(",") if tok.strip()) or (1,)
+
+    temp_pool_dir = None
+    if getattr(args, "pool_dir", ""):
+        pool_root = Path(args.pool_dir).resolve()
+    elif output_dir is not None:
+        pool_root = output_dir / "_sandbox_pool"
+    else:
+        temp_pool_dir = Path(tempfile.mkdtemp(prefix="mbcorpus_eval_bench_pool_"))
+        pool_root = temp_pool_dir
+
+    pool_size = int(args.pool_size) if int(args.pool_size) > 0 else min(8, max(2, (os.cpu_count() or 2) - 1))
+    try:
+        pool = SnippetSandboxPool(pool_dir=pool_root, pool_size=pool_size)
+        pred_jsonl = (
+            Path(args.predictions_jsonl).resolve()
+            if getattr(args, "predictions_jsonl", "")
+            else None
+        )
+        compare_base = (
+            Path(args.compare_baseline).resolve()
+            if getattr(args, "compare_baseline", "")
+            else None
+        )
+        result = run_eval_bench(
+            tasks,
+            pool,
+            provider=args.provider,
+            model=str(args.model or ""),
+            base_url=str(args.base_url or ""),
+            api_key=args.api_key,
+            api_key_env=str(args.api_key_env or "OPENAI_API_KEY"),
+            predictions_jsonl=pred_jsonl,
+            max_turns=int(args.max_turns),
+            max_new_tokens=int(args.max_new_tokens),
+            use_chat_template=args.use_chat_template,
+            raw_prompt_style=args.raw_prompt_style,
+            reasoning_budget=args.reasoning_budget or None,
+            num_samples=int(args.num_samples),
+            temperature=float(args.temperature),
+            ks=ks,
+            seed=args.seed,
+            concurrency=int(args.concurrency),
+            timeout_sec=float(args.timeout_sec),
+            output_dir=output_dir,
+            compare_baseline_jsonl=compare_base,
+        )
+        print(json.dumps(result.to_dict(), ensure_ascii=False, indent=2))
+        return 0
+    finally:
+        if temp_pool_dir is not None and temp_pool_dir.exists():
+            force_rmtree(temp_pool_dir)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="mbcorpus", description="MoonBit 1.0 LLM training corpus pipeline")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -492,6 +655,40 @@ def build_parser() -> argparse.ArgumentParser:
     p_pre.add_argument("--output-dir", default="", help="Optional directory to write precheck_report.json and precheck_summary.md")
     p_pre.add_argument("--fail-on-reject", action="store_true", help="Exit with code 1 if any candidate is rejected (for CI gates)")
     p_pre.set_defaults(func=_cmd_precheck_incoming)
+
+    p_eb = sub.add_parser(
+        "eval-bench",
+        help="Evaluate OpenAI-compatible APIs, Ollama models, or predictions.jsonl on MoonBit 1.0 holdouts with optional zero-leak multi-turn repair and paired McNemar tests",
+    )
+    p_eb.add_argument("--provider", choices=["openai", "ollama", "jsonl"], default="openai", help="Evaluation backend (auto-switches to 'jsonl' when --predictions-jsonl is set)")
+    p_eb.add_argument("--model", default="", help="Model name/tag for OpenAI-compatible API, Ollama, or JSONL report label")
+    p_eb.add_argument("--base-url", default="", help="API base URL (defaults: https://api.openai.com/v1 for openai, http://127.0.0.1:11434 for ollama)")
+    p_eb.add_argument("--api-key", default=None, help="Optional API key (prefer --api-key-env for security)")
+    p_eb.add_argument("--api-key-env", default="OPENAI_API_KEY", help="Environment variable storing the API key (default: OPENAI_API_KEY)")
+    p_eb.add_argument("--predictions-jsonl", default="", help="Path to offline predictions.jsonl (supports single 'prediction' or multi-sample 'completions' list)")
+    p_eb.add_argument("--max-turns", type=int, default=1, help="Max compiler-repair turns (1 = single-shot, 3 = zero-leak 3-turn moonc repair)")
+    p_eb.add_argument("--max-new-tokens", type=int, default=512, help="Max generated tokens per completion")
+    p_eb.add_argument("--use-chat-template", choices=["auto", "true", "false"], default="auto", help="Chat vs raw endpoint mode ('false' routes to /v1/completions or Ollama /api/generate raw:true)")
+    p_eb.add_argument("--raw-prompt-style", choices=["completion", "fallback_chat"], default="completion", help="Prompt layout when --use-chat-template false ('completion' = raw prompt, 'fallback_chat' = ### System/User/Assistant)")
+    p_eb.add_argument("--reasoning-budget", default="", help="Optional reasoning/thinking budget (e.g. '0'/'off', positive token int '2048', or 'low'/'medium'/'high')")
+    p_eb.add_argument("--num-samples", type=int, default=1, help="Number of completions per task for unbiased pass@1 / pass@k")
+    p_eb.add_argument("--temperature", type=float, default=0.0, help="Sampling temperature (0.0 for greedy)")
+    p_eb.add_argument("--ks", default="1", help="Comma-separated k values for unbiased pass@k (e.g. '1' or '1,5')")
+    p_eb.add_argument("--seed", type=int, default=None, help="Optional random seed passed to provider")
+    p_eb.add_argument("--holdout-config", default="", help="Path to configs/holdout_benchmarks.yaml")
+    p_eb.add_argument("--parquet", action="append", default=[], help="Optional local benchmark override '<benchmark>=<parquet_path>' (repeatable)")
+    p_eb.add_argument("--benchmarks", default="", help="Optional comma-separated benchmark subset (humaneval,mbpp,mceval_hard)")
+    p_eb.add_argument("--max-tasks", type=int, default=None, help="Optional cap on number of holdout tasks evaluated")
+    p_eb.add_argument("--cache-dir", default="", help="Optional Hugging Face cache directory")
+    p_eb.add_argument("--pool-dir", default="", help="Optional persistent SnippetSandboxPool directory")
+    p_eb.add_argument("--pool-size", type=int, default=0, help="Parallel MoonBit Wasm sandbox workers (0 = auto)")
+    p_eb.add_argument("--concurrency", type=int, default=1, help="Concurrent API/evaluation task workers")
+    p_eb.add_argument("--timeout-sec", type=float, default=120.0, help="HTTP request timeout in seconds")
+    p_eb.add_argument("--output-dir", default="", help="Directory to write eval_report.json, eval_report.md, and predictions.jsonl")
+    p_eb.add_argument("--compare-baseline", default="", help="Optional baseline predictions.jsonl for paired exact McNemar test against current run")
+    p_eb.add_argument("--compare-a", default="", help="Standalone paired McNemar baseline predictions.jsonl (A)")
+    p_eb.add_argument("--compare-b", default="", help="Standalone paired McNemar candidate predictions.jsonl (B)")
+    p_eb.set_defaults(func=_cmd_eval_bench)
 
     return parser
 
