@@ -8,6 +8,7 @@ import json
 from pathlib import Path
 import sys
 
+from mbcorpus import __version__
 from mbcorpus.io_utils import read_text_bom_safe
 from mbcorpus.mbt_bridge import MbtCoreBridge, find_moon_binaries
 from mbcorpus.toolchain.module_runner import ModuleWorkspaceRunner
@@ -20,6 +21,7 @@ def _cmd_doctor(_args: argparse.Namespace) -> int:
     bridge = MbtCoreBridge()
     wasm_path = bridge.ensure_built()
     report = {
+        "mbcorpus_version": __version__,
         "python": sys.version.split()[0],
         "platform": sys.platform,
         "moon_bin": str(moon_bin),
@@ -491,6 +493,7 @@ def _cmd_eval_bench(args: argparse.Namespace) -> int:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="mbcorpus", description="MoonBit 1.0 LLM training corpus pipeline")
+    parser.add_argument("-V", "--version", action="version", version=f"%(prog)s {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_doc = sub.add_parser("doctor", help="Verify MoonBit toolchain, Python environment, and mbt_core Wasm build")
