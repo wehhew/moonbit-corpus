@@ -46,6 +46,8 @@ from mbcorpus._resources import get_config_path
 from mbcorpus.builders.sft_builder import (
     _FORBIDDEN_COMPILER_ATTR_RE,
     _strip_comments_and_strings_keep_layout,
+    estimate_code_tokens,
+    estimate_sft_messages_tokens,
     has_cfg_attribute,
 )
 from mbcorpus.mbt_bridge import MbtCoreBridge, find_moon_binaries
@@ -60,6 +62,9 @@ DEFAULT_TARGET_FILE: str = "impl.mbt"
 DEFAULT_MOONC_VERSION: str = "v1.0.0-rc1+3c0520448"
 DEFAULT_SOURCES_CONFIG: Path = get_config_path("sources.yaml")
 DEFAULT_SANDBOX_MOD: str = 'name = "sandbox/eval"\nversion = "0.1.0"\n'
+MAX_RLVR_PROMPT_TOKENS: int = 3072
+MAX_RLVR_REFERENCE_CHARS: int = 2000
+MIN_PUBLIC_IO_ASSERTIONS: int = 2
 
 RLVR_SYSTEM_PROMPT: str = (
     "You are an expert MoonBit 1.0 systems programmer. Implement the requested MoonBit 1.0 "
@@ -172,11 +177,22 @@ _MOONBIT_KEYWORDS: frozenset[str] = frozenset(
 
 _MOON_MOD_NAME_RE = re.compile(r'(?m)^[ \t]*name[ \t]*=[ \t]*"([^"\r\n]+)"')
 _MOON_MOD_JSON_NAME_RE = re.compile(r'"name"\s*:\s*"([^"\r\n]+)"')
+_MOON_MOD_SOURCE_RE = re.compile(r'(?m)^[ \t]*source[ \t]*=[ \t]*"([^"\r\n]+)"')
+_MOON_MOD_JSON_SOURCE_RE = re.compile(r'"source"\s*:\s*"([^"\r\n]+)"')
+_MOON_MOD_PREFERRED_TARGET_RE = re.compile(
+    r'(?m)^[ \t]*preferred[_-]target[ \t]*=[ \t]*"([^"\r\n]+)"'
+)
+_MOON_MOD_JSON_PREFERRED_TARGET_RE = re.compile(
+    r'"preferred[_-]target"\s*:\s*"([^"\r\n]+)"'
+)
+_PUB_CONST_OR_LET_RE = re.compile(
+    r"(?m)^[ \t]*pub(?:\([^)\n]*\))?[ \t]+(?:const|let)[ \t]+([A-Za-z_][A-Za-z0-9_]*)\b"
+)
 _DANGEROUS_HOOK_RE = re.compile(
     r"(?i)(?:\bpre[-_]?build\b|\bpost[-_]?add\b|--moonbit-unstable-prebuild)"
 )
 _ASSERTION_STMT_START_RE = re.compile(
-    r"^[ \t]*(?:assert_eq|assert_ne|assert_true|assert_false|inspect|json_inspect)\s*\("
+    r"^[ \t]*(?:assert_eq|assert_ne|assert_not_eq|assert_true|assert_false|inspect|json_inspect)\s*\("
 )
 _ABORT_OR_PANIC_RE = re.compile(r"\b(?:abort|panic)\s*[!(]|\.\s*todo\s*\(")
 _PRIVATE_TOP_LET_RE = re.compile(
@@ -345,8 +361,19 @@ def _upgrade_mbt_for_rc1(source: str) -> str:
 
     # 3. Upgrade 1.0 RC1 deprecated stdlib constructors & legacy assertion bang macros
     src = re.sub(r"\bArray::new[ \t]*\([ \t]*\)", "Array(capacity=0)", src)
-    src = re.sub(r"\bArray::new[ \t]*\([ \t]*capacity[ \t]*=", "Array(capacity=", src)
+    src = re.sub(r"\bArray::new[ \t]*\(\s*capacity[ \t]*=", "Array(capacity=", src)
+    src = re.sub(r"\bArray::new[ \t]*\(\s*size_hint[ \t]*=", "Array(capacity=", src)
+    src = re.sub(
+        r"\bStringBuilder::new[ \t]*\(\s*size_hint[ \t]*=",
+        "StringBuilder(capacity=",
+        src,
+    )
     src = re.sub(r"\bStringBuilder::new[ \t]*\(", "StringBuilder(", src)
+    src = re.sub(
+        r"\bStringBuilder[ \t]*\(\s*size_hint[ \t]*=",
+        "StringBuilder(capacity=",
+        src,
+    )
     src = re.sub(
         r"\b(assert_eq|assert_not_eq|assert_true|assert_false|inspect)![ \t]*\(",
         r"\1(",
@@ -490,6 +517,7 @@ class HollowedPackageSpec:
     hidden_tests: str
     combined_eval_tests: str
     estimated_test_count: int
+    target_fn_name: str = ""
 
 
 @dataclass(frozen=True)
@@ -506,6 +534,10 @@ class TwoSidedProbeReport:
     zero_probe_result: SnippetEvalResult | None = None
     secondary_constant_stub: str = ""
     secondary_probe_result: SnippetEvalResult | None = None
+    public_abort_runtime_result: SnippetEvalResult | None = None
+    hidden_abort_runtime_result: SnippetEvalResult | None = None
+    hidden_zero_probe_result: SnippetEvalResult | None = None
+    hidden_secondary_probe_result: SnippetEvalResult | None = None
 
 
 @dataclass(frozen=True)
@@ -1791,6 +1823,231 @@ def _expand_private_decl_start_with_comments(src_bytes: bytes, decl_start: int) 
     return 0
 
 
+_TOP_PRIVATE_LET_OR_CONST_RE = re.compile(
+    r"(?m)^(?:let[ \t]+(?:mut[ \t]+)?|const[ \t]+)([A-Za-z_][A-Za-z0-9_]*)\b"
+)
+
+
+def _find_top_level_private_let_spans(
+    norm: str,
+    *,
+    excluded_byte_ranges: Sequence[tuple[int, int]] = (),
+) -> list[tuple[str, int, int]]:
+    """Locate byte spans `(ident_name, start_byte, end_byte)` for top-level private `let`/`const`."""
+    src_bytes = norm.encode("utf-8")
+    cp_to_u8: list[int] = [0] * (len(norm) + 1)
+    acc = 0
+    for idx_ch, ch in enumerate(norm):
+        acc += len(ch.encode("utf-8"))
+        cp_to_u8[idx_ch + 1] = acc
+
+    spans: list[tuple[str, int, int]] = []
+    n = len(norm)
+    for m in _TOP_PRIVATE_LET_OR_CONST_RE.finditer(norm):
+        s_byte = cp_to_u8[m.start()]
+        if any(rs <= s_byte < re_ for rs, re_ in excluded_byte_ranges):
+            continue
+        ident = m.group(1)
+        # Scan forward until balanced delimiters end at newline
+        dp = db = dc = 0
+        in_str = False
+        in_chr = False
+        escaped = False
+        in_comment = False
+        j = m.start()
+        end_cp = n
+        while j < n:
+            ch = norm[j]
+            if in_comment:
+                if ch == "\n":
+                    in_comment = False
+                    if dp == 0 and db == 0 and dc == 0:
+                        end_cp = j + 1
+                        break
+                j += 1
+                continue
+            if in_str:
+                if escaped:
+                    escaped = False
+                elif ch == "\\":
+                    escaped = True
+                elif ch == '"':
+                    in_str = False
+                j += 1
+                continue
+            if in_chr:
+                if escaped:
+                    escaped = False
+                elif ch == "\\":
+                    escaped = True
+                elif ch == "'":
+                    in_chr = False
+                j += 1
+                continue
+            if ch == "/" and j + 1 < n and norm[j + 1] == "/":
+                in_comment = True
+                j += 2
+                continue
+            if ch == '"':
+                in_str = True
+            elif ch == "'":
+                in_chr = True
+            elif ch == "(":
+                dp += 1
+            elif ch == ")" and dp > 0:
+                dp -= 1
+            elif ch == "[":
+                db += 1
+            elif ch == "]" and db > 0:
+                db -= 1
+            elif ch == "{":
+                dc += 1
+            elif ch == "}" and dc > 0:
+                dc -= 1
+            elif ch == "\n" and dp == 0 and db == 0 and dc == 0:
+                end_cp = j + 1
+                break
+            j += 1
+
+        e_byte = cp_to_u8[end_cp]
+        sc = _expand_private_decl_start_with_comments(src_bytes, s_byte)
+        for rs, re_ in excluded_byte_ranges:
+            if rs < re_ <= s_byte:
+                sc = max(sc, re_)
+        spans.append((ident, sc, e_byte))
+    return spans
+
+
+def _split_file_for_single_pub_fn(
+    ref_src: str,
+    target_fn_name: str,
+    *,
+    bridge: MbtCoreBridge | None = None,
+    filename: str = DEFAULT_TARGET_FILE,
+) -> tuple[str, str] | None:
+    """Split a multi-`pub fn` file into `(target_ref_src, sibling_scaffold_src)`.
+
+    Moves sibling `pub fn`s, type declarations, and private helpers reachable from siblings into
+    `sibling_scaffold_src` (for `scaffold_files`), while moving `target_fn_name` and any private
+    helpers/lets exclusively used by `target_fn_name` into `target_ref_src` (for `impl.mbt`).
+    This prevents `moon check --deny-warn` from reporting `Unused function` on scaffold helpers
+    when a model writes an equivalent solution that does not call original private helpers.
+    """
+    norm = _normalize_lf(ref_src)
+    ana = _analyze_mbt_source(filename, norm, bridge=bridge)
+    if ana.get("has_parse_error"):
+        return None
+
+    src_bytes = norm.encode("utf-8")
+    fn_syms = sorted(
+        [
+            s
+            for s in ana.get("symbols", [])
+            if isinstance(s, Mapping)
+            and s.get("kind") in ("fn", "method")
+            and int(s.get("decl_start_byte", -1)) >= 0
+            and int(s.get("decl_end_byte", -1)) > int(s.get("decl_start_byte", -1))
+        ],
+        key=lambda s: int(s["decl_start_byte"]),
+    )
+
+    sym_spans: list[tuple[Mapping[str, Any], int, int]] = []
+    prev_end = 0
+    for sym in fn_syms:
+        ds = int(sym["decl_start_byte"])
+        de = int(sym["decl_end_byte"])
+        sc = max(prev_end, _expand_private_decl_start_with_comments(src_bytes, ds))
+        ec = de + (1 if de < len(src_bytes) and src_bytes[de : de + 1] == b"\n" else 0)
+        sym_spans.append((sym, sc, ec))
+        prev_end = ec
+
+    target_entry: tuple[Mapping[str, Any], int, int] | None = None
+    priv_fn_entries: list[tuple[str, int, int, str]] = []
+    fn_byte_ranges: list[tuple[int, int]] = []
+    for sym, sc, ec in sym_spans:
+        fn_byte_ranges.append((sc, ec))
+        sname = str(sym.get("name") or "")
+        if sym.get("is_pub", False):
+            if sname == target_fn_name and int(sym.get("body_start_byte", -1)) >= 0:
+                target_entry = (sym, sc, ec)
+        else:
+            short_n = sname.split("::", 1)[-1]
+            if short_n:
+                priv_fn_entries.append((short_n, sc, ec, src_bytes[sc:ec].decode("utf-8")))
+
+    if target_entry is None:
+        return None
+
+    _t_sym, t_sc, t_ec = target_entry
+    target_raw = src_bytes[t_sc:t_ec].decode("utf-8")
+
+    priv_let_spans = _find_top_level_private_let_spans(norm, excluded_byte_ranges=fn_byte_ranges)
+    priv_items: list[tuple[str, int, int, str]] = list(priv_fn_entries)
+    for lname, lsc, lec in priv_let_spans:
+        priv_items.append((lname, lsc, lec, src_bytes[lsc:lec].decode("utf-8")))
+    priv_items.sort(key=lambda x: x[1])
+
+    # Build sibling-only base (types + sibling pub fns, excluding target_fn and all private helpers)
+    base_cuts: list[tuple[int, int]] = [(t_sc, t_ec)] + [(sc, ec) for _, sc, ec, _ in priv_items]
+    sib_base = bytearray(src_bytes)
+    for sc, ec in sorted(base_cuts, key=lambda x: x[0], reverse=True):
+        sib_base[sc:ec] = b""
+    sib_scan_text = _strip_comments_and_strings_keep_layout(sib_base.decode("utf-8"))
+
+    # Fixed-point reachability from sibling code
+    kept_in_sibling: set[int] = set()
+    changed = True
+    while changed:
+        changed = False
+        for idx_p, (pname, _psc, _pec, ptext) in enumerate(priv_items):
+            if idx_p in kept_in_sibling:
+                continue
+            if re.search(rf"\b{re.escape(pname)}\b", sib_scan_text):
+                kept_in_sibling.add(idx_p)
+                sib_scan_text += "\n" + _strip_comments_and_strings_keep_layout(ptext)
+                changed = True
+
+    # Fixed-point reachability from target_fn among remaining private items
+    tgt_scan_text = _strip_comments_and_strings_keep_layout(target_raw)
+    moved_to_target: set[int] = set()
+    changed = True
+    while changed:
+        changed = False
+        for idx_p, (pname, _psc, _pec, ptext) in enumerate(priv_items):
+            if idx_p in kept_in_sibling or idx_p in moved_to_target:
+                continue
+            if re.search(rf"\b{re.escape(pname)}\b", tgt_scan_text):
+                moved_to_target.add(idx_p)
+                tgt_scan_text += "\n" + _strip_comments_and_strings_keep_layout(ptext)
+                changed = True
+
+    # Cut target_fn + every private helper NOT needed by sibling code out of sibling_scaffold_src
+    sib_cuts: list[tuple[int, int]] = [(t_sc, t_ec)]
+    for idx_p, (_pname, psc, pec, _ptext) in enumerate(priv_items):
+        if idx_p not in kept_in_sibling:
+            sib_cuts.append((psc, pec))
+
+    sib_out = bytearray(src_bytes)
+    for sc, ec in sorted(sib_cuts, key=lambda x: x[0], reverse=True):
+        sib_out[sc:ec] = b""
+    sibling_scaffold_src = re.sub(r"\n{3,}", "\n\n", sib_out.decode("utf-8")).strip()
+    if sibling_scaffold_src:
+        sibling_scaffold_src += "\n"
+
+    # Assemble target_ref_src with exclusive private helpers + target_fn in original order
+    target_parts: list[str] = []
+    for idx_p in sorted(moved_to_target):
+        p_txt = priv_items[idx_p][3].strip()
+        if p_txt:
+            target_parts.append(p_txt)
+    target_parts.append(target_raw.strip())
+    target_ref_src = "\n\n".join(target_parts).strip() + "\n"
+
+    if not target_ref_src.strip() or not sibling_scaffold_src.strip():
+        return None
+    return target_ref_src, sibling_scaffold_src
+
+
 def _rewrite_pub_fn_bodies(
     reference_solution: str,
     body_builder: Any,
@@ -1798,8 +2055,14 @@ def _rewrite_pub_fn_bodies(
     bridge: MbtCoreBridge | None = None,
     filename: str = DEFAULT_TARGET_FILE,
     strip_private_lets: bool = True,
+    target_fn_name: str | None = None,
 ) -> tuple[str, list[PubFnSpec]] | None:
-    """Replace `pub fn` bodies via `body_builder(PubFnSpec) -> str | None` and strip private helpers."""
+    """Replace `pub fn` bodies via `body_builder(PubFnSpec) -> str | None` and strip private helpers.
+
+    When `target_fn_name` is `None`, rewrites every `pub fn` in `reference_solution` and strips
+    all private helpers/lets. When `target_fn_name` is set, rewrites ONLY that matching `pub fn`,
+    preserves sibling `pub fn`s, and retains private helpers/lets still referenced by siblings.
+    """
     norm = _normalize_lf(reference_solution)
     ana = _analyze_mbt_source(filename, norm, bridge=bridge)
     if ana.get("has_parse_error"):
@@ -1812,10 +2075,41 @@ def _rewrite_pub_fn_bodies(
         if isinstance(s, Mapping) and s.get("kind") in ("fn", "method")
     ]
 
+    kept_sibling_text_parts: list[str] = []
+    if target_fn_name is not None:
+        for sym in fn_syms:
+            if sym.get("is_pub", False):
+                sname = str(sym.get("name") or "")
+                ds = int(sym["decl_start_byte"])
+                de = int(sym["decl_end_byte"])
+                if sname != target_fn_name and 0 <= ds < de <= len(src_bytes):
+                    kept_sibling_text_parts.append(
+                        _strip_comments_and_strings_keep_layout(src_bytes[ds:de].decode("utf-8"))
+                    )
+
+    kept_priv_fn_indices: set[int] = set()
+    kept_sibling_scan = "\n".join(kept_sibling_text_parts)
+    if target_fn_name is not None and kept_sibling_scan:
+        changed = True
+        while changed:
+            changed = False
+            for idx_s, sym in enumerate(fn_syms):
+                if sym.get("is_pub", False) or idx_s in kept_priv_fn_indices:
+                    continue
+                sname = str(sym.get("name") or "").split("::", 1)[-1]
+                ds = int(sym["decl_start_byte"])
+                de = int(sym["decl_end_byte"])
+                if sname and 0 <= ds < de <= len(src_bytes) and re.search(rf"\b{re.escape(sname)}\b", kept_sibling_scan):
+                    kept_priv_fn_indices.add(idx_s)
+                    kept_sibling_scan += "\n" + _strip_comments_and_strings_keep_layout(
+                        src_bytes[ds:de].decode("utf-8")
+                    )
+                    changed = True
+
     edits: list[tuple[int, int, bytes]] = []
     pub_specs: list[PubFnSpec] = []
 
-    for sym in fn_syms:
+    for idx_s, sym in enumerate(fn_syms):
         ds = int(sym["decl_start_byte"])
         de = int(sym["decl_end_byte"])
         bs = int(sym.get("body_start_byte", -1))
@@ -1824,10 +2118,17 @@ def _rewrite_pub_fn_bodies(
             continue
 
         if not sym.get("is_pub", False):
+            if idx_s in kept_priv_fn_indices:
+                continue
             # Strip private helper functions so neither prompt nor constant stubs retain them
             start_cut = _expand_private_decl_start_with_comments(src_bytes, ds)
             end_cut = de + (1 if de < len(src_bytes) and src_bytes[de : de + 1] == b"\n" else 0)
             edits.append((start_cut, end_cut, b""))
+            continue
+
+        sname = str(sym.get("name") or "")
+        if target_fn_name is not None and sname != target_fn_name:
+            # Leave sibling `pub fn` intact in single-function rewrite mode
             continue
 
         if bs < 0:
@@ -1836,7 +2137,7 @@ def _rewrite_pub_fn_bodies(
 
         spec = parse_pub_fn_signature(
             str(sym["signature"]),
-            name_hint=str(sym.get("name") or ""),
+            name_hint=sname,
             docstring=str(sym.get("docstring") or ""),
             decl_start_byte=ds,
             decl_end_byte=de,
@@ -1859,7 +2160,15 @@ def _rewrite_pub_fn_bodies(
 
     rewritten = out.decode("utf-8")
     if strip_private_lets:
-        rewritten = _PRIVATE_TOP_LET_RE.sub("", rewritten)
+        if target_fn_name is not None and kept_sibling_scan:
+            rewritten = _PRIVATE_TOP_LET_RE.sub(
+                lambda m: m.group(0)
+                if re.search(rf"\b{re.escape(m.group(1))}\b", kept_sibling_scan)
+                else "",
+                rewritten,
+            )
+        else:
+            rewritten = _PRIVATE_TOP_LET_RE.sub("", rewritten)
     rewritten = re.sub(r"\n{3,}", "\n\n", rewritten).strip() + "\n"
     return rewritten, pub_specs
 
@@ -1869,6 +2178,7 @@ def synthesize_hollowed_stub(
     *,
     bridge: MbtCoreBridge | None = None,
     filename: str = DEFAULT_TARGET_FILE,
+    target_fn_name: str | None = None,
 ) -> tuple[str, tuple[PubFnSpec, ...]]:
     """Build the prompt-facing hollowed target stub (preserving `pub` types, docstrings, and signatures)."""
     res = _rewrite_pub_fn_bodies(
@@ -1877,6 +2187,7 @@ def synthesize_hollowed_stub(
         bridge=bridge,
         filename=filename,
         strip_private_lets=True,
+        target_fn_name=target_fn_name,
     )
     if res is None:
         raise ValueError(f"Could not extract any clean `pub fn` from {filename!r}")
@@ -1889,6 +2200,7 @@ def synthesize_abort_stub(
     *,
     bridge: MbtCoreBridge | None = None,
     filename: str = DEFAULT_TARGET_FILE,
+    target_fn_name: str | None = None,
 ) -> str:
     """Synthesize Negative Probe N1 (`abort_stub`) replacing `pub fn` bodies with `abort("todo")`."""
     def _build_abort(spec: PubFnSpec) -> str:
@@ -1902,6 +2214,7 @@ def synthesize_abort_stub(
         bridge=bridge,
         filename=filename,
         strip_private_lets=True,
+        target_fn_name=target_fn_name,
     )
     if res is None:
         raise ValueError(f"Could not synthesize abort stub for {filename!r}")
@@ -1915,6 +2228,7 @@ def synthesize_constant_stub(
     bridge: MbtCoreBridge | None = None,
     scaffold_files: Mapping[str, str] | None = None,
     filename: str = DEFAULT_TARGET_FILE,
+    target_fn_name: str | None = None,
 ) -> str | None:
     """Synthesize compilable Negative Probe N2 (`variant="zero"`) or N3 (`variant="secondary"`).
 
@@ -1963,6 +2277,7 @@ def synthesize_constant_stub(
         bridge=bridge,
         filename=filename,
         strip_private_lets=True,
+        target_fn_name=target_fn_name,
     )
     if res is None:
         return None
@@ -1976,16 +2291,53 @@ def synthesize_constant_stub(
 # ---------------------------------------------------------------------------
 
 
+def _extract_moon_mod_source_dir(moon_mod_content: str) -> str:
+    """Extract normalized `source = "..."` directory from `moon.mod(.json)`, or `""` for root."""
+    norm = _normalize_lf(moon_mod_content)
+    m = _MOON_MOD_SOURCE_RE.search(norm) or _MOON_MOD_JSON_SOURCE_RE.search(norm)
+    if not m:
+        return ""
+    raw = m.group(1).strip().replace("\\", "/")
+    while raw.startswith("./"):
+        raw = raw[2:]
+    raw = raw.strip("/")
+    return "" if raw in ("", ".") else raw
+
+
+def _logical_pkg_rel_dir(pkg_rel_dir: str, mod_source_dir: str) -> str:
+    """Resolve logical MoonBit package subpath after stripping `moon.mod`'s `source` root."""
+    rel_clean = pkg_rel_dir.strip().replace("\\", "/").strip("/")
+    src_clean = mod_source_dir.strip().replace("\\", "/").strip("/")
+    if not src_clean:
+        return rel_clean
+    if rel_clean == src_clean:
+        return ""
+    if rel_clean.startswith(src_clean + "/"):
+        return rel_clean[len(src_clean) + 1 :]
+    return rel_clean
+
+
 def extract_module_and_pkg_short_name(
     moon_mod_content: str,
     pkg_rel_dir: str = "",
+    *,
+    mod_source_dir: str | None = None,
 ) -> tuple[str, str]:
-    """Derive `(module_name, pkg_short_name)` from `moon.mod` and optional relative package path."""
+    """Derive `(module_name, pkg_short_name)` from `moon.mod` and optional relative package path.
+
+    Properly accounts for `moon.mod`'s `source = "src"` (or other non-root source directories)
+    so `pkg_rel_dir == "src"` maps to the root module name rather than `"src"`.
+    """
     norm = _normalize_lf(moon_mod_content)
     m = _MOON_MOD_NAME_RE.search(norm) or _MOON_MOD_JSON_NAME_RE.search(norm)
     mod_name = m.group(1).strip() if m else "sandbox/eval"
-    rel_clean = pkg_rel_dir.strip("/")
-    full_import = f"{mod_name}/{rel_clean}" if rel_clean else mod_name
+    eff_src = (
+        _extract_moon_mod_source_dir(norm)
+        if mod_source_dir is None
+        else mod_source_dir.strip().replace("\\", "/").strip("/")
+    )
+    logical_rel = _logical_pkg_rel_dir(pkg_rel_dir, eff_src)
+    full_import = f"{mod_name}/{logical_rel}" if logical_rel else mod_name
     pkg_short = full_import.rsplit("/", 1)[-1].strip() or "eval"
     return mod_name, pkg_short
 
@@ -2262,6 +2614,50 @@ def _format_test_block_list(blocks: Sequence[str]) -> str:
     return "\n\n".join(formatted) + "\n" if formatted else ""
 
 
+def has_valid_docstring(pub_specs: Sequence[PubFnSpec]) -> bool:
+    """Return `True` iff every target `pub fn` carries a non-trivial docstring (not just `///|`)."""
+    if not pub_specs:
+        return False
+    for sp in pub_specs:
+        doc = str(sp.docstring or "").strip()
+        if len(re.findall(r"[A-Za-z0-9\u4e00-\u9fff]", doc)) < 3:
+            return False
+    return True
+
+
+def count_independent_io_assertions(
+    test_source: str,
+    *,
+    bridge: MbtCoreBridge | None = None,
+) -> int:
+    """Count distinct I/O assertion statements across all `TopTest` blocks in `test_source`."""
+    blocks = extract_top_test_blocks(test_source, bridge=bridge)
+    bodies: list[str] = []
+    for decl, body in blocks:
+        if body:
+            bodies.append(body)
+        else:
+            open_b = decl.find("{")
+            close_b = _find_matching_delim(decl, open_b, "{", "}") if open_b != -1 else -1
+            if open_b != -1 and close_b != -1:
+                bodies.append(decl[open_b + 1 : close_b])
+
+    unique_keys: set[str] = set()
+    for body in bodies:
+        stmts = _split_balanced_statements(body)
+        prev_setup = ""
+        for st in stmts:
+            norm_st = re.sub(r"\s+", " ", st.strip())
+            if _ASSERTION_STMT_START_RE.match(st):
+                # Pair assertion with immediately preceding `let` setup when present so
+                # `let r = f(1); assert_eq(r, 2)` and `let r = f(3); assert_eq(r, 4)` are distinct.
+                key = f"{prev_setup} || {norm_st}" if prev_setup else norm_st
+                unique_keys.add(key)
+            elif norm_st.startswith("let "):
+                prev_setup = norm_st
+    return len(unique_keys)
+
+
 def split_public_and_hidden_tests(
     test_source_or_blocks: str | Sequence[str | tuple[str, str]],
     *,
@@ -2269,10 +2665,12 @@ def split_public_and_hidden_tests(
 ) -> tuple[str, str, int]:
     """Deterministically split `TopTest` blocks into non-empty `(public_tests, hidden_tests, K)` (`K >= 2`).
 
-    - When `>= 2` distinct `TopTest` blocks exist, assigns `max(1, len // 3)` visible block(s)
-      to `public_tests` and the remaining `>= 1` block(s) to held-out `hidden_tests`.
+    - When `>= 2` distinct `TopTest` blocks exist, assigns `max(2, len // 3)` visible blocks
+      when `len >= 4` (or `1` when `len in (2, 3)`) to `public_tests` and the remaining blocks
+      to held-out `hidden_tests`.
     - When a single `TopTest` block contains `>= 2` standalone assertion statements, splits
-      the assertions into `test "public" { ... }` and `test "hidden" { ... }` ($K = 2$).
+      the assertions into `test "public" { ... }` and `test "hidden" { ... }` ($K = 2$),
+      assigning `max(2, n // 3)` public assertions when `n >= 4` (or `1` when `n in (2, 3)`).
     - Raises `ValueError` if fewer than 2 testable cases exist.
     """
     if isinstance(test_source_or_blocks, str):
@@ -2303,7 +2701,8 @@ def split_public_and_hidden_tests(
 
     if len(unique_blocks) >= 2:
         total = len(unique_blocks)
-        n_pub = max(1, min(total - 1, max(1, total // 3)))
+        min_pub = 2 if total >= 4 else 1
+        n_pub = max(min_pub, min(total - 1, max(min_pub, total // 3)))
         pub_decls = [d for d, _ in unique_blocks[:n_pub]]
         hid_decls = [d for d, _ in unique_blocks[n_pub:]]
         return (
@@ -2349,7 +2748,8 @@ def split_public_and_hidden_tests(
                 rest = [("  " + ln if not ln.startswith("  ") and ln.strip() else ln) for ln in s_lines[1:]]
                 return "\n".join([first, *rest])
 
-            n_pub_a = max(1, min(len(dedup_assertions) - 1, max(1, len(dedup_assertions) // 3)))
+            min_pub_a = 2 if len(dedup_assertions) >= 4 else 1
+            n_pub_a = max(min_pub_a, min(len(dedup_assertions) - 1, max(min_pub_a, len(dedup_assertions) // 3)))
             pub_lines = [_indent_stmt(s) for s in [*setup_stmts, *dedup_assertions[:n_pub_a]]]
             hid_lines = [_indent_stmt(s) for s in [*setup_stmts, *dedup_assertions[n_pub_a:]]]
             pub_blk = '///|\ntest "public" {\n' + "\n".join(pub_lines) + "\n}\n"
@@ -2363,8 +2763,334 @@ def split_public_and_hidden_tests(
 
 
 # ---------------------------------------------------------------------------
-# 5. Prompt Construction & Anti-Leakage Verification
+# 5. Prompt Construction, Interface Slimming & Anti-Leakage Verification
 # ---------------------------------------------------------------------------
+
+_TOP_TYPE_OR_TRAIT_START_RE = re.compile(
+    r"(?m)^([ \t]*)(pub(?:\([^)\n]*\))?[ \t]+|priv[ \t]+)?(struct|enum|suberror|type|trait)\s+([A-Za-z_][A-Za-z0-9_]*)\b"
+)
+_PUB_CONST_LET_LINE_RE = re.compile(
+    r"(?m)^[ \t]*pub(?:\([^)\n]*\))?[ \t]+(?:const|let)[ \t]+([A-Za-z_][A-Za-z0-9_]*)\b[^\n]*"
+)
+
+
+def _condense_config_for_prompt(rel_path: str, content: str) -> str:
+    """Return a compact, comment-stripped version of `moon.mod` / `moon.pkg` for RL prompts."""
+    norm = _normalize_lf(content)
+    fname = rel_path.rsplit("/", 1)[-1]
+    if fname == "moon.mod":
+        kept: list[str] = []
+        in_import = False
+        for ln in norm.splitlines():
+            st = ln.strip()
+            if not st or st.startswith("//"):
+                continue
+            if st.startswith(("name ", "name=", "version ", "version=", "preferred_target", "preferred-target", "supported_targets", "supported-targets")):
+                kept.append(ln.rstrip())
+            elif st.startswith("import") and "{" in st:
+                in_import = True
+                kept.append(ln.rstrip())
+                if "}" in st:
+                    in_import = False
+            elif in_import:
+                kept.append(ln.rstrip())
+                if "}" in st:
+                    in_import = False
+        return "\n".join(kept).strip()
+    # moon.pkg: drop pure comments & extra blank lines
+    pkg_lines = [ln.rstrip() for ln in norm.splitlines() if ln.strip() and not ln.strip().startswith("//")]
+    return "\n".join(pkg_lines).strip()
+
+
+def _extract_type_and_trait_declarations(
+    norm: str,
+    *,
+    referenced_idents: set[str] | None = None,
+) -> list[tuple[str, bool, str]]:
+    """Extract `(name, is_pub, decl_text)` for top-level `struct`/`enum`/`suberror`/`type`/`trait`."""
+    decls: list[tuple[str, bool, str]] = []
+    n = len(norm)
+    cursor = 0
+    for m in _TOP_TYPE_OR_TRAIT_START_RE.finditer(norm):
+        if m.start() < cursor:
+            continue
+        vis = (m.group(2) or "").strip()
+        is_pub = vis.startswith("pub")
+        name = m.group(4)
+        if not is_pub and (referenced_idents is None or name not in referenced_idents):
+            continue
+
+        line_start = m.start()
+        # Include immediately preceding `#derive(...)` / `///` doc lines (at most 2 doc lines)
+        prefix_lines = norm[:line_start].splitlines()
+        header_lines: list[str] = []
+        doc_budget = 2
+        for pln in reversed(prefix_lines):
+            st = pln.strip()
+            if st.startswith("#derive"):
+                header_lines.append(pln.rstrip())
+            elif st.startswith("///") and not st.startswith("///|") and doc_budget > 0:
+                header_lines.append(pln.rstrip())
+                doc_budget -= 1
+            else:
+                break
+        header_lines.reverse()
+
+        decl_nl = norm.find("\n", line_start)
+        if decl_nl == -1:
+            decl_nl = n
+        header_slice = norm[m.end() : decl_nl]
+        header_code = header_slice.split("//", 1)[0]
+        rel_brace = header_code.find("{")
+        if rel_brace != -1:
+            open_b = m.end() + rel_brace
+            close_b = _find_matching_delim(norm, open_b, "{", "}")
+            if close_b != -1:
+                body_decl = norm[line_start : close_b + 1].rstrip()
+                cursor = close_b + 1
+            else:
+                body_decl = norm[line_start:decl_nl].rstrip()
+                cursor = decl_nl
+        else:
+            body_decl = norm[line_start:decl_nl].rstrip()
+            cursor = decl_nl
+
+        full_decl = "\n".join([*header_lines, body_decl]).strip()
+        decls.append((name, is_pub, full_decl))
+    return decls
+
+
+def _summarize_mbt_file_interface(
+    rel_path: str,
+    content: str,
+    *,
+    bridge: MbtCoreBridge | None = None,
+    referenced_idents: set[str] | None = None,
+    only_referenced_fns: bool = False,
+) -> tuple[str, set[str]]:
+    """Convert a `.mbt` scaffold file into an interface-only summary (ZERO function bodies)."""
+    norm = _normalize_lf(content)
+    ana = _analyze_mbt_source(rel_path, norm, bridge=bridge)
+    declared_names: set[str] = set()
+    parts: list[str] = []
+
+    # 1. Public types/traits + referenced local types
+    for tname, _is_pub, decl_text in _extract_type_and_trait_declarations(
+        norm, referenced_idents=referenced_idents
+    ):
+        declared_names.add(tname)
+        parts.append(decl_text)
+
+    # 2. Compact public const / let headers (never dump giant lookup tables)
+    for m in _PUB_CONST_LET_LINE_RE.finditer(norm):
+        cname = m.group(1)
+        declared_names.add(cname)
+        line = m.group(0).strip()
+        if len(line) > 96 or (line.count("[") > line.count("]")) or (line.count("{") > line.count("}")):
+            eq_idx = line.find("=")
+            if eq_idx != -1:
+                line = line[: eq_idx + 1].rstrip() + " ..."
+        parts.append(line)
+
+    # 3. Public `fn` / method signatures ONLY (bodies elided)
+    for sym in ana.get("symbols", []):
+        if not isinstance(sym, Mapping):
+            continue
+        if sym.get("kind") not in ("fn", "method") or not sym.get("is_pub"):
+            continue
+        sname = str(sym.get("name") or "")
+        short_n = sname.split("::", 1)[-1]
+        owner_n = sname.split("::", 1)[0] if "::" in sname else ""
+        if sname:
+            declared_names.add(sname)
+            declared_names.add(short_n)
+            if owner_n:
+                declared_names.add(owner_n)
+        if only_referenced_fns and referenced_idents is not None:
+            if short_n not in referenced_idents and sname not in referenced_idents and owner_n not in referenced_idents:
+                continue
+        sig = str(sym.get("signature") or "").strip()
+        if not sig:
+            continue
+        doc = str(sym.get("docstring") or "").strip()
+        first_doc = doc.splitlines()[0].strip() if doc else ""
+        if first_doc and len(first_doc) <= 100:
+            parts.append(f"/// {first_doc}\n{sig} {{ ... }}")
+        else:
+            parts.append(f"{sig} {{ ... }}")
+
+    return "\n\n".join(parts).strip(), declared_names
+
+
+def _assert_no_rlvr_prompt_leakage(
+    text_to_check: str,
+    *,
+    hidden_tests: str,
+    reference_solution: str,
+    hollowed_stub: str,
+    public_tests: str,
+    bridge: MbtCoreBridge | None = None,
+    context_label: str = "RLVR prompt",
+) -> None:
+    """Assert zero leakage of `hidden_tests` or `reference_solution` into `text_to_check`."""
+    if hidden_tests.strip() and hidden_tests.strip() in text_to_check:
+        raise ValueError(f"Security violation: hidden_tests leaked into {context_label}!")
+
+    pub_norm = _normalize_lf(public_tests)
+    for hid_decl, hid_body in extract_top_test_blocks(hidden_tests, bridge=bridge):
+        if hid_decl.strip() and hid_decl.strip() in text_to_check:
+            raise ValueError(
+                f"Security violation: hidden TopTest block leaked into {context_label}!"
+            )
+        body_to_scan = hid_body
+        if not body_to_scan:
+            open_b = hid_decl.find("{")
+            close_b = _find_matching_delim(hid_decl, open_b, "{", "}") if open_b != -1 else -1
+            if open_b != -1 and close_b != -1:
+                body_to_scan = hid_decl[open_b + 1 : close_b]
+        for st in _split_balanced_statements(body_to_scan):
+            st_clean = st.strip()
+            if (
+                _ASSERTION_STMT_START_RE.match(st_clean)
+                and len(st_clean) >= 18
+                and st_clean not in pub_norm
+                and st_clean in text_to_check
+            ):
+                raise ValueError(
+                    f"Security violation: hidden assertion leaked into {context_label}!"
+                )
+
+    if reference_solution.strip() and reference_solution.strip() in text_to_check:
+        raise ValueError(f"Security violation: reference_solution leaked into {context_label}!")
+
+    if reference_solution.strip():
+        norm_ref = _normalize_lf(reference_solution)
+        ref_bytes = norm_ref.encode("utf-8")
+        ana = _analyze_mbt_source(DEFAULT_TARGET_FILE, norm_ref, bridge=bridge)
+        for sym in ana.get("symbols", []):
+            if not isinstance(sym, Mapping) or sym.get("kind") not in ("fn", "method") or not sym.get("is_pub"):
+                continue
+            bs = int(sym.get("body_start_byte", -1))
+            be = int(sym.get("body_end_byte", -1))
+            if 0 <= bs < be <= len(ref_bytes):
+                body_str = ref_bytes[bs:be].decode("utf-8").strip()
+                if (
+                    len(body_str) >= 24
+                    and body_str not in hollowed_stub
+                    and body_str not in pub_norm
+                    and body_str in text_to_check
+                ):
+                    raise ValueError(
+                        f"Security violation: reference_solution function body leaked into {context_label}!"
+                    )
+
+
+def summarize_scaffold_for_prompt(
+    scaffold_files: Mapping[str, str],
+    *,
+    target_file: str,
+    hollowed_stub: str,
+    public_tests: str,
+    hidden_tests: str = "",
+    reference_solution: str = "",
+    bridge: MbtCoreBridge | None = None,
+    max_tokens: int | None = None,
+) -> dict[str, str]:
+    """Build a slim interface-only summary of `scaffold_files` for RLVR prompts.
+
+    Replaces raw `.mbt` scaffold source dumps with concise type declarations and hollowed
+    `pub fn` signatures while prioritizing symbols referenced by `hollowed_stub` / `public_tests`.
+    Full unmodified `scaffold_files` remain preserved in `ground_truth.scaffold_files`.
+    Runs mandatory anti-leak assertions to guarantee zero `hidden_tests`/`reference_solution` leak.
+    """
+    ref_idents = set(
+        re.findall(r"\b[A-Za-z_][A-Za-z0-9_]*\b", f"{hollowed_stub}\n{public_tests}")
+    )
+    ref_pkg_aliases = set(
+        re.findall(r"@([A-Za-z_][A-Za-z0-9_-]*)\.", f"{hollowed_stub}\n{public_tests}")
+    )
+
+    configs: list[tuple[str, str]] = []
+    tier1_mbt: list[tuple[str, str, str]] = []  # (rel, full_summary, compact_summary)
+    tier2_mbt: list[tuple[str, str, str]] = []
+    tier3_mbt: list[tuple[str, str, str]] = []
+
+    for rel, raw_body in sorted(scaffold_files.items()):
+        if rel == target_file or _is_test_mbt_path(rel) or not str(raw_body).strip():
+            continue
+        if rel in ("moon.mod", "moon.pkg"):
+            condensed = _condense_config_for_prompt(rel, raw_body)
+            if condensed:
+                configs.append((rel, condensed))
+            continue
+        if not rel.endswith(".mbt"):
+            continue
+
+        summary, decl_names = _summarize_mbt_file_interface(
+            rel,
+            raw_body,
+            bridge=bridge,
+            referenced_idents=ref_idents,
+            only_referenced_fns=False,
+        )
+        if not summary:
+            continue
+
+        compact_summary, _ = _summarize_mbt_file_interface(
+            rel,
+            raw_body,
+            bridge=bridge,
+            referenced_idents=ref_idents,
+            only_referenced_fns=True,
+        )
+
+        is_same_pkg = "/" not in rel
+        pkg_alias = rel.rsplit("/", 2)[-2] if "/" in rel else ""
+        is_referenced = bool(decl_names & ref_idents) or (
+            pkg_alias != "" and pkg_alias in ref_pkg_aliases
+        )
+        if is_referenced or (is_same_pkg and rel.startswith("_siblings_")):
+            tier1_mbt.append((rel, summary, compact_summary))
+        elif is_same_pkg:
+            tier2_mbt.append((rel, summary, compact_summary))
+        else:
+            tier3_mbt.append((rel, summary, compact_summary))
+
+    selected: dict[str, str] = {}
+    used_tokens = 0
+
+    def _entry_tokens(rel: str, text: str) -> int:
+        return estimate_code_tokens(f"`{rel}`:\n```moonbit\n{text}\n```") + 4
+
+    for rel, text in configs:
+        tok = _entry_tokens(rel, text)
+        if max_tokens is None or used_tokens + tok <= max_tokens:
+            selected[rel] = text
+            used_tokens += tok
+
+    for tier in (tier1_mbt, tier2_mbt, tier3_mbt):
+        for rel, full_sum, compact_sum in tier:
+            tok_full = _entry_tokens(rel, full_sum)
+            if max_tokens is None or used_tokens + tok_full <= max_tokens:
+                selected[rel] = full_sum
+                used_tokens += tok_full
+            elif compact_sum:
+                tok_comp = _entry_tokens(rel, compact_sum)
+                if used_tokens + tok_comp <= max_tokens:
+                    selected[rel] = compact_sum
+                    used_tokens += tok_comp
+
+    summary_blob = "\n\n".join(selected.values())
+    _assert_no_rlvr_prompt_leakage(
+        summary_blob,
+        hidden_tests=hidden_tests,
+        reference_solution=reference_solution,
+        hollowed_stub=hollowed_stub,
+        public_tests=public_tests,
+        bridge=bridge,
+        context_label="RLVR scaffold interface summary",
+    )
+    return selected
 
 
 def build_rlvr_prompt_messages(
@@ -2377,41 +3103,68 @@ def build_rlvr_prompt_messages(
     hidden_tests: str,
     reference_solution: str,
     scaffold_files: Mapping[str, str],
+    bridge: MbtCoreBridge | None = None,
+    max_prompt_tokens: int | None = None,
+    summarize_scaffold: bool = True,
 ) -> list[dict[str, str]]:
     """Construct `[{"role": "system", ...}, {"role": "user", ...}]` and assert zero leakage."""
-    sections: list[str] = [
+    header_sec = (
         f"Implement `{target_file}` for MoonBit 1.0 package `{module_name}` "
-        f"(black-box test alias `@{pkg_short_name}`).",
-    ]
+        f"(black-box test alias `@{pkg_short_name}`)."
+    )
+    target_sec = (
+        f"### Target Interface (`{target_file}`)\n"
+        f"```moonbit\n{hollowed_stub.strip()}\n```"
+    )
+    public_sec = (
+        "### Public Black-Box Tests\n"
+        f"```moonbit\n{public_tests.strip()}\n```"
+    )
+    footer_sec = (
+        f"Return the complete MoonBit 1.0 source code for `{target_file}` inside a single "
+        "```moonbit ... ``` block."
+    )
 
-    helper_entries = [
-        (rel, content.strip())
-        for rel, content in sorted(scaffold_files.items())
-        if rel != target_file
-        and not _is_test_mbt_path(rel)
-        and content.strip()
-        and (rel.endswith(".mbt") or rel in ("moon.mod", "moon.pkg"))
-    ]
+    base_tokens = estimate_sft_messages_tokens(
+        [
+            {"role": "system", "content": RLVR_SYSTEM_PROMPT},
+            {"role": "user", "content": "\n\n".join([header_sec, target_sec, public_sec, footer_sec])},
+        ]
+    )
+    effective_cap = max_prompt_tokens if max_prompt_tokens is not None else MAX_RLVR_PROMPT_TOKENS
+    scaffold_budget = max(0, effective_cap - base_tokens - 24)
+
+    if summarize_scaffold:
+        helper_map = summarize_scaffold_for_prompt(
+            scaffold_files,
+            target_file=target_file,
+            hollowed_stub=hollowed_stub,
+            public_tests=public_tests,
+            hidden_tests=hidden_tests,
+            reference_solution=reference_solution,
+            bridge=bridge,
+            max_tokens=scaffold_budget,
+        )
+        helper_entries = [(rel, body) for rel, body in helper_map.items() if body.strip()]
+    else:
+        helper_entries = [
+            (rel, content.strip())
+            for rel, content in sorted(scaffold_files.items())
+            if rel != target_file
+            and not _is_test_mbt_path(rel)
+            and content.strip()
+            and (rel.endswith(".mbt") or rel in ("moon.mod", "moon.pkg"))
+        ]
+
+    sections: list[str] = [header_sec]
     if helper_entries:
-        ctx_parts: list[str] = ["### Workspace Scaffold Files"]
+        ctx_parts: list[str] = ["### Workspace Interface Summary"]
         for rel, content in helper_entries:
             lang = "moonbit" if rel.endswith(".mbt") else "text"
             ctx_parts.append(f"`{rel}`:\n```{lang}\n{content}\n```")
         sections.append("\n\n".join(ctx_parts))
 
-    sections.append(
-        f"### Target Interface (`{target_file}`)\n"
-        f"```moonbit\n{hollowed_stub.strip()}\n```"
-    )
-    sections.append(
-        "### Public Black-Box Tests\n"
-        f"```moonbit\n{public_tests.strip()}\n```"
-    )
-    sections.append(
-        f"Return the complete MoonBit 1.0 source code for `{target_file}` inside a single "
-        "```moonbit ... ``` block."
-    )
-
+    sections.extend([target_sec, public_sec, footer_sec])
     user_content = "\n\n".join(sections)
     messages = [
         {"role": "system", "content": RLVR_SYSTEM_PROMPT},
@@ -2419,13 +3172,22 @@ def build_rlvr_prompt_messages(
     ]
 
     full_prompt_text = RLVR_SYSTEM_PROMPT + "\n" + user_content
-    if hidden_tests.strip() and hidden_tests.strip() in full_prompt_text:
-        raise ValueError("Security violation: hidden_tests leaked into RLVR prompt!")
-    for hid_decl, _ in extract_top_test_blocks(hidden_tests):
-        if hid_decl.strip() and hid_decl.strip() in full_prompt_text:
-            raise ValueError("Security violation: hidden TopTest block leaked into RLVR prompt!")
-    if reference_solution.strip() and reference_solution.strip() in full_prompt_text:
-        raise ValueError("Security violation: reference_solution leaked into RLVR prompt!")
+    _assert_no_rlvr_prompt_leakage(
+        full_prompt_text,
+        hidden_tests=hidden_tests,
+        reference_solution=reference_solution,
+        hollowed_stub=hollowed_stub,
+        public_tests=public_tests,
+        bridge=bridge,
+        context_label="RLVR prompt",
+    )
+
+    if max_prompt_tokens is not None:
+        total_toks = estimate_sft_messages_tokens(messages)
+        if total_toks > max_prompt_tokens:
+            raise ValueError(
+                f"RLVR prompt exceeds max_prompt_tokens ({total_toks} > {max_prompt_tokens})"
+            )
 
     return messages
 
@@ -2485,12 +3247,84 @@ def _check_config_hooks_safe(
     return True, ""
 
 
+_LOCAL_TEST_HELPER_DEF_RE = re.compile(
+    r"(?m)^(?:fn(?:\[[^\]]*\])?|let|const|type|struct|enum)[ \t]+([A-Za-z_][A-Za-z0-9_]*)\b"
+)
+
+
+def _filter_self_contained_test_blocks(
+    qualified_by_tname: Sequence[tuple[str, str]],
+    *,
+    bridge: MbtCoreBridge | None = None,
+) -> list[tuple[str, str]]:
+    """Extract `TopTest` blocks while skipping blocks that depend on dropped file-local test helpers."""
+    all_blocks: list[tuple[str, str]] = []
+    clean_blocks: list[tuple[str, str]] = []
+    for tname, q_src in qualified_by_tname:
+        blocks = extract_top_test_blocks(q_src, bridge=bridge, filename=tname)
+        all_blocks.extend(blocks)
+        local_helpers = {
+            m.group(1)
+            for m in _LOCAL_TEST_HELPER_DEF_RE.finditer(q_src)
+            if m.group(1) not in _MOONBIT_KEYWORDS
+        }
+        if not local_helpers:
+            clean_blocks.extend(blocks)
+            continue
+        helper_pat = re.compile(
+            r"\b(?:" + "|".join(re.escape(h) for h in sorted(local_helpers)) + r")\b"
+        )
+        for decl, body in blocks:
+            scan_body = _strip_comments_and_strings_keep_layout(body or decl)
+            if not helper_pat.search(scan_body):
+                clean_blocks.append((decl, body))
+    return clean_blocks if clean_blocks else all_blocks
+
+
+def _slice_single_block_for_target_fn(
+    block: tuple[str, str],
+    target_idents: set[str],
+) -> tuple[str, str]:
+    """If a single `TopTest` block mixes assertions for multiple functions, keep only those for `target_idents`."""
+    decl, body = block
+    if not body:
+        open_b = decl.find("{")
+        close_b = _find_matching_delim(decl, open_b, "{", "}") if open_b != -1 else -1
+        if open_b != -1 and close_b != -1:
+            body = decl[open_b + 1 : close_b]
+    stmts = _split_balanced_statements(body)
+    setup: list[str] = []
+    matched_asserts: list[str] = []
+    other_asserts = 0
+    saw_assert = False
+    clean = True
+    for st in stmts:
+        if _ASSERTION_STMT_START_RE.match(st):
+            saw_assert = True
+            if any(re.search(rf"\b{re.escape(ident)}\b", st) for ident in target_idents):
+                matched_asserts.append(st)
+            else:
+                other_asserts += 1
+        else:
+            if saw_assert or re.search(r"\bmut\b", st):
+                clean = False
+                break
+            setup.append(st)
+    if clean and other_asserts > 0 and len(matched_asserts) >= 2:
+        new_body = "\n".join([*setup, *matched_asserts])
+        new_decl = f'test "filtered" {{\n{new_body}\n}}'
+        return (new_decl, new_body)
+    return block
+
+
 def extract_hollowed_package_candidates(
     routing: RoutedCandidateRecord | Mapping[str, Any],
     files_or_dir: Mapping[str, str] | Sequence[CandidateFileInput] | Path,
     *,
     bridge: MbtCoreBridge | None = None,
     target_file: str = DEFAULT_TARGET_FILE,
+    single_fn_mode: bool = True,
+    require_semantic_spec: bool = True,
 ) -> tuple[list[HollowedPackageSpec], list[RejectedRlCandidate]]:
     """Inspect a clean `rl_exclusive_cluster` module and extract hollowed black-box RLVR candidates."""
     validated = validate_rl_exclusive_routing(routing)
@@ -2501,16 +3335,26 @@ def extract_hollowed_package_candidates(
     if not safe:
         return [], [RejectedRlCandidate(cid, "", hook_reason)]
 
-    # Determine root `moon.mod`
+    # Determine root `moon.mod` (preserving `source` and `preferred_target` when migrating from `moon.mod.json`)
     raw_mod = file_map.get("moon.mod")
     if raw_mod is None and "moon.mod.json" in file_map:
-        _, short = extract_module_and_pkg_short_name(file_map["moon.mod.json"])
-        raw_mod = f'name = "rlpkg/{short}"\nversion = "0.1.0"\n'
+        mod_json_txt = file_map["moon.mod.json"]
+        mod_name_j, short = extract_module_and_pkg_short_name(mod_json_txt)
+        eff_name = mod_name_j if "/" in mod_name_j else f"rlpkg/{short}"
+        mod_lines = [f'name = "{eff_name}"', 'version = "0.1.0"']
+        src_j = _extract_moon_mod_source_dir(mod_json_txt)
+        if src_j:
+            mod_lines.append(f'source = "{src_j}"')
+        m_pt = _MOON_MOD_JSON_PREFERRED_TARGET_RE.search(mod_json_txt)
+        if m_pt:
+            mod_lines.append(f'preferred_target = "{m_pt.group(1).strip()}"')
+        raw_mod = "\n".join(mod_lines) + "\n"
     if raw_mod is None:
         slug = validated["source_repo"].strip("/")
         mod_slug = slug if "/" in slug else f"rlpkg/{slug or 'eval'}"
         raw_mod = f'name = "{mod_slug}"\nversion = "0.1.0"\n'
     raw_mod = _sanitize_rl_moon_mod(raw_mod)
+    mod_source_dir = _extract_moon_mod_source_dir(raw_mod)
 
     # Group `.mbt` files by package directory (`""` for root package, `"sub"` for subpackages)
     pkg_dirs: set[str] = set()
@@ -2521,6 +3365,37 @@ def extract_hollowed_package_candidates(
 
     if not pkg_dirs:
         return [], [RejectedRlCandidate(cid, "", "no_mbt_files")]
+
+    # Pre-scan external black-box test-only packages (e.g. `src/tests/` importing `"<orig_mod_name>"`)
+    root_mod_name, _ = extract_module_and_pkg_short_name(raw_mod, "", mod_source_dir=mod_source_dir)
+    external_root_bb_tests: dict[str, str] = {}
+    for cand_dir in sorted(pkg_dirs):
+        cand_prefix = f"{cand_dir}/" if cand_dir else ""
+        has_impl = False
+        cand_bb: dict[str, str] = {}
+        for rel, content in sorted(file_map.items()):
+            if not rel.endswith(".mbt"):
+                continue
+            r_parent = rel.rsplit("/", 1)[0] if "/" in rel else ""
+            if r_parent != cand_dir:
+                continue
+            lname = rel.rsplit("/", 1)[-1]
+            if _is_blackbox_test_mbt_path(lname):
+                cand_bb[f"{cand_dir}__{lname}" if cand_dir else lname] = _upgrade_deprecated_derive_debug(content)
+            elif not _is_test_mbt_path(lname):
+                has_impl = True
+                break
+        if has_impl or not cand_bb:
+            continue
+        t_pkg_cfg = file_map.get(f"{cand_prefix}moon.pkg", "") or _migrate_moon_pkg_json_imports(
+            file_map.get(f"{cand_prefix}moon.pkg.json", "")
+        )
+        # Match exact root package import `"<root_mod_name>"` (without custom alias or subpkg path)
+        if root_mod_name and re.search(
+            rf'"{re.escape(root_mod_name)}"[ \t]*(?:,|\r?\n|\}})',
+            t_pkg_cfg,
+        ):
+            external_root_bb_tests.update(cand_bb)
 
     specs_out: list[HollowedPackageSpec] = []
     rejected_out: list[RejectedRlCandidate] = []
@@ -2566,15 +3441,24 @@ def extract_hollowed_package_candidates(
         if not impl_files:
             rejected_out.append(RejectedRlCandidate(cid, pkg_dir or ".", "no_impl_files"))
             continue
+
+        # Resolve logical package path respecting `moon.mod`'s `source = "..."` root
+        logical_pkg_rel = _logical_pkg_rel_dir(pkg_dir, mod_source_dir)
+        if not bb_test_files and logical_pkg_rel == "" and external_root_bb_tests:
+            bb_test_files.update(external_root_bb_tests)
+
         if not bb_test_files and not wb_test_files:
             rejected_out.append(RejectedRlCandidate(cid, pkg_dir or ".", "no_test_files"))
             continue
 
         # Determine effective `moon.mod` and `@<pkg_short_name>` when mounted at worker root
-        orig_mod_name, pkg_short = extract_module_and_pkg_short_name(raw_mod, pkg_dir)
-        m_mod_src = re.search(r'(?m)^[ \t]*source[ \t]*=[ \t]*"([^"\r\n]+)"', raw_mod)
-        mod_source_dir = m_mod_src.group(1).strip().strip("/") if m_mod_src else ""
-        if pkg_dir:
+        orig_mod_name, pkg_short = extract_module_and_pkg_short_name(
+            raw_mod,
+            pkg_dir,
+            mod_source_dir=mod_source_dir,
+        )
+        promoted_wbtest_to_blackbox = (not bb_test_files) and bool(wb_test_files)
+        if logical_pkg_rel:
             owner = orig_mod_name.split("/", 1)[0] if "/" in orig_mod_name else "rlpkg"
             mounted_mod_name = f"{owner}/{pkg_short}"
             mounted_moon_mod = re.sub(
@@ -2596,9 +3480,18 @@ def extract_hollowed_package_candidates(
                 else pkg_cfg_text
             )
         else:
+            # Module root package (either `pkg_dir == ""` or `pkg_dir == mod_source_dir`):
+            # keep `orig_mod_name` verbatim and strip `source = "..."` since files mount at worker root.
             mounted_mod_name = orig_mod_name
-            mounted_moon_mod = raw_mod
+            mounted_moon_mod = re.sub(
+                r'(?m)^[ \t]*source[ \t]*=[ \t]*"[^"\r\n]+"[ \t]*\n?',
+                "",
+                raw_mod,
+            )
             mounted_pkg_cfg_text = pkg_cfg_text
+
+        if promoted_wbtest_to_blackbox and 'for "wbtest"' in mounted_pkg_cfg_text:
+            mounted_pkg_cfg_text = mounted_pkg_cfg_text.replace('for "wbtest"', 'for "test"')
 
         # Batch-warm `MbtCoreBridge` once per package to avoid N per-file subprocess spawns
         if bridge is not None and impl_files:
@@ -2624,6 +3517,16 @@ def extract_hollowed_package_candidates(
                     if sname:
                         exported_pkg_names.add(sname.split("::", 1)[0])
                         exported_pkg_names.add(sname)
+            for m_pc in _PUB_CONST_OR_LET_RE.finditer(content):
+                exported_pkg_names.add(m_pc.group(1))
+        # Also export public `enum` / `suberror` variant constructors for black-box test qualification
+        for tinfo in _parse_local_types_from_sources(list(impl_files.values())).values():
+            if tinfo.is_pub:
+                exported_pkg_names.add(tinfo.name)
+                if tinfo.kind in ("enum", "suberror"):
+                    for vname, _vargs in tinfo.variants:
+                        if vname:
+                            exported_pkg_names.add(vname)
 
         # Upgrade and collect black-box `TopTest` blocks (preferring `*_test.mbt` over `*_wbtest.mbt`)
         chosen_test_sources = bb_test_files if bb_test_files else wb_test_files
@@ -2654,15 +3557,87 @@ def extract_hollowed_package_candidates(
                 ],
                 timeout_sec=60.0,
             )
-        qualified_test_blocks: list[tuple[str, str]] = []
-        for tname, q_src in qualified_by_tname:
-            qualified_test_blocks.extend(
-                extract_top_test_blocks(q_src, bridge=bridge, filename=tname)
-            )
+        qualified_test_blocks = _filter_self_contained_test_blocks(
+            qualified_by_tname,
+            bridge=bridge,
+        )
 
         if not qualified_test_blocks:
             rejected_out.append(RejectedRlCandidate(cid, pkg_dir or ".", "no_parseable_test_blocks"))
             continue
+
+        # Compute transitive closure of internal sibling subpackages actually imported by `pkg_dir`
+        needed_sibling_dirs: set[str] = set()
+        if orig_mod_name:
+            mod_imp_pat = re.compile(rf'"{re.escape(orig_mod_name)}/([^"\r\n]+)"')
+            pending_cfg_texts = [pkg_cfg_text]
+            while pending_cfg_texts:
+                cur_cfg = pending_cfg_texts.pop()
+                for rel_imp in mod_imp_pat.findall(cur_cfg):
+                    cand_dirs = [rel_imp.strip("/")]
+                    if mod_source_dir:
+                        cand_dirs.append(f"{mod_source_dir}/{rel_imp.strip('/')}")
+                    for cdir in cand_dirs:
+                        if cdir and cdir != pkg_dir and cdir in pkg_dirs and cdir not in needed_sibling_dirs:
+                            needed_sibling_dirs.add(cdir)
+                            sib_cfg = file_map.get(f"{cdir}/moon.pkg", "") or _migrate_moon_pkg_json_imports(
+                                file_map.get(f"{cdir}/moon.pkg.json", "")
+                            )
+                            if sib_cfg:
+                                pending_cfg_texts.append(sib_cfg)
+
+        # Build reusable transitive sibling subpackage scaffold map once per package
+        sibling_subpkg_scaffold: dict[str, str] = {}
+        sibling_subpkg_cfg_hit: str | None = None
+        if needed_sibling_dirs:
+            rewrite_imp_prefix = bool(logical_pkg_rel and orig_mod_name and mounted_mod_name != orig_mod_name)
+            for rel, content in sorted(file_map.items()):
+                if "/" not in rel or _is_test_mbt_path(rel) or rel.endswith((".mbti", "_bench.mbt")):
+                    continue
+                sub_dir = rel.rsplit("/", 1)[0]
+                if (
+                    sub_dir not in needed_sibling_dirs
+                    or sub_dir in ("cmd", "bench", "benches", "benchmarks")
+                    or sub_dir.startswith(("cmd/", "bench/", "benches/", "benchmarks/"))
+                ):
+                    continue
+                sub_pkg_txt = file_map.get(f"{sub_dir}/moon.pkg", "") + file_map.get(
+                    f"{sub_dir}/moon.pkg.json", ""
+                )
+                if re.search(r'(?:is[-_]main\s*[:=]\s*true|kind\s*=\s*"executable")', sub_pkg_txt):
+                    continue
+
+                mounted_rel = rel
+                if (
+                    mod_source_dir
+                    and rel.startswith(f"{mod_source_dir}/")
+                    and f'"{orig_mod_name}/{sub_dir}"' not in pkg_cfg_text
+                ):
+                    mounted_rel = rel[len(mod_source_dir) + 1 :]
+                    if "/" not in mounted_rel:
+                        continue
+
+                if rel.endswith(".mbt"):
+                    upgraded_sub = _upgrade_mbt_for_rc1(content)
+                    if has_cfg_attribute(upgraded_sub):
+                        sibling_subpkg_cfg_hit = mounted_rel
+                        break
+                    sibling_subpkg_scaffold[mounted_rel] = upgraded_sub
+                elif rel.endswith("moon.pkg"):
+                    sibling_subpkg_scaffold[mounted_rel] = (
+                        content.replace(f'"{orig_mod_name}/', f'"{mounted_mod_name}/')
+                        if rewrite_imp_prefix
+                        else content
+                    )
+                elif rel.endswith("moon.pkg.json"):
+                    alt_pkg = f"{mounted_rel.rsplit('/', 1)[0]}/moon.pkg"
+                    if f"{sub_dir}/moon.pkg" not in file_map:
+                        mig_pkg = _migrate_moon_pkg_json_imports(content)
+                        sibling_subpkg_scaffold[alt_pkg] = (
+                            mig_pkg.replace(f'"{orig_mod_name}/', f'"{mounted_mod_name}/')
+                            if rewrite_imp_prefix
+                            else mig_pkg
+                        )
 
         # Evaluate each candidate implementation `.mbt` file in deterministic priority order
         for local_name, ref_src in sorted(impl_files.items()):
@@ -2724,49 +3699,14 @@ def extract_hollowed_package_candidates(
             if not pub_fn_syms:
                 continue
 
-            try:
-                hollowed_stub, pub_specs = synthesize_hollowed_stub(
-                    ref_src,
-                    bridge=bridge,
-                    filename=local_name,
-                )
-            except ValueError as exc:
-                rejected_out.append(RejectedRlCandidate(cid, src_rel, "hollow_failed", str(exc)))
-                continue
-
-            # When multiple impl files exist, prefer tests referencing `local_name`'s public symbols
-            target_pub_Idents = {
-                sp.name.split("::", 1)[-1] for sp in pub_specs
-            } | {sp.name.split("::", 1)[0] for sp in pub_specs}
-            if len(impl_files) > 1:
-                relevant_blocks = [
-                    (decl, body)
-                    for decl, body in qualified_test_blocks
-                    if any(re.search(rf"\b{re.escape(fn_id)}\b", decl) for fn_id in target_pub_Idents)
-                ]
-                blocks_for_target = relevant_blocks if relevant_blocks else qualified_test_blocks
-            else:
-                blocks_for_target = qualified_test_blocks
-
-            try:
-                pub_tests, hid_tests, est_k = split_public_and_hidden_tests(
-                    blocks_for_target,
-                    bridge=bridge,
-                )
-            except ValueError as exc:
+            if sibling_subpkg_cfg_hit is not None:
                 rejected_out.append(
-                    RejectedRlCandidate(cid, src_rel, "insufficient_tests", str(exc))
+                    RejectedRlCandidate(cid, src_rel, "forbidden_cfg_in_scaffold", sibling_subpkg_cfg_hit)
                 )
                 continue
 
-            if has_cfg_attribute(pub_tests) or has_cfg_attribute(hid_tests):
-                rejected_out.append(
-                    RejectedRlCandidate(cid, src_rel, "forbidden_cfg_in_tests")
-                )
-                continue
-
-            # Assemble `scaffold_files` without duplicating `target_file`, `local_name`, or any test file
-            scaffold: dict[str, str] = {
+            # Assemble base `scaffold_files` (excluding `local_name`, `target_file`, and test files)
+            base_scaffold: dict[str, str] = {
                 "moon.mod": mounted_moon_mod,
                 "moon.pkg": mounted_pkg_cfg_text,
             }
@@ -2782,112 +3722,313 @@ def extract_hollowed_package_candidates(
                     if other_name == target_file
                     else other_name
                 )
-                scaffold[safe_name] = other_src
+                base_scaffold[safe_name] = other_src
             if cfg_scaffold_hit is not None:
                 rejected_out.append(
                     RejectedRlCandidate(cid, src_rel, "forbidden_cfg_in_scaffold", cfg_scaffold_hit)
                 )
                 continue
+            base_scaffold.update(sibling_subpkg_scaffold)
 
-            # Compute transitive closure of internal sibling subpackages actually imported by `pkg_dir`
-            needed_sibling_dirs: set[str] = set()
-            if orig_mod_name:
-                mod_imp_pat = re.compile(rf'"{re.escape(orig_mod_name)}/([^"\r\n]+)"')
-                pending_cfg_texts = [pkg_cfg_text]
-                while pending_cfg_texts:
-                    cur_cfg = pending_cfg_texts.pop()
-                    for rel_imp in mod_imp_pat.findall(cur_cfg):
-                        cand_dirs = [rel_imp.strip("/")]
-                        if mod_source_dir:
-                            cand_dirs.append(f"{mod_source_dir}/{rel_imp.strip('/')}")
-                        for cdir in cand_dirs:
-                            if cdir and cdir != pkg_dir and cdir in pkg_dirs and cdir not in needed_sibling_dirs:
-                                needed_sibling_dirs.add(cdir)
-                                sib_cfg = file_map.get(f"{cdir}/moon.pkg", "") or _migrate_moon_pkg_json_imports(
-                                    file_map.get(f"{cdir}/moon.pkg.json", "")
-                                )
-                                if sib_cfg:
-                                    pending_cfg_texts.append(sib_cfg)
-
-            # Preserve only transitively imported non-test, non-executable sibling subpackages in scaffold
-            if needed_sibling_dirs:
-                for rel, content in sorted(file_map.items()):
-                    if "/" not in rel or _is_test_mbt_path(rel) or rel.endswith((".mbti", "_bench.mbt")):
+            # Build target unit(s): split multi-`pub fn` files into single-`pub fn` units when `single_fn_mode=True`
+            target_units: list[tuple[str, str, str, dict[str, str], str]] = []
+            # Each tuple: (spec_rel, unit_ref_src, target_fn_name, unit_scaffold, strict_match_mode)
+            if single_fn_mode and len(pub_fn_syms) >= 2:
+                seen_fn_names: set[str] = set()
+                for sym in pub_fn_syms:
+                    fn_name = str(sym.get("name") or "")
+                    if not fn_name or fn_name in seen_fn_names:
                         continue
-                    sub_dir = rel.rsplit("/", 1)[0]
-                    if (
-                        sub_dir not in needed_sibling_dirs
-                        or sub_dir in ("cmd", "bench", "benches", "benchmarks")
-                        or sub_dir.startswith(("cmd/", "bench/", "benches/", "benchmarks/"))
-                    ):
-                        continue
-                    sub_pkg_txt = file_map.get(f"{sub_dir}/moon.pkg", "") + file_map.get(
-                        f"{sub_dir}/moon.pkg.json", ""
+                    seen_fn_names.add(fn_name)
+                    split_res = _split_file_for_single_pub_fn(
+                        ref_src,
+                        fn_name,
+                        bridge=bridge,
+                        filename=local_name,
                     )
-                    if re.search(r'(?:is[-_]main\s*[:=]\s*true|kind\s*=\s*"executable")', sub_pkg_txt):
+                    if split_res is None:
+                        continue
+                    unit_ref, sib_src = split_res
+                    unit_scaf = dict(base_scaffold)
+                    sib_key = f"_siblings_{local_name}"
+                    if sib_key == target_file or sib_key in unit_scaf:
+                        sib_key = f"_scaffold_siblings_{local_name}"
+                    unit_scaf[sib_key] = sib_src
+                    target_units.append((f"{src_rel}::{fn_name}", unit_ref, fn_name, unit_scaf, "strict"))
+            else:
+                only_fn_name = str(pub_fn_syms[0].get("name") or "") if len(pub_fn_syms) == 1 else ""
+                target_units.append((src_rel, ref_src, only_fn_name, dict(base_scaffold), "fallback"))
+
+            for spec_rel, unit_ref_src, unit_fn_name, unit_scaffold, match_mode in target_units:
+                try:
+                    hollowed_stub, pub_specs = synthesize_hollowed_stub(
+                        unit_ref_src,
+                        bridge=bridge,
+                        filename=local_name,
+                        target_fn_name=unit_fn_name or None,
+                    )
+                except ValueError as exc:
+                    rejected_out.append(RejectedRlCandidate(cid, spec_rel, "hollow_failed", str(exc)))
+                    continue
+
+                target_pub_idents = {
+                    sp.name.split("::", 1)[-1] for sp in pub_specs
+                } | {sp.name.split("::", 1)[0] for sp in pub_specs}
+
+                if match_mode == "strict" or len(impl_files) > 1:
+                    relevant_blocks = [
+                        (decl, body)
+                        for decl, body in qualified_test_blocks
+                        if any(
+                            re.search(rf"\b{re.escape(fn_id)}\b", _strip_comments_and_strings_keep_layout(decl))
+                            for fn_id in target_pub_idents
+                        )
+                    ]
+                    if match_mode == "strict":
+                        if not relevant_blocks:
+                            rejected_out.append(
+                                RejectedRlCandidate(
+                                    cid,
+                                    spec_rel,
+                                    "insufficient_tests",
+                                    f"No black-box test blocks reference target function {unit_fn_name!r}",
+                                )
+                            )
+                            continue
+                        if len(relevant_blocks) == 1:
+                            relevant_blocks = [
+                                _slice_single_block_for_target_fn(relevant_blocks[0], target_pub_idents)
+                            ]
+                        blocks_for_target = relevant_blocks
+                    else:
+                        blocks_for_target = relevant_blocks if relevant_blocks else qualified_test_blocks
+                else:
+                    blocks_for_target = qualified_test_blocks
+
+                try:
+                    pub_tests, hid_tests, est_k = split_public_and_hidden_tests(
+                        blocks_for_target,
+                        bridge=bridge,
+                    )
+                except ValueError as exc:
+                    rejected_out.append(
+                        RejectedRlCandidate(cid, spec_rel, "insufficient_tests", str(exc))
+                    )
+                    continue
+
+                if has_cfg_attribute(pub_tests) or has_cfg_attribute(hid_tests):
+                    rejected_out.append(
+                        RejectedRlCandidate(cid, spec_rel, "forbidden_cfg_in_tests")
+                    )
+                    continue
+
+                if require_semantic_spec:
+                    has_doc = has_valid_docstring(pub_specs)
+                    pub_io_asserts = count_independent_io_assertions(pub_tests, bridge=bridge)
+                    if not (has_doc or pub_io_asserts >= MIN_PUBLIC_IO_ASSERTIONS):
+                        rejected_out.append(
+                            RejectedRlCandidate(
+                                cid,
+                                spec_rel,
+                                "insufficient_semantic_specification",
+                                f"has_valid_docstring={has_doc}, public_io_assertions={pub_io_asserts}",
+                            )
+                        )
                         continue
 
-                    mounted_rel = rel
-                    if (
-                        pkg_dir
-                        and mod_source_dir
-                        and rel.startswith(f"{mod_source_dir}/")
-                        and f'"{orig_mod_name}/{sub_dir}"' not in pkg_cfg_text
-                    ):
-                        mounted_rel = rel[len(mod_source_dir) + 1 :]
-                        if "/" not in mounted_rel:
-                            continue
-
-                    if rel.endswith(".mbt"):
-                        upgraded_sub = _upgrade_mbt_for_rc1(content)
-                        if has_cfg_attribute(upgraded_sub):
-                            cfg_scaffold_hit = mounted_rel
-                            break
-                        scaffold[mounted_rel] = upgraded_sub
-                    elif rel.endswith("moon.pkg"):
-                        scaffold[mounted_rel] = (
-                            content.replace(f'"{orig_mod_name}/', f'"{mounted_mod_name}/')
-                            if (pkg_dir and orig_mod_name)
-                            else content
-                        )
-                    elif rel.endswith("moon.pkg.json"):
-                        alt_pkg = f"{mounted_rel.rsplit('/', 1)[0]}/moon.pkg"
-                        if f"{sub_dir}/moon.pkg" not in file_map:
-                            mig_pkg = _migrate_moon_pkg_json_imports(content)
-                            scaffold[alt_pkg] = (
-                                mig_pkg.replace(f'"{orig_mod_name}/', f'"{mounted_mod_name}/')
-                                if (pkg_dir and orig_mod_name)
-                                else mig_pkg
-                            )
-
-            if cfg_scaffold_hit is not None:
-                rejected_out.append(
-                    RejectedRlCandidate(cid, src_rel, "forbidden_cfg_in_scaffold", cfg_scaffold_hit)
+                combined_tests = pub_tests.rstrip() + "\n\n" + hid_tests.lstrip()
+                specs_out.append(
+                    HollowedPackageSpec(
+                        pkg_short_name=pkg_short,
+                        module_name=mounted_mod_name,
+                        target_file=target_file,
+                        source_rel_path=spec_rel,
+                        reference_solution=unit_ref_src,
+                        hollowed_stub=hollowed_stub,
+                        pub_functions=pub_specs,
+                        scaffold_files=unit_scaffold,
+                        public_tests=pub_tests,
+                        hidden_tests=hid_tests,
+                        combined_eval_tests=combined_tests,
+                        estimated_test_count=est_k,
+                        target_fn_name=unit_fn_name,
+                    )
                 )
-                continue
-
-            combined_tests = pub_tests.rstrip() + "\n\n" + hid_tests.lstrip()
-            specs_out.append(
-                HollowedPackageSpec(
-                    pkg_short_name=pkg_short,
-                    module_name=mounted_mod_name,
-                    target_file=target_file,
-                    source_rel_path=src_rel,
-                    reference_solution=ref_src,
-                    hollowed_stub=hollowed_stub,
-                    pub_functions=pub_specs,
-                    scaffold_files=scaffold,
-                    public_tests=pub_tests,
-                    hidden_tests=hid_tests,
-                    combined_eval_tests=combined_tests,
-                    estimated_test_count=est_k,
-                )
-            )
 
     if not specs_out and not rejected_out:
         rejected_out.append(RejectedRlCandidate(cid, "", "no_eligible_pub_fn_target"))
 
     return specs_out, rejected_out
+
+
+_IMPLICIT_OPERATOR_OR_TRAIT_METHODS: frozenset[str] = frozenset(
+    {
+        "op_add",
+        "op_sub",
+        "op_mul",
+        "op_div",
+        "op_mod",
+        "op_neg",
+        "op_equal",
+        "op_get",
+        "op_set",
+        "op_as_view",
+        "output",
+        "to_string",
+        "compare",
+        "equal",
+        "hash_combine",
+        "default",
+    }
+)
+
+_SCAFFOLD_DIAG_LOC_RE = re.compile(r"╭─\[[ \t]*([^\r\n\]]+?):(\d+):(\d+)[ \t]*\]")
+_UNUSED_PRIVATE_MSG_RE = re.compile(
+    r"Unused[ \t]+(function|variable|constant|value|let|constructor|field|type|struct|enum|trait)[ \t]+'([^'\r\n]+)'"
+)
+
+
+def _find_scaffold_unused_private_warnings(
+    stderr_text: str,
+    scaffold_files: Mapping[str, str],
+) -> list[tuple[str, str, str]]:
+    """Detect `Unused function/variable/constant/...` diagnostics originating inside `scaffold_files` `.mbt` files.
+
+    Returns a list of `(scaffold_rel_path, unused_kind, symbol_name)`. Ignores warnings inside
+    `impl.mbt`, `rl_eval_test.mbt`, and `Unused package` warnings from `moon.pkg`.
+    """
+    if not stderr_text or not scaffold_files:
+        return []
+    mbt_keys = sorted(
+        (k for k in scaffold_files if k.endswith(".mbt") and k != DEFAULT_TARGET_FILE and not _is_test_mbt_path(k)),
+        key=len,
+        reverse=True,
+    )
+    if not mbt_keys:
+        return []
+
+    hits: list[tuple[str, str, str]] = []
+    seen: set[tuple[str, str, str]] = set()
+    # Split stderr into per-diagnostic chunks starting at `Error:` or `Warning:`
+    chunks = re.split(r"(?m)(?=^(?:Error|Warning):)", stderr_text)
+    for chunk in chunks:
+        m_msg = _UNUSED_PRIVATE_MSG_RE.search(chunk)
+        if not m_msg:
+            continue
+        m_loc = _SCAFFOLD_DIAG_LOC_RE.search(chunk)
+        if not m_loc:
+            continue
+        raw_path = m_loc.group(1).strip().replace("\\", "/")
+        matched_key: str | None = None
+        for k in mbt_keys:
+            if raw_path == k or raw_path.endswith("/" + k):
+                matched_key = k
+                break
+        if matched_key is None:
+            continue
+        entry = (matched_key, m_msg.group(1).lower(), m_msg.group(2).strip())
+        if entry not in seen:
+            seen.add(entry)
+            hits.append(entry)
+    return hits
+
+
+def _prune_unused_private_helpers_from_scaffold(
+    scaffold_files: Mapping[str, str],
+    reference_solution: str,
+    stderr_text: str,
+    *,
+    bridge: MbtCoreBridge | None = None,
+) -> tuple[dict[str, str], str] | None:
+    """Remove private helpers in `scaffold_files` flagged as unused under `--deny-warn` on stubs.
+
+    If a pruned private helper is referenced by `reference_solution`, relocates it into
+    `reference_solution` so `reference_solution` remains compilable while equivalent model
+    solutions that do not call the original private helper pass `moon check --deny-warn`.
+    """
+    warnings = _find_scaffold_unused_private_warnings(stderr_text, scaffold_files)
+    if not warnings:
+        return None
+
+    updated_scaf = dict(scaffold_files)
+    relocated_snippets: list[str] = []
+    ref_scan = _strip_comments_and_strings_keep_layout(reference_solution)
+    changed = False
+
+    by_file: dict[str, list[tuple[str, str]]] = {}
+    for scaf_key, kind, sym_name in warnings:
+        by_file.setdefault(scaf_key, []).append((kind, sym_name))
+
+    for scaf_key, items in by_file.items():
+        orig_src = _normalize_lf(updated_scaf.get(scaf_key, ""))
+        if not orig_src.strip():
+            continue
+        src_bytes = orig_src.encode("utf-8")
+        ana = _analyze_mbt_source(scaf_key, orig_src, bridge=bridge)
+        fn_syms = [
+            s
+            for s in ana.get("symbols", [])
+            if isinstance(s, Mapping) and s.get("kind") in ("fn", "method") and not s.get("is_pub")
+        ]
+        fn_ranges: list[tuple[int, int]] = []
+        for s in ana.get("symbols", []):
+            if isinstance(s, Mapping) and s.get("kind") in ("fn", "method"):
+                ds = int(s.get("decl_start_byte", -1))
+                de = int(s.get("decl_end_byte", -1))
+                if 0 <= ds < de <= len(src_bytes):
+                    fn_ranges.append((ds, de))
+        let_spans = _find_top_level_private_let_spans(orig_src, excluded_byte_ranges=fn_ranges)
+
+        cuts: list[tuple[int, int, str, str]] = []
+        for kind, sym_name in items:
+            short_sym = sym_name.split("::", 1)[-1]
+            if kind == "function":
+                for sym in fn_syms:
+                    sname = str(sym.get("name") or "")
+                    if sname == sym_name or sname.split("::", 1)[-1] == short_sym:
+                        ds = int(sym["decl_start_byte"])
+                        de = int(sym["decl_end_byte"])
+                        sc = _expand_private_decl_start_with_comments(src_bytes, ds)
+                        ec = de + (1 if de < len(src_bytes) and src_bytes[de : de + 1] == b"\n" else 0)
+                        cuts.append((sc, ec, short_sym, src_bytes[sc:ec].decode("utf-8")))
+            elif kind in ("variable", "constant", "value", "let"):
+                for lname, lsc, lec in let_spans:
+                    if lname == short_sym:
+                        cuts.append((lsc, lec, short_sym, src_bytes[lsc:lec].decode("utf-8")))
+
+        if not cuts:
+            continue
+
+        # Deduplicate overlapping cuts
+        cuts.sort(key=lambda x: x[0])
+        merged_cuts: list[tuple[int, int, str, str]] = []
+        for sc, ec, sname, txt in cuts:
+            if merged_cuts and sc < merged_cuts[-1][1]:
+                continue
+            merged_cuts.append((sc, ec, sname, txt))
+
+        out_b = bytearray(src_bytes)
+        for sc, ec, _sname, _txt in sorted(merged_cuts, key=lambda x: x[0], reverse=True):
+            out_b[sc:ec] = b""
+        for _sc, _ec, sname, txt in merged_cuts:
+            if re.search(rf"\b{re.escape(sname)}\b", ref_scan):
+                relocated_snippets.append(txt.strip())
+                ref_scan += "\n" + _strip_comments_and_strings_keep_layout(txt)
+
+        new_src = re.sub(r"\n{3,}", "\n\n", out_b.decode("utf-8")).strip()
+        if new_src:
+            updated_scaf[scaf_key] = new_src + "\n"
+        else:
+            del updated_scaf[scaf_key]
+        changed = True
+
+    if not changed:
+        return None
+
+    new_ref = reference_solution
+    if relocated_snippets:
+        new_ref = "\n\n".join([*relocated_snippets, reference_solution.strip()]) + "\n"
+    return updated_scaf, new_ref
 
 
 def run_two_sided_oracle_probes(
@@ -2900,16 +4041,23 @@ def run_two_sided_oracle_probes(
     scaffold_files: Mapping[str, str] | None = None,
     expected_test_count: int | None = None,
     bridge: MbtCoreBridge | None = None,
+    target_fn_name: str | None = None,
+    require_hidden_negative_probes: bool = True,
 ) -> TwoSidedProbeReport:
     """Execute Positive + Negative (N1 abort, N2 zero-constant, N3 secondary-constant) probes.
 
-    Every probe runs inside `SnippetSandboxPool` (`--target wasm --wasm-policy empty_wasm_policy.json`).
+    Every probe runs inside `SnippetSandboxPool` (`--target wasm|wasm-gc --wasm-policy empty_wasm_policy.json`).
     A candidate task is admitted if and only if:
       1. Positive Probe (`reference_solution`, `enforce_anticheat=True`, `deny_warn=True`) scores `1.0`
          with `executed_outline_count >= 2` matching `expected_test_count`.
-      2. Probe N1 (`abort("todo")` stub) scores `0.0` under both static anticheat AND runtime execution.
-      3. Probe N2 (`default_zero_stub` with `ignore(param)`) compiles and scores `0.0` (`tests_passed=False`).
-      4. Probe N3 (`secondary_constant_stub`, e.g. `true` for `Bool`, `1` for `Int`) compiles and scores `0.0`.
+      2. Target `pub fn` is invoked by BOTH `public_tests` and `hidden_tests` (verified via static
+         reference check + runtime `abort_stub` failing on `public_tests` alone AND `hidden_tests` alone).
+      3. Probe N1 (`abort("todo")` stub) scores `0.0` under both static anticheat AND runtime execution
+         (on `combined_tests`, `public_tests` alone, and `hidden_tests` alone).
+      4. Probe N2 (`default_zero_stub` with `ignore(param)`) compiles with zero scaffold unused-private-helper
+         warnings under `--deny-warn` and scores `0.0` on BOTH `combined_tests` AND `hidden_tests` alone.
+      5. Probe N3 (`secondary_constant_stub`, e.g. `true` for `Bool`, `1` for `Int`) compiles and scores `0.0`
+         on BOTH `combined_tests` AND `hidden_tests` alone.
     """
     active_bridge = bridge or pool.bridge
     combined_tests = public_tests.rstrip() + "\n\n" + hidden_tests.lstrip()
@@ -2979,9 +4127,45 @@ def run_two_sided_oracle_probes(
             positive_result=pos_res,
         )
 
+    # --- Target `pub fn` static invocation check on BOTH `public_tests` and `hidden_tests` ---
+    if require_hidden_negative_probes:
+        ref_ana = _analyze_mbt_source(DEFAULT_TARGET_FILE, reference_solution, bridge=active_bridge)
+        ref_pub_names = [
+            str(s.get("name") or "")
+            for s in ref_ana.get("symbols", [])
+            if isinstance(s, Mapping) and s.get("kind") in ("fn", "method") and s.get("is_pub")
+        ]
+        checked_targets = [target_fn_name] if target_fn_name else ref_pub_names
+        short_targets = [
+            t.split("::", 1)[-1]
+            for t in checked_targets
+            if t and t.split("::", 1)[-1] not in _IMPLICIT_OPERATOR_OR_TRAIT_METHODS
+        ]
+        if short_targets:
+            pub_scrub = _strip_comments_and_strings_keep_layout(public_tests)
+            hid_scrub = _strip_comments_and_strings_keep_layout(hidden_tests)
+            if not any(re.search(rf"\b{re.escape(st)}\b", pub_scrub) for st in short_targets):
+                return TwoSidedProbeReport(
+                    passed=False,
+                    rejection_reason="target_fn_not_covered_by_public_tests",
+                    expected_test_count=locked_count,
+                    positive_result=pos_res,
+                )
+            if not any(re.search(rf"\b{re.escape(st)}\b", hid_scrub) for st in short_targets):
+                return TwoSidedProbeReport(
+                    passed=False,
+                    rejection_reason="target_fn_not_covered_by_hidden_tests",
+                    expected_test_count=locked_count,
+                    positive_result=pos_res,
+                )
+
     # --- Negative Probe N1 (`abort_stub`: static anticheat + runtime trap verification) ---
     try:
-        abort_code = synthesize_abort_stub(reference_solution, bridge=active_bridge)
+        abort_code = synthesize_abort_stub(
+            reference_solution,
+            bridge=active_bridge,
+            target_fn_name=target_fn_name,
+        )
     except ValueError:
         return TwoSidedProbeReport(
             passed=False,
@@ -3029,12 +4213,69 @@ def run_two_sided_oracle_probes(
             abort_runtime_result=n1_exec_res,
         )
 
+    pub_abort_res: SnippetEvalResult | None = None
+    hid_abort_res: SnippetEvalResult | None = None
+    if require_hidden_negative_probes:
+        pub_abort_res = pool.verify_submission(
+            task_id=f"{task_id}:n1_pub_exec",
+            impl_code=abort_code,
+            test_code=public_tests,
+            test_filename=RLVR_EVAL_TEST_FILENAME,
+            scaffold_files=clean_scaffold,
+            expected_test_count=None,
+            enforce_anticheat=False,
+            deny_warn=False,
+        )
+        if (
+            not pub_abort_res.compile_passed
+            or pub_abort_res.executed_outline_count < 1
+            or pub_abort_res.tests_passed
+            or pub_abort_res.reward > 0.0
+        ):
+            return TwoSidedProbeReport(
+                passed=False,
+                rejection_reason="target_fn_not_covered_by_public_tests",
+                expected_test_count=locked_count,
+                positive_result=pos_res,
+                abort_probe_result=n1_ac_res,
+                abort_runtime_result=n1_exec_res,
+                public_abort_runtime_result=pub_abort_res,
+            )
+
+        hid_abort_res = pool.verify_submission(
+            task_id=f"{task_id}:n1_hid_exec",
+            impl_code=abort_code,
+            test_code=hidden_tests,
+            test_filename=RLVR_EVAL_TEST_FILENAME,
+            scaffold_files=clean_scaffold,
+            expected_test_count=None,
+            enforce_anticheat=False,
+            deny_warn=False,
+        )
+        if (
+            not hid_abort_res.compile_passed
+            or hid_abort_res.executed_outline_count < 1
+            or hid_abort_res.tests_passed
+            or hid_abort_res.reward > 0.0
+        ):
+            return TwoSidedProbeReport(
+                passed=False,
+                rejection_reason="target_fn_not_covered_by_hidden_tests",
+                expected_test_count=locked_count,
+                positive_result=pos_res,
+                abort_probe_result=n1_ac_res,
+                abort_runtime_result=n1_exec_res,
+                public_abort_runtime_result=pub_abort_res,
+                hidden_abort_runtime_result=hid_abort_res,
+            )
+
     # --- Negative Probe N2 (`default_zero_stub`) ---
     zero_stub = synthesize_constant_stub(
         reference_solution,
         variant="zero",
         bridge=active_bridge,
         scaffold_files=clean_scaffold,
+        target_fn_name=target_fn_name,
     )
     if zero_stub is None:
         return TwoSidedProbeReport(
@@ -3044,6 +4285,8 @@ def run_two_sided_oracle_probes(
             positive_result=pos_res,
             abort_probe_result=n1_ac_res,
             abort_runtime_result=n1_exec_res,
+            public_abort_runtime_result=pub_abort_res,
+            hidden_abort_runtime_result=hid_abort_res,
         )
 
     n2_res = pool.verify_submission(
@@ -3057,7 +4300,21 @@ def run_two_sided_oracle_probes(
         deny_warn=True,
     )
     if not n2_res.compile_passed:
-        # Fallback without `--deny-warn` so minor unused-type warnings never mask weak assertions
+        if _find_scaffold_unused_private_warnings(n2_res.stderr, clean_scaffold):
+            return TwoSidedProbeReport(
+                passed=False,
+                rejection_reason="private_helper_unused_warn_conflict",
+                expected_test_count=locked_count,
+                positive_result=pos_res,
+                abort_probe_result=n1_ac_res,
+                abort_runtime_result=n1_exec_res,
+                zero_constant_stub=zero_stub,
+                zero_probe_result=n2_res,
+                public_abort_runtime_result=pub_abort_res,
+                hidden_abort_runtime_result=hid_abort_res,
+            )
+        # Fallback without `--deny-warn` only when warnings are outside scaffold private helpers
+        # (e.g., unused `moon.pkg` imports in zero_stub) so minor warnings never mask weak assertions.
         n2_res = pool.verify_submission(
             task_id=f"{task_id}:n2_zero_lax",
             impl_code=zero_stub,
@@ -3079,6 +4336,8 @@ def run_two_sided_oracle_probes(
             abort_runtime_result=n1_exec_res,
             zero_constant_stub=zero_stub,
             zero_probe_result=n2_res,
+            public_abort_runtime_result=pub_abort_res,
+            hidden_abort_runtime_result=hid_abort_res,
         )
 
     if n2_res.reward > 0.0 or n2_res.tests_passed:
@@ -3091,6 +4350,8 @@ def run_two_sided_oracle_probes(
             abort_runtime_result=n1_exec_res,
             zero_constant_stub=zero_stub,
             zero_probe_result=n2_res,
+            public_abort_runtime_result=pub_abort_res,
+            hidden_abort_runtime_result=hid_abort_res,
         )
 
     # --- Negative Probe N3 (`secondary_constant_stub`: `true` for `Bool`, `1` for `Int`, etc.) ---
@@ -3099,6 +4360,7 @@ def run_two_sided_oracle_probes(
         variant="secondary",
         bridge=active_bridge,
         scaffold_files=clean_scaffold,
+        target_fn_name=target_fn_name,
     )
     n3_res: SnippetEvalResult | None = None
     if sec_stub is not None:
@@ -3113,6 +4375,21 @@ def run_two_sided_oracle_probes(
             deny_warn=True,
         )
         if not n3_res.compile_passed:
+            if _find_scaffold_unused_private_warnings(n3_res.stderr, clean_scaffold):
+                return TwoSidedProbeReport(
+                    passed=False,
+                    rejection_reason="private_helper_unused_warn_conflict",
+                    expected_test_count=locked_count,
+                    positive_result=pos_res,
+                    abort_probe_result=n1_ac_res,
+                    abort_runtime_result=n1_exec_res,
+                    zero_constant_stub=zero_stub,
+                    zero_probe_result=n2_res,
+                    secondary_constant_stub=sec_stub,
+                    secondary_probe_result=n3_res,
+                    public_abort_runtime_result=pub_abort_res,
+                    hidden_abort_runtime_result=hid_abort_res,
+                )
             n3_res = pool.verify_submission(
                 task_id=f"{task_id}:n3_sec_lax",
                 impl_code=sec_stub,
@@ -3135,6 +4412,8 @@ def run_two_sided_oracle_probes(
                 zero_probe_result=n2_res,
                 secondary_constant_stub=sec_stub,
                 secondary_probe_result=n3_res,
+                public_abort_runtime_result=pub_abort_res,
+                hidden_abort_runtime_result=hid_abort_res,
             )
         if n3_res.reward > 0.0 or n3_res.tests_passed:
             return TwoSidedProbeReport(
@@ -3148,7 +4427,124 @@ def run_two_sided_oracle_probes(
                 zero_probe_result=n2_res,
                 secondary_constant_stub=sec_stub,
                 secondary_probe_result=n3_res,
+                public_abort_runtime_result=pub_abort_res,
+                hidden_abort_runtime_result=hid_abort_res,
             )
+
+    # --- Independent `hidden_tests`-only N2 & N3 Negative Probes (closes public-only reward hacking) ---
+    hid_n2_res: SnippetEvalResult | None = None
+    hid_n3_res: SnippetEvalResult | None = None
+    if require_hidden_negative_probes:
+        hid_n2_res = pool.verify_submission(
+            task_id=f"{task_id}:n2_hid_zero",
+            impl_code=zero_stub,
+            test_code=hidden_tests,
+            test_filename=RLVR_EVAL_TEST_FILENAME,
+            scaffold_files=clean_scaffold,
+            expected_test_count=None,
+            enforce_anticheat=True,
+            deny_warn=True,
+        )
+        if not hid_n2_res.compile_passed:
+            hid_n2_res = pool.verify_submission(
+                task_id=f"{task_id}:n2_hid_zero_lax",
+                impl_code=zero_stub,
+                test_code=hidden_tests,
+                test_filename=RLVR_EVAL_TEST_FILENAME,
+                scaffold_files=clean_scaffold,
+                expected_test_count=None,
+                enforce_anticheat=True,
+                deny_warn=False,
+            )
+        if not hid_n2_res.compile_passed or hid_n2_res.executed_outline_count < 1:
+            return TwoSidedProbeReport(
+                passed=False,
+                rejection_reason="unverifiable_constant_stub",
+                expected_test_count=locked_count,
+                positive_result=pos_res,
+                abort_probe_result=n1_ac_res,
+                abort_runtime_result=n1_exec_res,
+                zero_constant_stub=zero_stub,
+                zero_probe_result=n2_res,
+                secondary_constant_stub=sec_stub or "",
+                secondary_probe_result=n3_res,
+                public_abort_runtime_result=pub_abort_res,
+                hidden_abort_runtime_result=hid_abort_res,
+                hidden_zero_probe_result=hid_n2_res,
+            )
+        if hid_n2_res.tests_passed or hid_n2_res.reward > 0.0:
+            return TwoSidedProbeReport(
+                passed=False,
+                rejection_reason="hidden_tests_passed_by_constant_stub",
+                expected_test_count=locked_count,
+                positive_result=pos_res,
+                abort_probe_result=n1_ac_res,
+                abort_runtime_result=n1_exec_res,
+                zero_constant_stub=zero_stub,
+                zero_probe_result=n2_res,
+                secondary_constant_stub=sec_stub or "",
+                secondary_probe_result=n3_res,
+                public_abort_runtime_result=pub_abort_res,
+                hidden_abort_runtime_result=hid_abort_res,
+                hidden_zero_probe_result=hid_n2_res,
+            )
+
+        if sec_stub is not None:
+            hid_n3_res = pool.verify_submission(
+                task_id=f"{task_id}:n3_hid_sec",
+                impl_code=sec_stub,
+                test_code=hidden_tests,
+                test_filename=RLVR_EVAL_TEST_FILENAME,
+                scaffold_files=clean_scaffold,
+                expected_test_count=None,
+                enforce_anticheat=True,
+                deny_warn=True,
+            )
+            if not hid_n3_res.compile_passed:
+                hid_n3_res = pool.verify_submission(
+                    task_id=f"{task_id}:n3_hid_sec_lax",
+                    impl_code=sec_stub,
+                    test_code=hidden_tests,
+                    test_filename=RLVR_EVAL_TEST_FILENAME,
+                    scaffold_files=clean_scaffold,
+                    expected_test_count=None,
+                    enforce_anticheat=True,
+                    deny_warn=False,
+                )
+            if not hid_n3_res.compile_passed or hid_n3_res.executed_outline_count < 1:
+                return TwoSidedProbeReport(
+                    passed=False,
+                    rejection_reason="unverifiable_constant_stub",
+                    expected_test_count=locked_count,
+                    positive_result=pos_res,
+                    abort_probe_result=n1_ac_res,
+                    abort_runtime_result=n1_exec_res,
+                    zero_constant_stub=zero_stub,
+                    zero_probe_result=n2_res,
+                    secondary_constant_stub=sec_stub,
+                    secondary_probe_result=n3_res,
+                    public_abort_runtime_result=pub_abort_res,
+                    hidden_abort_runtime_result=hid_abort_res,
+                    hidden_zero_probe_result=hid_n2_res,
+                    hidden_secondary_probe_result=hid_n3_res,
+                )
+            if hid_n3_res.tests_passed or hid_n3_res.reward > 0.0:
+                return TwoSidedProbeReport(
+                    passed=False,
+                    rejection_reason="hidden_tests_passed_by_constant_stub",
+                    expected_test_count=locked_count,
+                    positive_result=pos_res,
+                    abort_probe_result=n1_ac_res,
+                    abort_runtime_result=n1_exec_res,
+                    zero_constant_stub=zero_stub,
+                    zero_probe_result=n2_res,
+                    secondary_constant_stub=sec_stub,
+                    secondary_probe_result=n3_res,
+                    public_abort_runtime_result=pub_abort_res,
+                    hidden_abort_runtime_result=hid_abort_res,
+                    hidden_zero_probe_result=hid_n2_res,
+                    hidden_secondary_probe_result=hid_n3_res,
+                )
 
     return TwoSidedProbeReport(
         passed=True,
@@ -3161,6 +4557,10 @@ def run_two_sided_oracle_probes(
         zero_probe_result=n2_res,
         secondary_constant_stub=sec_stub or "",
         secondary_probe_result=n3_res,
+        public_abort_runtime_result=pub_abort_res,
+        hidden_abort_runtime_result=hid_abort_res,
+        hidden_zero_probe_result=hid_n2_res,
+        hidden_secondary_probe_result=hid_n3_res,
     )
 
 
@@ -3218,6 +4618,10 @@ def build_rlvr_tasks_for_candidate(
     bridge: MbtCoreBridge | None = None,
     moonc_version: str | None = None,
     max_tasks_per_candidate: int | None = None,
+    single_fn_mode: bool = True,
+    require_semantic_spec: bool = True,
+    max_prompt_tokens: int = MAX_RLVR_PROMPT_TOKENS,
+    max_reference_chars: int = MAX_RLVR_REFERENCE_CHARS,
 ) -> RlBuildBatchResult:
     """Build verified `RlvrTaskRecord`s from a single `rl_exclusive_cluster` candidate."""
     validated = validate_rl_exclusive_routing(routing)
@@ -3228,6 +4632,8 @@ def build_rlvr_tasks_for_candidate(
         validated,
         files_or_dir,
         bridge=active_bridge,
+        single_fn_mode=single_fn_mode,
+        require_semantic_spec=require_semantic_spec,
     )
 
     admitted: list[RlvrTaskRecord] = []
@@ -3235,7 +4641,8 @@ def build_rlvr_tasks_for_candidate(
     cid = validated["candidate_id"]
 
     def _pkg_group_key(spec: HollowedPackageSpec) -> tuple[str, str, str]:
-        parent_rel = spec.source_rel_path.rsplit("/", 1)[0] if "/" in spec.source_rel_path else ""
+        base_rel = spec.source_rel_path.split("::", 1)[0]
+        parent_rel = base_rel.rsplit("/", 1)[0] if "/" in base_rel else ""
         return (spec.module_name, spec.pkg_short_name, parent_rel)
 
     pkg_spec_counts: dict[tuple[str, str, str], int] = {}
@@ -3250,6 +4657,17 @@ def build_rlvr_tasks_for_candidate(
         if max_tasks_per_candidate is not None and len(admitted) >= max_tasks_per_candidate:
             break
 
+        if max_reference_chars > 0 and len(hspec.reference_solution) > max_reference_chars:
+            rej_list.append(
+                RejectedRlCandidate(
+                    candidate_id=cid,
+                    source_rel_path=hspec.source_rel_path,
+                    reason="reference_solution_exceeds_max_chars",
+                    details=f"{len(hspec.reference_solution)} > {max_reference_chars}",
+                )
+            )
+            continue
+
         pk = _pkg_group_key(hspec)
         if pk in failed_pkg_impl_compile:
             rej_list.append(
@@ -3263,16 +4681,20 @@ def build_rlvr_tasks_for_candidate(
             continue
 
         active_scaffold = dict(hspec.scaffold_files)
+        active_ref = hspec.reference_solution
         probe_tid = f"{cid}:{hspec.source_rel_path}"
+        target_fn_arg = hspec.target_fn_name or None
         probe_report = run_two_sided_oracle_probes(
             pool,
             task_id=probe_tid,
-            reference_solution=hspec.reference_solution,
+            reference_solution=active_ref,
             public_tests=hspec.public_tests,
             hidden_tests=hspec.hidden_tests,
             scaffold_files=active_scaffold,
             expected_test_count=None,
             bridge=active_bridge,
+            target_fn_name=target_fn_arg,
+            require_hidden_negative_probes=True,
         )
         if (
             not probe_report.passed
@@ -3289,18 +4711,53 @@ def build_rlvr_tasks_for_candidate(
                 probe_report = run_two_sided_oracle_probes(
                     pool,
                     task_id=f"{probe_tid}:pruned_imp",
-                    reference_solution=hspec.reference_solution,
+                    reference_solution=active_ref,
                     public_tests=hspec.public_tests,
                     hidden_tests=hspec.hidden_tests,
                     scaffold_files=active_scaffold,
                     expected_test_count=None,
                     bridge=active_bridge,
+                    target_fn_name=target_fn_arg,
+                    require_hidden_negative_probes=True,
                 )
+
+        # Auto-prune unused private helpers in `scaffold_files` exposed by `--deny-warn` on stubs
+        for prune_round in range(3):
+            if probe_report.passed or probe_report.rejection_reason != "private_helper_unused_warn_conflict":
+                break
+            conflict_stderr = ""
+            if probe_report.zero_probe_result and probe_report.zero_probe_result.stderr:
+                conflict_stderr = probe_report.zero_probe_result.stderr
+            elif probe_report.secondary_probe_result and probe_report.secondary_probe_result.stderr:
+                conflict_stderr = probe_report.secondary_probe_result.stderr
+            pruned_pair = _prune_unused_private_helpers_from_scaffold(
+                active_scaffold,
+                active_ref,
+                conflict_stderr,
+                bridge=active_bridge,
+            )
+            if pruned_pair is None:
+                break
+            active_scaffold, active_ref = pruned_pair
+            probe_report = run_two_sided_oracle_probes(
+                pool,
+                task_id=f"{probe_tid}:pruned_priv_{prune_round}",
+                reference_solution=active_ref,
+                public_tests=hspec.public_tests,
+                hidden_tests=hspec.hidden_tests,
+                scaffold_files=active_scaffold,
+                expected_test_count=None,
+                bridge=active_bridge,
+                target_fn_name=target_fn_arg,
+                require_hidden_negative_probes=True,
+            )
 
         if not probe_report.passed:
             stderr_detail = ""
             if probe_report.positive_result and probe_report.positive_result.stderr:
                 stderr_detail = probe_report.positive_result.stderr[:240]
+            elif probe_report.zero_probe_result and probe_report.zero_probe_result.stderr:
+                stderr_detail = probe_report.zero_probe_result.stderr[:240]
 
             # Fast-fail remaining sibling targets in a multi-file package if the unhollowed
             # package implementation itself fails `moon check --deny-warn` (avoids N*compile_timeout).
@@ -3318,7 +4775,7 @@ def build_rlvr_tasks_for_candidate(
                 }
                 pkg_base_res = pool.verify_submission(
                     task_id=f"{cid}:{pk[1]}:pkg_impl_baseline",
-                    impl_code=hspec.reference_solution,
+                    impl_code=active_ref,
                     test_code='test "pkg_impl_baseline_noop" { () }\n',
                     test_filename=RLVR_EVAL_TEST_FILENAME,
                     scaffold_files=clean_scaf,
@@ -3339,20 +4796,47 @@ def build_rlvr_tasks_for_candidate(
             )
             continue
 
-        prompt_msgs = build_rlvr_prompt_messages(
-            module_name=hspec.module_name,
-            pkg_short_name=hspec.pkg_short_name,
-            target_file=hspec.target_file,
-            hollowed_stub=hspec.hollowed_stub,
-            public_tests=hspec.public_tests,
-            hidden_tests=hspec.hidden_tests,
-            reference_solution=hspec.reference_solution,
-            scaffold_files=active_scaffold,
-        )
+        if max_reference_chars > 0 and len(active_ref) > max_reference_chars:
+            rej_list.append(
+                RejectedRlCandidate(
+                    candidate_id=cid,
+                    source_rel_path=hspec.source_rel_path,
+                    reason="reference_solution_exceeds_max_chars",
+                    details=f"{len(active_ref)} > {max_reference_chars}",
+                )
+            )
+            continue
+
+        try:
+            prompt_msgs = build_rlvr_prompt_messages(
+                module_name=hspec.module_name,
+                pkg_short_name=hspec.pkg_short_name,
+                target_file=hspec.target_file,
+                hollowed_stub=hspec.hollowed_stub,
+                public_tests=hspec.public_tests,
+                hidden_tests=hspec.hidden_tests,
+                reference_solution=active_ref,
+                scaffold_files=active_scaffold,
+                bridge=active_bridge,
+                max_prompt_tokens=max_prompt_tokens if max_prompt_tokens > 0 else None,
+            )
+        except ValueError as exc:
+            err_msg = str(exc)
+            if "max_prompt_tokens" in err_msg:
+                rej_list.append(
+                    RejectedRlCandidate(
+                        candidate_id=cid,
+                        source_rel_path=hspec.source_rel_path,
+                        reason="prompt_exceeds_max_tokens",
+                        details=err_msg[:240],
+                    )
+                )
+                continue
+            raise
 
         payload_bytes = (
             f"{validated['repo_cluster_id']}\0{hspec.target_file}\0"
-            f"{hspec.reference_solution}\0{hspec.public_tests}\0{hspec.hidden_tests}"
+            f"{active_ref}\0{hspec.public_tests}\0{hspec.hidden_tests}"
         ).encode("utf-8")
         digest = sha256_bytes(payload_bytes)
         record_id = _make_deterministic_task_id(cid, hspec.source_rel_path, digest)
@@ -3387,7 +4871,7 @@ def build_rlvr_tasks_for_candidate(
             public_tests=hspec.public_tests,
             hidden_tests=hspec.hidden_tests,
             expected_test_count=probe_report.expected_test_count,
-            reference_solution=hspec.reference_solution,
+            reference_solution=active_ref,
         )
         rec.validate()
         admitted.append(rec)
@@ -3408,6 +4892,10 @@ def build_rlvr_dataset(
     moonc_version: str | None = None,
     max_tasks_per_candidate: int | None = None,
     parquet_output_path: Path | None = None,
+    single_fn_mode: bool = True,
+    require_semantic_spec: bool = True,
+    max_prompt_tokens: int = MAX_RLVR_PROMPT_TOKENS,
+    max_reference_chars: int = MAX_RLVR_REFERENCE_CHARS,
 ) -> RlBuildBatchResult:
     """Build Stage 5A RLVR dataset across a sequence of `(routing_record, package_files)` pairs."""
     # Pre-validate ALL routing records upfront so any isolation breach fails fast
@@ -3427,6 +4915,10 @@ def build_rlvr_dataset(
             bridge=bridge,
             moonc_version=resolved_moonc,
             max_tasks_per_candidate=max_tasks_per_candidate,
+            single_fn_mode=single_fn_mode,
+            require_semantic_spec=require_semantic_spec,
+            max_prompt_tokens=max_prompt_tokens,
+            max_reference_chars=max_reference_chars,
         )
         for task in sub_res.tasks:
             if task.id not in seen_ids:

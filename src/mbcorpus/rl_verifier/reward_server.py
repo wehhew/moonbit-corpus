@@ -26,6 +26,7 @@ from mbcorpus._resources import (
 )
 from mbcorpus.io_utils import EXCLUDED_DIRS, force_rmtree, read_text_bom_safe, write_text_lf_nobom
 from mbcorpus.mbt_bridge import MbtCoreBridge, find_moon_binaries
+from mbcorpus.toolchain.snippet_pool import resolve_sandbox_wasm_target
 from mbcorpus.toolchain.win_job import run_bounded_subprocess
 
 RewardMode = Literal["binary", "curriculum_shaped"]
@@ -967,7 +968,7 @@ class RlvrRewardVerifier:
                 failures.append(obj)
         return failures
 
-    def _count_outline_tests(self, wdir: Path, moon_bin: Path) -> int:
+    def _count_outline_tests(self, wdir: Path, moon_bin: Path, *, target: str = "wasm") -> int:
         res = run_bounded_subprocess(
             [
                 str(moon_bin),
@@ -976,7 +977,7 @@ class RlvrRewardVerifier:
                 "test",
                 "--frozen",
                 "--target",
-                "wasm",
+                target,
                 "--outline",
             ],
             timeout_sec=self.config.test_timeout_sec,
@@ -1101,6 +1102,7 @@ class RlvrRewardVerifier:
 
             write_text_lf_nobom(target_dest, extracted_code)
             write_text_lf_nobom(test_dest, combined_tests)
+            wasm_target = resolve_sandbox_wasm_target(clean_scaffolds)
 
             # Layer 2: Strict zero-warning Wasm compilation under Win32 Job Object + env scrubbing.
             check_cmd = [
@@ -1111,7 +1113,7 @@ class RlvrRewardVerifier:
                 "--frozen",
                 "--deny-warn",
                 "--target",
-                "wasm",
+                wasm_target,
             ]
             if not blackbox:
                 check_cmd.extend(["--warn-list", "-test_unqualified_package"])
@@ -1137,7 +1139,7 @@ class RlvrRewardVerifier:
                 )
 
             # Layer 3: Exact `--outline` test entry verification (`K > 0`).
-            outline_count = self._count_outline_tests(wdir_resolved, self._moon_bin)
+            outline_count = self._count_outline_tests(wdir_resolved, self._moon_bin, target=wasm_target)
             target_expected = (
                 int(expected_test_count) if expected_test_count is not None else outline_count
             )
@@ -1165,7 +1167,7 @@ class RlvrRewardVerifier:
                 "--no-render",
                 "--test-failure-json",
                 "--target",
-                "wasm",
+                wasm_target,
                 "--wasm-policy",
                 str(self.wasm_policy_path),
             ]
