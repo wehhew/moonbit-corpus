@@ -1828,6 +1828,27 @@ _TOP_PRIVATE_LET_OR_CONST_RE = re.compile(
 )
 
 
+_CONTINUATION_TAIL_RE = re.compile(r"(?:=|->|=>|::|\|>|[+\-*/%&|^,.:\[])$")
+
+
+def _line_has_continuation_after_newline(norm: str, nl_idx: int, decl_start: int) -> bool:
+    """Return `True` if a top-level `let`/`const` expression continues past newline `nl_idx`."""
+    n = len(norm)
+    line_start = norm.rfind("\n", decl_start, nl_idx)
+    line_start = decl_start if line_start == -1 else line_start + 1
+    code_tail = norm[line_start:nl_idx].split("//", 1)[0].rstrip()
+    if code_tail and _CONTINUATION_TAIL_RE.search(code_tail):
+        return True
+    if nl_idx + 1 >= n:
+        return False
+    next_nl = norm.find("\n", nl_idx + 1)
+    next_line = norm[nl_idx + 1 : (n if next_nl == -1 else next_nl)]
+    next_stripped = next_line.strip()
+    if not next_stripped or next_stripped.startswith("//"):
+        return False
+    return next_line[0] in (" ", "\t")
+
+
 def _find_top_level_private_let_spans(
     norm: str,
     *,
@@ -1848,12 +1869,13 @@ def _find_top_level_private_let_spans(
         if any(rs <= s_byte < re_ for rs, re_ in excluded_byte_ranges):
             continue
         ident = m.group(1)
-        # Scan forward until balanced delimiters end at newline
+        # Scan forward until balanced delimiters and any multiline continuation end at newline
         dp = db = dc = 0
         in_str = False
         in_chr = False
         escaped = False
         in_comment = False
+        in_raw_line = False
         j = m.start()
         end_cp = n
         while j < n:
@@ -1861,7 +1883,15 @@ def _find_top_level_private_let_spans(
             if in_comment:
                 if ch == "\n":
                     in_comment = False
-                    if dp == 0 and db == 0 and dc == 0:
+                    if dp == 0 and db == 0 and dc == 0 and not _line_has_continuation_after_newline(norm, j, m.start()):
+                        end_cp = j + 1
+                        break
+                j += 1
+                continue
+            if in_raw_line:
+                if ch == "\n":
+                    in_raw_line = False
+                    if dp == 0 and db == 0 and dc == 0 and not _line_has_continuation_after_newline(norm, j, m.start()):
                         end_cp = j + 1
                         break
                 j += 1
@@ -1888,6 +1918,10 @@ def _find_top_level_private_let_spans(
                 in_comment = True
                 j += 2
                 continue
+            if ch in ("#", "$") and j + 1 < n and norm[j + 1] == "|":
+                in_raw_line = True
+                j += 2
+                continue
             if ch == '"':
                 in_str = True
             elif ch == "'":
@@ -1905,8 +1939,9 @@ def _find_top_level_private_let_spans(
             elif ch == "}" and dc > 0:
                 dc -= 1
             elif ch == "\n" and dp == 0 and db == 0 and dc == 0:
-                end_cp = j + 1
-                break
+                if not _line_has_continuation_after_newline(norm, j, m.start()):
+                    end_cp = j + 1
+                    break
             j += 1
 
         e_byte = cp_to_u8[end_cp]
@@ -2108,6 +2143,7 @@ def _rewrite_pub_fn_bodies(
 
     edits: list[tuple[int, int, bytes]] = []
     pub_specs: list[PubFnSpec] = []
+    fn_byte_ranges: list[tuple[int, int]] = []
 
     for idx_s, sym in enumerate(fn_syms):
         ds = int(sym["decl_start_byte"])
@@ -2116,6 +2152,7 @@ def _rewrite_pub_fn_bodies(
         be = int(sym.get("body_end_byte", -1))
         if ds < 0 or de <= ds:
             continue
+        fn_byte_ranges.append((ds, de))
 
         if not sym.get("is_pub", False):
             if idx_s in kept_priv_fn_indices:
@@ -2154,22 +2191,52 @@ def _rewrite_pub_fn_bodies(
     if not pub_specs:
         return None
 
+    if strip_private_lets:
+        priv_let_spans = _find_top_level_private_let_spans(
+            norm,
+            excluded_byte_ranges=fn_byte_ranges,
+        )
+        kept_let_indices: set[int] = set()
+        if target_fn_name is not None and kept_sibling_scan:
+            sib_let_scan = kept_sibling_scan
+            changed = True
+            while changed:
+                changed = False
+                for idx_l, (lname, lsc, lec) in enumerate(priv_let_spans):
+                    if idx_l in kept_let_indices:
+                        continue
+                    if re.search(rf"\b{re.escape(lname)}\b", sib_let_scan):
+                        kept_let_indices.add(idx_l)
+                        sib_let_scan += "\n" + _strip_comments_and_strings_keep_layout(
+                            src_bytes[lsc:lec].decode("utf-8")
+                        )
+                        changed = True
+
+        for idx_l, (_lname, lsc, lec) in enumerate(priv_let_spans):
+            if idx_l in kept_let_indices:
+                continue
+            edits.append((lsc, lec, b""))
+
+    # Apply non-overlapping edits from right to left over `src_bytes`
+    edits_sorted = sorted(edits, key=lambda x: (x[0], x[1]))
+    merged_edits: list[tuple[int, int, bytes]] = []
+    for s_idx, e_idx, rep in edits_sorted:
+        if merged_edits and s_idx < merged_edits[-1][1]:
+            prev_s, prev_e, prev_rep = merged_edits[-1]
+            if prev_rep == b"" and rep == b"":
+                merged_edits[-1] = (prev_s, max(prev_e, e_idx), b"")
+                continue
+            if rep == b"" and e_idx > prev_e:
+                s_idx = prev_e
+            else:
+                continue
+        merged_edits.append((s_idx, e_idx, rep))
+
     out = bytearray(src_bytes)
-    for s_idx, e_idx, rep in sorted(edits, key=lambda x: x[0], reverse=True):
+    for s_idx, e_idx, rep in reversed(merged_edits):
         out[s_idx:e_idx] = rep
 
-    rewritten = out.decode("utf-8")
-    if strip_private_lets:
-        if target_fn_name is not None and kept_sibling_scan:
-            rewritten = _PRIVATE_TOP_LET_RE.sub(
-                lambda m: m.group(0)
-                if re.search(rf"\b{re.escape(m.group(1))}\b", kept_sibling_scan)
-                else "",
-                rewritten,
-            )
-        else:
-            rewritten = _PRIVATE_TOP_LET_RE.sub("", rewritten)
-    rewritten = re.sub(r"\n{3,}", "\n\n", rewritten).strip() + "\n"
+    rewritten = re.sub(r"\n{3,}", "\n\n", out.decode("utf-8")).strip() + "\n"
     return rewritten, pub_specs
 
 
@@ -3747,6 +3814,14 @@ def extract_hollowed_package_candidates(
                         filename=local_name,
                     )
                     if split_res is None:
+                        rejected_out.append(
+                            RejectedRlCandidate(
+                                cid,
+                                f"{src_rel}::{fn_name}",
+                                "single_fn_split_failed",
+                                f"Could not isolate single pub fn {fn_name!r} from {local_name!r}",
+                            )
+                        )
                         continue
                     unit_ref, sib_src = split_res
                     unit_scaf = dict(base_scaffold)
@@ -4446,6 +4521,22 @@ def run_two_sided_oracle_probes(
             deny_warn=True,
         )
         if not hid_n2_res.compile_passed:
+            if _find_scaffold_unused_private_warnings(hid_n2_res.stderr, clean_scaffold):
+                return TwoSidedProbeReport(
+                    passed=False,
+                    rejection_reason="private_helper_unused_warn_conflict",
+                    expected_test_count=locked_count,
+                    positive_result=pos_res,
+                    abort_probe_result=n1_ac_res,
+                    abort_runtime_result=n1_exec_res,
+                    zero_constant_stub=zero_stub,
+                    zero_probe_result=n2_res,
+                    secondary_constant_stub=sec_stub or "",
+                    secondary_probe_result=n3_res,
+                    public_abort_runtime_result=pub_abort_res,
+                    hidden_abort_runtime_result=hid_abort_res,
+                    hidden_zero_probe_result=hid_n2_res,
+                )
             hid_n2_res = pool.verify_submission(
                 task_id=f"{task_id}:n2_hid_zero_lax",
                 impl_code=zero_stub,
@@ -4501,6 +4592,23 @@ def run_two_sided_oracle_probes(
                 deny_warn=True,
             )
             if not hid_n3_res.compile_passed:
+                if _find_scaffold_unused_private_warnings(hid_n3_res.stderr, clean_scaffold):
+                    return TwoSidedProbeReport(
+                        passed=False,
+                        rejection_reason="private_helper_unused_warn_conflict",
+                        expected_test_count=locked_count,
+                        positive_result=pos_res,
+                        abort_probe_result=n1_ac_res,
+                        abort_runtime_result=n1_exec_res,
+                        zero_constant_stub=zero_stub,
+                        zero_probe_result=n2_res,
+                        secondary_constant_stub=sec_stub,
+                        secondary_probe_result=n3_res,
+                        public_abort_runtime_result=pub_abort_res,
+                        hidden_abort_runtime_result=hid_abort_res,
+                        hidden_zero_probe_result=hid_n2_res,
+                        hidden_secondary_probe_result=hid_n3_res,
+                    )
                 hid_n3_res = pool.verify_submission(
                     task_id=f"{task_id}:n3_hid_sec_lax",
                     impl_code=sec_stub,
@@ -4726,10 +4834,27 @@ def build_rlvr_tasks_for_candidate(
             if probe_report.passed or probe_report.rejection_reason != "private_helper_unused_warn_conflict":
                 break
             conflict_stderr = ""
-            if probe_report.zero_probe_result and probe_report.zero_probe_result.stderr:
-                conflict_stderr = probe_report.zero_probe_result.stderr
-            elif probe_report.secondary_probe_result and probe_report.secondary_probe_result.stderr:
-                conflict_stderr = probe_report.secondary_probe_result.stderr
+            for cand_res in (
+                probe_report.zero_probe_result,
+                probe_report.secondary_probe_result,
+                probe_report.hidden_zero_probe_result,
+                probe_report.hidden_secondary_probe_result,
+            ):
+                if cand_res and cand_res.stderr and _find_scaffold_unused_private_warnings(
+                    cand_res.stderr, active_scaffold
+                ):
+                    conflict_stderr = cand_res.stderr
+                    break
+            if not conflict_stderr:
+                for cand_res in (
+                    probe_report.zero_probe_result,
+                    probe_report.secondary_probe_result,
+                    probe_report.hidden_zero_probe_result,
+                    probe_report.hidden_secondary_probe_result,
+                ):
+                    if cand_res and cand_res.stderr:
+                        conflict_stderr = cand_res.stderr
+                        break
             pruned_pair = _prune_unused_private_helpers_from_scaffold(
                 active_scaffold,
                 active_ref,
@@ -4758,6 +4883,10 @@ def build_rlvr_tasks_for_candidate(
                 stderr_detail = probe_report.positive_result.stderr[:240]
             elif probe_report.zero_probe_result and probe_report.zero_probe_result.stderr:
                 stderr_detail = probe_report.zero_probe_result.stderr[:240]
+            elif probe_report.hidden_zero_probe_result and probe_report.hidden_zero_probe_result.stderr:
+                stderr_detail = probe_report.hidden_zero_probe_result.stderr[:240]
+            elif probe_report.hidden_secondary_probe_result and probe_report.hidden_secondary_probe_result.stderr:
+                stderr_detail = probe_report.hidden_secondary_probe_result.stderr[:240]
 
             # Fast-fail remaining sibling targets in a multi-file package if the unhollowed
             # package implementation itself fails `moon check --deny-warn` (avoids N*compile_timeout).
