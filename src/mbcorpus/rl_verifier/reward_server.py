@@ -83,7 +83,7 @@ _ABORT_OR_PANIC_RE = re.compile(
     r"|(?<![.\w])(?:@[A-Za-z0-9_/-]+\.)?(?:abort|panic)\b(?!\s*[:~=]))"
 )
 _SUPPRESSED_ATTR_RE = re.compile(
-    r"#\s*(?:warnings\b|coverage\s*\.\s*skip\b)"
+    r"#\s*(?:warnings\b|coverage\s*\.\s*skip\b|cfg\b)"
 )
 _SHADOWED_ASSERT_FN_RE = re.compile(
     r"\bfn(?:[ \t]*\[[^\n\]]+\])?[ \t]+(?:" + "|".join(_ASSERTION_HELPER_NAMES) + r")\b"

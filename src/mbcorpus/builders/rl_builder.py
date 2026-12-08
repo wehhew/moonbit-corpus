@@ -43,6 +43,11 @@ from mbcorpus.io_utils import (
     write_text_lf_nobom,
 )
 from mbcorpus._resources import get_config_path
+from mbcorpus.builders.sft_builder import (
+    _FORBIDDEN_COMPILER_ATTR_RE,
+    _strip_comments_and_strings_keep_layout,
+    has_cfg_attribute,
+)
 from mbcorpus.mbt_bridge import MbtCoreBridge, find_moon_binaries
 from mbcorpus.quality.decontaminate import CandidateFileInput
 from mbcorpus.quality.split_router import RoutedCandidateRecord
@@ -2622,6 +2627,14 @@ def extract_hollowed_package_candidates(
 
         # Upgrade and collect black-box `TopTest` blocks (preferring `*_test.mbt` over `*_wbtest.mbt`)
         chosen_test_sources = bb_test_files if bb_test_files else wb_test_files
+        clean_test_sources = {
+            tname: tcontent
+            for tname, tcontent in chosen_test_sources.items()
+            if not has_cfg_attribute(tcontent)
+        }
+        if chosen_test_sources and not clean_test_sources:
+            rejected_out.append(RejectedRlCandidate(cid, pkg_dir or ".", "forbidden_cfg_in_tests"))
+            continue
         qualified_by_tname: list[tuple[str, str]] = [
             (
                 tname,
@@ -2631,7 +2644,7 @@ def extract_hollowed_package_candidates(
                     exported_names=exported_pkg_names,
                 ),
             )
-            for tname, tcontent in sorted(chosen_test_sources.items())
+            for tname, tcontent in sorted(clean_test_sources.items())
         ]
         if bridge is not None and qualified_by_tname:
             bridge.execute_batch(
@@ -2659,6 +2672,7 @@ def extract_hollowed_package_candidates(
                 rejected_out.append(RejectedRlCandidate(cid, src_rel, "parse_error"))
                 continue
 
+            ref_scrubbed = _strip_comments_and_strings_keep_layout(ref_src)
             if bridge is not None:
                 ac = bridge.scan_anticheat(local_name, ref_src, allow_abort=False)
                 if not ac.get("passed", False):
@@ -2671,11 +2685,32 @@ def extract_hollowed_package_candidates(
                         )
                     )
                     continue
-            elif _ABORT_OR_PANIC_RE.search(ref_src) or extract_top_test_blocks(ref_src):
-                rejected_out.append(
-                    RejectedRlCandidate(cid, src_rel, "anticheat_rejected_reference")
-                )
-                continue
+                if _FORBIDDEN_COMPILER_ATTR_RE.search(ref_scrubbed):
+                    rejected_out.append(
+                        RejectedRlCandidate(
+                            cid,
+                            src_rel,
+                            "anticheat_rejected_reference",
+                            "forbidden_compiler_attribute",
+                        )
+                    )
+                    continue
+            else:
+                if _FORBIDDEN_COMPILER_ATTR_RE.search(ref_scrubbed):
+                    rejected_out.append(
+                        RejectedRlCandidate(
+                            cid,
+                            src_rel,
+                            "anticheat_rejected_reference",
+                            "forbidden_compiler_attribute",
+                        )
+                    )
+                    continue
+                if _ABORT_OR_PANIC_RE.search(ref_scrubbed) or extract_top_test_blocks(ref_src):
+                    rejected_out.append(
+                        RejectedRlCandidate(cid, src_rel, "anticheat_rejected_reference")
+                    )
+                    continue
 
             pub_fn_syms = [
                 s
@@ -2724,20 +2759,35 @@ def extract_hollowed_package_candidates(
                 )
                 continue
 
+            if has_cfg_attribute(pub_tests) or has_cfg_attribute(hid_tests):
+                rejected_out.append(
+                    RejectedRlCandidate(cid, src_rel, "forbidden_cfg_in_tests")
+                )
+                continue
+
             # Assemble `scaffold_files` without duplicating `target_file`, `local_name`, or any test file
             scaffold: dict[str, str] = {
                 "moon.mod": mounted_moon_mod,
                 "moon.pkg": mounted_pkg_cfg_text,
             }
+            cfg_scaffold_hit: str | None = None
             for other_name, other_src in sorted(impl_files.items()):
                 if other_name == local_name:
                     continue
+                if has_cfg_attribute(other_src):
+                    cfg_scaffold_hit = other_name
+                    break
                 safe_name = (
                     f"_scaffold_{other_name}"
                     if other_name == target_file
                     else other_name
                 )
                 scaffold[safe_name] = other_src
+            if cfg_scaffold_hit is not None:
+                rejected_out.append(
+                    RejectedRlCandidate(cid, src_rel, "forbidden_cfg_in_scaffold", cfg_scaffold_hit)
+                )
+                continue
 
             # Compute transitive closure of internal sibling subpackages actually imported by `pkg_dir`
             needed_sibling_dirs: set[str] = set()
@@ -2789,7 +2839,11 @@ def extract_hollowed_package_candidates(
                             continue
 
                     if rel.endswith(".mbt"):
-                        scaffold[mounted_rel] = _upgrade_mbt_for_rc1(content)
+                        upgraded_sub = _upgrade_mbt_for_rc1(content)
+                        if has_cfg_attribute(upgraded_sub):
+                            cfg_scaffold_hit = mounted_rel
+                            break
+                        scaffold[mounted_rel] = upgraded_sub
                     elif rel.endswith("moon.pkg"):
                         scaffold[mounted_rel] = (
                             content.replace(f'"{orig_mod_name}/', f'"{mounted_mod_name}/')
@@ -2805,6 +2859,12 @@ def extract_hollowed_package_candidates(
                                 if (pkg_dir and orig_mod_name)
                                 else mig_pkg
                             )
+
+            if cfg_scaffold_hit is not None:
+                rejected_out.append(
+                    RejectedRlCandidate(cid, src_rel, "forbidden_cfg_in_scaffold", cfg_scaffold_hit)
+                )
+                continue
 
             combined_tests = pub_tests.rstrip() + "\n\n" + hid_tests.lstrip()
             specs_out.append(
@@ -2858,6 +2918,21 @@ def run_two_sided_oracle_probes(
         for k, v in (scaffold_files or {}).items()
         if k != DEFAULT_TARGET_FILE and not _is_test_mbt_path(k)
     }
+
+    if (
+        has_cfg_attribute(reference_solution)
+        or has_cfg_attribute(public_tests)
+        or has_cfg_attribute(hidden_tests)
+        or any(
+            rel.lower().endswith(".mbt") and has_cfg_attribute(body)
+            for rel, body in clean_scaffold.items()
+        )
+    ):
+        return TwoSidedProbeReport(
+            passed=False,
+            rejection_reason="forbidden_cfg_attribute",
+            expected_test_count=expected_test_count or 0,
+        )
 
     if expected_test_count is not None and expected_test_count < 2:
         return TwoSidedProbeReport(

@@ -40,3 +40,34 @@ test "catches test injection, stdout spoofing, extern, abort, and shadowed asser
   assert_eq(rep.has_test_block, true)
   assert_eq(rep.has_double_option_antipattern, true)
 }
+
+///|
+test "rejects all #cfg conditional compilation variants" {
+  let cfg_variants : Array[String] = [
+    "#cfg(target=\"native\")\npub fn native_only() -> Int { 1 }\n",
+    "#cfg(target=\"js\")\npub fn js_only() -> Int { 2 }\n",
+    "#cfg(target=\"wasm-gc\")\npub fn wasm_gc_only() -> Int { 3 }\n",
+    "#cfg(platform=\"windows\")\npub fn win_only() -> Int { 4 }\n",
+    "#cfg(not(any(target=\"wasm\", target=\"wasm-gc\")))\npub fn skip_wasm() -> Int { 5 }\n",
+  ]
+  for src in cfg_variants {
+    let rep = @anticheat.scan_candidate(filename="impl.mbt", source=src)
+    assert_eq(rep.passed, false)
+    assert_eq(rep.has_suppressed_attrs, true)
+    assert_eq(rep.violations.contains("forbidden_compiler_attribute"), true)
+  }
+}
+
+///|
+test "does not falsely reject #cfg in docstrings, strings, or benign #alias(load_cfg)" {
+  let clean_src =
+    #|/// Mentioning #cfg(target="native") inside a doc comment is harmless.
+    #|#alias(load_cfg)
+    #|pub fn describe_cfg() -> String {
+    #|  "#cfg(target=\"js\")"
+    #|}
+  let rep = @anticheat.scan_candidate(filename="impl.mbt", source=clean_src)
+  assert_eq(rep.passed, true)
+  assert_eq(rep.has_suppressed_attrs, false)
+  assert_eq(rep.violations.length(), 0)
+}
