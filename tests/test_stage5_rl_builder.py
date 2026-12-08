@@ -1744,3 +1744,169 @@ def test_pr5_rl_decontamination_blind_spots_closed_in_audit_and_proxy_eval() -> 
     ):
         assert sentinel in joined, f"Missing {sentinel} in post-train decontam texts"
 
+
+def test_pr75_grok_followups_multiline_private_let_split_rejection_and_hidden_deny_warn(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import mbcorpus.builders.rl_builder as rlb
+    from mbcorpus.toolchain.snippet_pool import SnippetEvalResult
+
+    # 1. Multiline private `let` declarations (array literal, compound continuation expr, and
+    #    raw `#|` string) must be stripped completely with zero dangling tail lines!
+    multiline_src = (
+        "///|\n"
+        "let lookup_table : Array[Int] = [\n"
+        "  10,\n"
+        "  20,\n"
+        "  30,\n"
+        "]\n\n"
+        "let compound_bias : Int =\n"
+        "  100 +\n"
+        "  200\n\n"
+        "let keep_for_sibling : Array[Int] = [\n"
+        "  7,\n"
+        "  8,\n"
+        "]\n\n"
+        "///|\n"
+        "/// Compute weighted value.\n"
+        "pub fn compute_a(i : Int) -> Int {\n"
+        "  lookup_table[i] + compound_bias\n"
+        "}\n\n"
+        "///|\n"
+        "/// Sibling using `keep_for_sibling`.\n"
+        "pub fn compute_b(i : Int) -> Int {\n"
+        "  keep_for_sibling[i]\n"
+        "}\n"
+    )
+    stub_all, _ = synthesize_hollowed_stub(multiline_src, bridge=None)
+    assert "lookup_table" not in stub_all
+    assert "compound_bias" not in stub_all
+    assert "let keep_for_sibling" not in stub_all
+    assert "7," not in stub_all
+    assert "10," not in stub_all
+    assert "200" not in stub_all
+    assert "]" not in stub_all
+    assert "pub fn compute_a" in stub_all
+
+    zero_single = synthesize_constant_stub(
+        multiline_src,
+        variant="zero",
+        bridge=None,
+        target_fn_name="compute_a",
+    )
+    assert zero_single is not None
+    assert "lookup_table" not in zero_single
+    assert "compound_bias" not in zero_single
+    assert "10," not in zero_single
+    assert "200" not in zero_single
+    # Sibling's multiline private let must be preserved intact
+    assert "let keep_for_sibling : Array[Int] = [" in zero_single
+    assert "  7," in zero_single
+    assert "pub fn compute_b" in zero_single
+
+    # 2. When `_split_file_for_single_pub_fn` returns `None`, `extract_hollowed_package_candidates`
+    #    must record an explicit `RejectedRlCandidate(..., "single_fn_split_failed")` instead of skipping silently.
+    orig_split = rlb._split_file_for_single_pub_fn
+
+    def _fail_on_b(ref_src: str, target_fn_name: str, **kwargs: object) -> tuple[str, str] | None:
+        if target_fn_name == "compute_b":
+            return None
+        return orig_split(ref_src, target_fn_name, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(rlb, "_split_file_for_single_pub_fn", _fail_on_b)
+    routing = _make_routed_record(candidate_id="cand_split_obs", module_or_repo="acme/splitobs")
+    files = {
+        "moon.mod": 'name = "acme/splitobs"\nversion = "0.1.0"\n',
+        "moon.pkg": "",
+        "ops.mbt": multiline_src,
+        "ops_test.mbt": (
+            '///|\ntest "a1" {\n  assert_eq(@splitobs.compute_a(0), 310)\n}\n\n'
+            '///|\ntest "a2" {\n  assert_eq(@splitobs.compute_a(1), 320)\n}\n\n'
+            '///|\ntest "b1" {\n  assert_eq(@splitobs.compute_b(0), 7)\n}\n\n'
+            '///|\ntest "b2" {\n  assert_eq(@splitobs.compute_b(1), 8)\n}\n'
+        ),
+    }
+    specs, rejected = extract_hollowed_package_candidates(routing, files, bridge=None)
+    assert any(sp.target_fn_name == "compute_a" for sp in specs)
+    assert any(
+        r.source_rel_path == "ops.mbt::compute_b" and r.reason == "single_fn_split_failed"
+        for r in rejected
+    ), f"Expected explicit single_fn_split_failed rejection, got: {rejected}"
+
+    # 3. Independent `hidden_tests` N2 and N3 paths mirror `combined_tests` unused-private
+    #    `--deny-warn` detection (`private_helper_unused_warn_conflict`), never silently falling back.
+    unused_priv_stderr = (
+        "Error: [0001]\n"
+        "   ╭─[ /tmp/worker/helpers.mbt:1:4 ]\n"
+        "   │\n"
+        " 1 │ fn dead_helper(x : Int) -> Int { x }\n"
+        "   │    ─────┬─────\n"
+        "   │         ╰─────── Error Warning (unused_value): Unused function 'dead_helper'\n"
+    )
+
+    for fail_suffix in (":n2_hid_zero", ":n3_hid_sec"):
+        called_lax: list[str] = []
+
+        class _SymHiddenDenyWarnPool:
+            bridge = None
+
+            def verify_submission(self, **kwargs: object) -> SnippetEvalResult:
+                tid = str(kwargs.get("task_id") or "")
+                deny_warn = bool(kwargs.get("deny_warn", True))
+                if not deny_warn and (tid.endswith(":n2_hid_zero_lax") or tid.endswith(":n3_hid_sec_lax")):
+                    called_lax.append(tid)
+                if tid.endswith(":pos"):
+                    return SnippetEvalResult(
+                        compile_passed=True,
+                        tests_passed=True,
+                        anticheat_passed=True,
+                        timed_out=False,
+                        output_truncated=False,
+                        returncode=0,
+                        expected_test_count=2,
+                        executed_outline_count=2,
+                        reward=1.0,
+                    )
+                if tid.endswith(fail_suffix):
+                    return SnippetEvalResult(
+                        compile_passed=False,
+                        tests_passed=False,
+                        anticheat_passed=True,
+                        timed_out=False,
+                        output_truncated=False,
+                        returncode=1,
+                        expected_test_count=1,
+                        executed_outline_count=0,
+                        reward=0.0,
+                        stderr=unused_priv_stderr,
+                    )
+                return SnippetEvalResult(
+                    compile_passed=True,
+                    tests_passed=False,
+                    anticheat_passed=True,
+                    timed_out=False,
+                    output_truncated=False,
+                    returncode=1,
+                    expected_test_count=2,
+                    executed_outline_count=2,
+                    reward=0.0,
+                )
+
+        rep = run_two_sided_oracle_probes(
+            _SymHiddenDenyWarnPool(),  # type: ignore[arg-type]
+            task_id=f"sym_hidden_{fail_suffix}",
+            reference_solution="/// Double.\npub fn dbl(x : Int) -> Int {\n  x * 2\n}\n",
+            public_tests='///|\ntest "p" {\n  assert_eq(@demo.dbl(2), 4)\n}\n',
+            hidden_tests='///|\ntest "h" {\n  assert_eq(@demo.dbl(5), 10)\n}\n',
+            scaffold_files={
+                "moon.mod": 'name = "acme/demo"\nversion = "0.1.0"\n',
+                "moon.pkg": "",
+                "helpers.mbt": "fn dead_helper(x : Int) -> Int { x }\n",
+            },
+            bridge=None,
+            target_fn_name="dbl",
+        )
+        assert rep.passed is False
+        assert rep.rejection_reason == "private_helper_unused_warn_conflict"
+        assert called_lax == [], f"Hidden probe must not fall back to lax mode on unused private warning: {called_lax}"
+
