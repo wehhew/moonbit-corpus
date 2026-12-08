@@ -1211,3 +1211,48 @@ def test_grok_review_regressions_receiver_generics_manifest_and_legacy_try_q(tmp
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     assert manifest["stage"] == "sft"
     assert manifest["total_records"] == len(built)
+    assert "sft_hygiene_stats" in manifest
+
+
+def test_build_compiler_repair_pairs_excludes_test_files_and_supports_multiturn_verify() -> None:
+    mock_pool: Any = _MockOfflinePool()
+    routed = _make_routed_record()
+
+    # `_is_test_or_deprecated_path` guard MUST block `*_test.mbt` / `*_wbtest.mbt` from `files`
+    test_only_recs = build_compiler_repair_pairs(
+        routed,
+        {
+            "math_test.mbt": 'test "t" {\n  assert_eq(1 + 1, 2)\n}\n',
+            "math_wbtest.mbt": 'test "wb" {\n  assert_eq(2 + 2, 4)\n}\n',
+        },
+        pool=mock_pool,
+        bridge=None,
+    )
+    assert test_only_recs == []
+
+    # 5-turn `compiler_repair` with broken Turn-1 assistant (`=> Int`) and clean final Turn-3
+    # assistant MUST pass `verify_sft_records` because only `messages[-1]` is compiled.
+    five_turn = {
+        "id": "sft_mt_offline_01",
+        "repo_cluster_id": "cluster_aabbccddeeff",
+        "assigned_stage": "sft",
+        "source_repo": "acme/mathkit",
+        "source_version_or_sha": "0.2.1",
+        "spdx_license": "Apache-2.0",
+        "moonc_version": "v1.0.0-rc1+3c0520448",
+        "quality_tier": "tier1_verified",
+        "sha256": "c" * 64,
+        "messages": [
+            {"role": "system", "content": "sys"},
+            {"role": "user", "content": "### Target Signature\n```moonbit\npub fn inc(x : Int) -> Int\n```"},
+            {"role": "assistant", "content": "```moonbit\npub fn inc(x : Int) => Int {\n  x + 1\n}\n```"},
+            {"role": "user", "content": "ERROR [E3002] impl.mbt:1:20: expected ->"},
+            {"role": "assistant", "content": "```moonbit\npub fn inc(x : Int) -> Int {\n  x + 1\n}\n```"},
+        ],
+        "task_type": "compiler_repair",
+        "compile_verified": True,
+        "test_verified": False,
+    }
+    summary = verify_sft_records([five_turn], mock_pool)
+    assert summary["verified_records"] == 1
+    assert summary["task_type_counts"]["compiler_repair"] == 1

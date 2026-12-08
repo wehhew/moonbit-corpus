@@ -230,4 +230,7 @@ class MbtCoreBridge:
         resp = self.execute_batch([{"id": "0", "op": "mutate_error", "content": content, "seed": seed}])[0]
         if not resp.get("ok"):
             raise RuntimeError(f"mbt_core mutate_error error: {resp.get('error')}")
-        return resp["result"]
+        res = resp["result"]
+        if isinstance(res, list) and len(res) == 1 and isinstance(res[0], dict):
+            return res[0]
+        return res if isinstance(res, dict) else None
