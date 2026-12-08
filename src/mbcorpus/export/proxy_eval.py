@@ -2076,10 +2076,20 @@ class HfPeftTrlProxyRunner:
         tokenizer: Any,
         messages: Sequence[Mapping[str, str]],
         max_seq_length: int,
-    ) -> dict[str, list[int]]:
-        """Tokenize multi-turn SFT messages while masking system/user prompt tokens with `-100`."""
+    ) -> dict[str, list[int]] | None:
+        """Tokenize single- or multi-turn SFT messages while masking prompt tokens with `-100`.
+
+        For multi-turn SFT samples (`len(messages) >= 5` or `>= 2` assistant turns), returns
+        `None` whenever the total token length exceeds `max_seq_length` so the caller filters
+        out the whole sample rather than mid-truncating away `system + user[0]` or `user[-1]`
+        compiler diagnostics.
+        """
         prefix_msgs = list(messages[:-1])
         assistant_content = messages[-1]["content"]
+        is_multiturn = (
+            len(messages) >= 5
+            or sum(1 for m in messages if str(m.get("role") or "") == "assistant") >= 2
+        )
 
         if getattr(tokenizer, "chat_template", None):
             prefix_text = tokenizer.apply_chat_template(
@@ -2114,6 +2124,8 @@ class HfPeftTrlProxyRunner:
             raise ValueError(f"max_seq_length must be >= 2, got {max_seq_length}")
 
         if len(prompt_ids) + len(target_ids) > max_seq_length:
+            if is_multiturn:
+                return None
             if len(target_ids) >= max_seq_length:
                 prompt_ids = prompt_ids[-1:] if prompt_ids else []
                 target_ids = target_ids[: max_seq_length - len(prompt_ids)]
@@ -2131,6 +2143,41 @@ class HfPeftTrlProxyRunner:
             "attention_mask": [1] * len(input_ids),
             "labels": labels,
         }
+
+    @classmethod
+    def _encode_sft_dataset_masked_chat(
+        cls,
+        tokenizer: Any,
+        sft_examples: Sequence[Mapping[str, Any]],
+        max_seq_length: int,
+    ) -> tuple[list[dict[str, list[int]]], int]:
+        """Encode SFT examples while filtering out any over-length multi-turn trajectories."""
+        encoded_rows: list[dict[str, list[int]]] = []
+        skipped_over_length = 0
+        for ex in sft_examples:
+            enc = cls._encode_sft_masked_chat(tokenizer, ex["messages"], max_seq_length)
+            if enc is None:
+                skipped_over_length += 1
+                continue
+            encoded_rows.append(enc)
+        return encoded_rows, skipped_over_length
+
+    @staticmethod
+    def _collect_post_train_decontam_texts(
+        cpt_rows: Sequence[Mapping[str, Any]],
+        sft_examples: Sequence[Mapping[str, Any]],
+        rl_train_rows: Sequence[Mapping[str, Any]],
+    ) -> list[str]:
+        """Collect all training texts across CPT, ALL SFT `user + assistant` turns, and RL train."""
+        texts: list[str] = [str(r["text"]) for r in cpt_rows if r.get("text")]
+        for ex in sft_examples:
+            for msg in ex.get("messages") or ():
+                if isinstance(msg, Mapping) and msg.get("role") in ("user", "assistant") and msg.get("content"):
+                    texts.append(str(msg["content"]))
+        for r in rl_train_rows:
+            if r.get("reference_solution"):
+                texts.append(str(r["reference_solution"]))
+        return texts
 
     @staticmethod
     def _resolve_cuda_amp_and_dtype(
@@ -2764,12 +2811,19 @@ class HfPeftTrlProxyRunner:
                         )
                     else:
                         model_holder["model"] = _prepare_trainable_peft(model_holder["model"])
-                    sft_encoded = [
-                        self._encode_sft_masked_chat(
-                            tokenizer, ex["messages"], self.config.max_seq_length
+                    sft_encoded, sft_skipped_over_len = self._encode_sft_dataset_masked_chat(
+                        tokenizer, sft_examples, self.config.max_seq_length
+                    )
+                    if sft_skipped_over_len:
+                        print(
+                            f"[proxy_eval] Filtered {sft_skipped_over_len} over-length multi-turn "
+                            f"SFT sample(s) exceeding max_seq_length={self.config.max_seq_length}.",
+                            file=sys.stderr,
                         )
-                        for ex in sft_examples
-                    ]
+                    if not sft_encoded:
+                        raise ValueError(
+                            f"All SFT examples were filtered out by max_seq_length={self.config.max_seq_length}"
+                        )
                     sft_ds = datasets_mod.Dataset.from_list(sft_encoded)
                     sft_args_kwargs: dict[str, Any] = {
                         "output_dir": str(sft_ckpt_dir),
@@ -3097,14 +3151,9 @@ class HfPeftTrlProxyRunner:
 
             all_training_texts: list[str] = []
             if not self.config.skip_post_train_decontam:
-                all_training_texts = [str(r["text"]) for r in splits.cpt_rows]
-                for ex in sft_examples:
-                    for msg in ex["messages"]:
-                        if msg.get("role") == "assistant" and msg.get("content"):
-                            all_training_texts.append(str(msg["content"]))
-                for r in splits.rl_train_rows:
-                    if r.get("reference_solution"):
-                        all_training_texts.append(str(r["reference_solution"]))
+                all_training_texts = self._collect_post_train_decontam_texts(
+                    splits.cpt_rows, sft_examples, splits.rl_train_rows
+                )
 
             verdict = evaluate_ablation_progression(
                 stage_metrics,
