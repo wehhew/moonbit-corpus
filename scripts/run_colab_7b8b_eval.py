@@ -40,7 +40,7 @@ from mbcorpus.export.proxy_eval import (  # noqa: E402
     render_baseline_summary_markdown,
     render_multi_model_comparison_markdown,
 )
-from mbcorpus.io_utils import write_text_lf_nobom  # noqa: E402
+from mbcorpus.io_utils import read_jsonl, write_text_lf_nobom  # noqa: E402
 from mbcorpus.mbt_bridge import MbtCoreBridge, find_moon_binaries  # noqa: E402
 
 DEFAULT_MODELS: tuple[str, ...] = (
@@ -148,6 +148,20 @@ def _mirror_to_drive(src_dir: Path, drive_dir: Path | None) -> None:
     shutil.copytree(src_dir, dst, dirs_exist_ok=True)
 
 
+def _load_replay_texts(replay_jsonl: str | None) -> list[str]:
+    if not replay_jsonl:
+        return []
+    rows = read_jsonl(Path(replay_jsonl).resolve())
+    texts: list[str] = []
+    for row in rows:
+        for key in ("text", "code", "content"):
+            val = row.get(key)
+            if isinstance(val, str) and val.strip():
+                texts.append(val)
+                break
+    return texts
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="run_colab_7b8b_eval.py",
@@ -193,7 +207,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--max-eval-tasks", type=int, default=None, help="Override holdout task count (default: 12 for smoke, all 736 for baseline/full)")
     parser.add_argument("--max-seq-length", type=int, default=4096, help="Sequence length for CPT packing, SFT, and vLLM eval")
     parser.add_argument("--max-new-tokens", type=int, default=512, help="Max generated tokens for holdout eval")
-    parser.add_argument("--grpo-max-completion-length", type=int, default=1024, help="Max completion tokens for GRPO RLVR on >=20GB GPUs (clamped to 384 on <20GB GPUs)")
+    parser.add_argument("--grpo-max-completion-length", type=int, default=1024, help="Max completion tokens for GRPO RLVR")
     parser.add_argument("--lora-r", type=int, default=32, help="LoRA rank r for 7B/8B training")
     parser.add_argument("--lora-alpha", type=int, default=64, help="LoRA alpha for 7B/8B training")
     parser.add_argument("--learning-rate", type=float, default=1e-4, help="CPT LoRA learning rate (SFT uses 0.5x)")
@@ -204,13 +218,28 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--sft-max-steps", type=int, default=400, help="SFT optimization steps (full mode)")
     parser.add_argument("--rlvr-max-steps", type=int, default=80, help="GRPO optimization steps (full mode)")
     parser.add_argument("--grpo-num-generations", type=int, default=4, help="GRPO group size G")
+    parser.add_argument("--grpo-load-in-4bit", action="store_true", help="Enable BF16 SFT -> 4-bit NF4 QLoRA GRPO -> BF16 eval handoff (incompatible with --use-vllm-grpo)")
+    parser.add_argument("--grpo-optim", default=None, help="Optional GRPO optimizer (e.g. paged_adamw_8bit; auto-selected when --grpo-load-in-4bit is enabled)")
+    parser.add_argument("--grpo-grad-accum", type=int, default=None, help="Explicit GRPO gradient_accumulation_steps")
     parser.add_argument("--fim-rate", type=float, default=0.50, help="CPT FIM probability (auto-disabled if tokenizer lacks native FIM tokens)")
+    parser.add_argument("--replay-jsonl", default=None, help="Optional JSONL file of general-code replay documents (each with 'text', 'code', or 'content')")
+    parser.add_argument("--replay-ratio", type=float, default=0.20, help="Target replay mixture fraction in [0.0, 1.0) during CPT")
+    parser.add_argument("--skip-cpt", action="store_true", help="Skip Stage 2 CPT cleanly for SFT-only ablation")
+    parser.add_argument("--baseline-use-chat-template", action="store_true", help="Evaluate baseline with chat template and chat-aligned val_ppl")
+    parser.add_argument("--merge-cpt-before-sft", action="store_true", help="Merge CPT LoRA into BF16 base before SFT")
     parser.add_argument("--eval-batch-size", type=int, default=16, help="HF fallback eval batch size")
+    parser.add_argument("--eval-num-samples", type=int, default=1, help="Number of completions per holdout task (pass@1 / pass@n)")
+    parser.add_argument("--eval-temperature", type=float, default=0.0, help="Sampling temperature for holdout evaluation (0.0 for greedy)")
     parser.add_argument("--vllm-gpu-memory-utilization", type=float, default=0.80, help="GPU memory fraction for vLLM eval worker")
     parser.add_argument("--vllm-enforce-eager", action="store_true", help="Pass --enforce-eager to vLLM eval worker")
     parser.add_argument("--no-vllm-eval", action="store_true", help="Disable vLLM eval worker and force HF batched generate")
     parser.add_argument("--use-vllm-grpo", action="store_true", help="Enable TRL GRPOConfig(use_vllm=True)")
     parser.add_argument("--load-in-4bit", action="store_true", help="Enable 4-bit NF4 QLoRA loading (recommended for 12B on 40GB A100)")
+    parser.add_argument("--save-steps", type=int, default=0, help="Default step checkpoint interval across stages (0 = disable)")
+    parser.add_argument("--cpt-save-steps", type=int, default=None, help="Optional CPT step checkpoint interval override (e.g. 100)")
+    parser.add_argument("--sft-save-steps", type=int, default=None, help="Optional SFT step checkpoint interval override (e.g. 50)")
+    parser.add_argument("--rlvr-save-steps", type=int, default=None, help="Optional GRPO RLVR step checkpoint interval override (e.g. 20)")
+    parser.add_argument("--save-total-limit", type=int, default=2, help="Maximum retained step checkpoints per stage")
     parser.add_argument("--sandbox-pool-size", type=int, default=0, help="Parallel Wasm sandbox workers (0 = auto up to 8)")
     parser.add_argument("--skip-post-train-decontam", action="store_true", help="Skip post-train full corpus decontam rescan (use only for quick debug runs)")
     parser.add_argument("--no-resume", action="store_true", help="Ignore cached stage metrics/checkpoints")
@@ -260,6 +289,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 max_new_tokens=args.max_new_tokens,
                 max_eval_tasks=effective_eval_tasks,
                 eval_batch_size=args.eval_batch_size,
+                eval_num_samples=args.eval_num_samples,
+                eval_temperature=args.eval_temperature,
+                baseline_use_chat_template=bool(args.baseline_use_chat_template),
                 use_vllm_eval=not bool(args.no_vllm_eval),
                 vllm_gpu_memory_utilization=args.vllm_gpu_memory_utilization,
                 vllm_enforce_eager=bool(args.vllm_enforce_eager),
@@ -319,7 +351,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         print("\n" + md_text, flush=True)
         return 0
 
-    # Full 4-stage ablation across models
+    # Full ablation across models
+    replay_texts = _load_replay_texts(args.replay_jsonl)
     verdicts: dict[str, ProxyAblationVerdict] = {}
     timings_full: dict[str, float] = {}
     for model_id in models_to_run:
@@ -340,26 +373,41 @@ def main(argv: Sequence[str] | None = None) -> int:
             max_new_tokens=args.max_new_tokens,
             grpo_max_completion_length=args.grpo_max_completion_length,
             fim_rate=args.fim_rate,
+            replay_ratio=args.replay_ratio,
             grpo_num_generations=args.grpo_num_generations,
+            grpo_load_in_4bit=bool(args.grpo_load_in_4bit),
+            grpo_optim=args.grpo_optim,
+            grpo_grad_accum=args.grpo_grad_accum,
+            skip_cpt=bool(args.skip_cpt),
+            baseline_use_chat_template=bool(args.baseline_use_chat_template),
+            merge_cpt_before_sft=bool(args.merge_cpt_before_sft),
             gradient_checkpointing=True,
             load_in_4bit=bool(args.load_in_4bit),
             max_eval_tasks=effective_eval_tasks,
             eval_batch_size=args.eval_batch_size,
+            eval_num_samples=args.eval_num_samples,
+            eval_temperature=args.eval_temperature,
             use_vllm_eval=not bool(args.no_vllm_eval),
             vllm_gpu_memory_utilization=args.vllm_gpu_memory_utilization,
             vllm_enforce_eager=bool(args.vllm_enforce_eager),
             use_vllm_grpo=bool(args.use_vllm_grpo),
+            save_steps=args.save_steps,
+            cpt_save_steps=args.cpt_save_steps,
+            sft_save_steps=args.sft_save_steps,
+            rlvr_save_steps=args.rlvr_save_steps,
+            save_total_limit=args.save_total_limit,
             resume=not bool(args.no_resume),
             skip_post_train_decontam=bool(args.skip_post_train_decontam),
             sandbox_pool_size=args.sandbox_pool_size,
             seed=args.seed,
         )
-        print(f"\n>>> [FULL] Running 4-stage ablation for {model_id} ...", flush=True)
+        print(f"\n>>> [FULL] Running ablation for {model_id} ...", flush=True)
         runner = HfPeftTrlProxyRunner(config=cfg)
         verdict = runner.run(
             staging_dir=staging_path,
             output_dir=model_out,
             holdout_config_path=Path(args.holdout_config),
+            replay_texts=replay_texts,
         )
         elapsed = round(time.monotonic() - m_start, 2)
         timings_full[model_id] = elapsed

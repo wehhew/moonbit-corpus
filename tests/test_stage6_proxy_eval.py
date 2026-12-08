@@ -1113,6 +1113,188 @@ def test_colab_t4_sm75_emulated_bf16_merged_inference_and_rl_prompt_bounding() -
     assert "### Public Black-Box Tests\ntest { assert_eq(compute_optics(1.0), 1.0) }" in user_bounded
 
 
+def test_pr6_val_ppl_chat_template_quantized_guard_exact_token_truncation_and_5way_stages() -> None:
+    """Verify PR 6 unit invariants:
+      1. `prepare_rl_val_perplexity_pairs` default raw format stays backward-compatible, while
+         `use_chat_template=True` formats prompts with `apply_chat_template` and wraps
+         `reference_solution` in a ```` ```moonbit ```` fence, bounding oversized scaffolds BEFORE
+         chat template wrapping so trailing assistant markers remain intact.
+      2. `_inference_mode_with_merged_adapter` skips `merge_adapter()`/`unmerge_adapter()` on
+         4-bit/8-bit quantized models while still toggling `eval()`, `use_cache`, and grad ckpt.
+      3. `_bound_rl_prompt_scaffold_preview` enforces exact tokenizer budgets on both
+         `### Workspace Interface Summary` and `### Workspace Scaffold Files` (str, chat-rendered
+         str with trailing assistant tag, and `list[dict]`).
+      4. 5-way ablation stage labels (`baseline`, `sft_only`, `plus_cpt`, `plus_sft` / `cpt_plus_sft`,
+         `plus_rlvr`) validate cleanly in `evaluate_ablation_progression`.
+    """
+    import re
+
+    class _ExactTok:
+        chat_template = "chatml"
+
+        def __init__(self) -> None:
+            self._s2i: dict[str, int] = {}
+            self._i2s: dict[int, str] = {}
+
+        def apply_chat_template(
+            self,
+            msgs: list[dict[str, Any]],
+            *,
+            tokenize: bool = False,
+            add_generation_prompt: bool = False,
+        ) -> str:
+            _ = tokenize
+            parts = [f"<|im_start|>{m['role']}\n{m['content']}<|im_end|>" for m in msgs]
+            if add_generation_prompt:
+                parts.append("<|im_start|>assistant\n")
+            return "\n".join(parts)
+
+        def encode(self, text: str, *, add_special_tokens: bool = False) -> list[int]:
+            _ = add_special_tokens
+            ids: list[int] = []
+            for piece in re.findall(r"\S+|\s+", text):
+                tid = self._s2i.get(piece)
+                if tid is None:
+                    tid = len(self._s2i) + 1
+                    self._s2i[piece] = tid
+                    self._i2s[tid] = piece
+                ids.append(tid)
+            return ids
+
+        def decode(self, ids: list[int], *, skip_special_tokens: bool = False) -> str:
+            _ = skip_special_tokens
+            return "".join(self._i2s.get(int(i), "") for i in ids)
+
+    tok = _ExactTok()
+    huge_summary = " ".join(f"sym_{i}" for i in range(400))
+    rl_rows = [
+        {
+            "id": "rlv_chat_0",
+            "assigned_stage": "rl",
+            "rl_subsplit": "rl_val",
+            "prompt": [
+                {"role": "system", "content": "You are a MoonBit 1.0 engineer."},
+                {
+                    "role": "user",
+                    "content": (
+                        "Implement the function.\n\n"
+                        f"### Workspace Interface Summary\n{huge_summary}\n"
+                        "### Target Interface\npub fn fib(n : Int) -> Int\n\n"
+                        "### Public Black-Box Tests\ntest { assert_eq(fib(5), 5) }\n"
+                    ),
+                },
+            ],
+            "reference_solution": "pub fn fib(n : Int) -> Int {\n  if n <= 1 { n } else { fib(n - 1) + fib(n - 2) }\n}\n",
+        }
+    ]
+
+    raw_pairs = prepare_rl_val_perplexity_pairs(rl_rows)
+    assert "### Assistant:\n" in raw_pairs[0][0]
+    assert not raw_pairs[0][1].startswith("```moonbit")
+
+    chat_pairs = prepare_rl_val_perplexity_pairs(
+        rl_rows,
+        tokenizer=tok,
+        use_chat_template=True,
+        max_prompt_tokens=140,
+    )
+    chat_prompt, chat_target = chat_pairs[0]
+    assert chat_prompt.endswith("<|im_end|>\n<|im_start|>assistant\n")
+    assert "pub fn fib(n : Int) -> Int" in chat_prompt
+    assert chat_target.startswith("```moonbit\npub fn fib")
+    assert chat_target.endswith("\n```\n")
+
+    # 2. Quantized model guard skips merge_adapter / unmerge_adapter
+    class _QuantPeft:
+        def __init__(self, *, flag_4bit: bool = True, quant_cfg: Any = None) -> None:
+            self.is_loaded_in_4bit = flag_4bit
+            self.training = True
+            self.is_gradient_checkpointing = True
+            self.config = types.SimpleNamespace(use_cache=False, quantization_config=quant_cfg)
+            self.base_model = types.SimpleNamespace(
+                merged=False,
+                config=types.SimpleNamespace(use_cache=False, quantization_config=quant_cfg),
+            )
+            self.events: list[str] = []
+
+        def gradient_checkpointing_disable(self) -> None:
+            self.is_gradient_checkpointing = False
+            self.events.append("gc_disable")
+
+        def gradient_checkpointing_enable(self) -> None:
+            self.is_gradient_checkpointing = True
+            self.events.append("gc_enable")
+
+        def eval(self) -> None:
+            self.training = False
+            self.events.append("eval")
+
+        def train(self) -> None:
+            self.training = True
+            self.events.append("train")
+
+        def merge_adapter(self) -> None:
+            raise AssertionError("merge_adapter must NEVER be called on 4-bit quantized models")
+
+        def unmerge_adapter(self) -> None:
+            raise AssertionError("unmerge_adapter must NEVER be called on 4-bit quantized models")
+
+    for qm in (_QuantPeft(flag_4bit=True, quant_cfg=None), _QuantPeft(flag_4bit=False, quant_cfg=object())):
+        with HfPeftTrlProxyRunner._inference_mode_with_merged_adapter(qm):
+            assert qm.training is False
+            assert qm.is_gradient_checkpointing is False
+            assert qm.config.use_cache is True
+        assert qm.training is True
+        assert qm.is_gradient_checkpointing is True
+        assert qm.config.use_cache is False
+        assert qm.events == ["gc_disable", "eval", "gc_enable", "train"]
+
+    # 3. Exact tokenizer truncation on str (with trailing chat suffix) and list[dict]
+    rendered_huge = (
+        "<|im_start|>user\nImplement.\n\n"
+        f"### Workspace Scaffold Files\n{huge_summary}\n"
+        "### Target Interface\npub fn keep_me(x : Int) -> Int\n\n"
+        f"### Public Black-Box Tests\n{huge_summary}"
+        "<|im_end|>\n<|im_start|>assistant\n"
+    )
+    trimmed_rendered = HfPeftTrlProxyRunner._bound_rl_prompt_scaffold_preview(
+        rendered_huge,
+        max_prompt_chars=99999,
+        tokenizer=tok,
+        max_prompt_tokens=160,
+    )
+    assert isinstance(trimmed_rendered, str)
+    assert len(tok.encode(trimmed_rendered)) <= 160
+    assert trimmed_rendered.endswith("<|im_end|>\n<|im_start|>assistant\n")
+    assert "pub fn keep_me(x : Int) -> Int" in trimmed_rendered
+
+    trimmed_conv = HfPeftTrlProxyRunner._bound_rl_prompt_scaffold_preview(
+        rl_rows[0]["prompt"],
+        max_prompt_chars=99999,
+        tokenizer=tok,
+        max_prompt_tokens=140,
+    )
+    assert len(tok.encode(trimmed_conv[1]["content"])) <= 140
+    assert "pub fn fib(n : Int) -> Int" in trimmed_conv[1]["content"]
+
+    # 4. 5-way ablation stages (`sft_only` and `cpt_plus_sft` alongside legacy `plus_sft`)
+    st_base = StageProxyMetrics("baseline", "m/base", 4.0, 0.10, 0.08, 0.05)
+    st_cpt = StageProxyMetrics("plus_cpt", "m/cpt", 2.5, 0.30, 0.25, 0.12)
+    st_sft_only = StageProxyMetrics("sft_only", "m/sft_only", 2.4, 0.55, 0.50, 0.30)
+    st_cpt_sft = StageProxyMetrics("cpt_plus_sft", "m/cpt_sft", 2.1, 0.65, 0.60, 0.42)
+    st_rlvr = StageProxyMetrics("plus_rlvr", "m/rlvr", 2.1, 0.68, 0.63, 0.48, rl_train_reward_mean=0.6)
+
+    v_sft_only = evaluate_ablation_progression([st_base, st_sft_only])
+    assert v_sft_only.passed is True
+    assert v_sft_only.final_stage == "sft_only"
+
+    v_5way = evaluate_ablation_progression([st_base, st_cpt, st_cpt_sft, st_rlvr])
+    assert v_5way.passed is True
+    assert [s.stage for s in v_5way.stages] == ["baseline", "plus_cpt", "cpt_plus_sft", "plus_rlvr"]
+    md_5way = render_proxy_ablation_markdown(v_5way)
+    assert "CPT+SFT" in md_5way
+
+
 def test_touched_stage6_files_are_utf8_without_bom_and_strict_lf() -> None:
     touched_rel_paths = (
         "src/mbcorpus/toolchain/win_job.py",

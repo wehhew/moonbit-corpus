@@ -5,13 +5,17 @@ Seed-Coder/Qwen/Gemma tokenizer handling, stage checkpoint resume, and dual-metr
 from __future__ import annotations
 
 import gc
+import importlib.util
 import json
 import math
 from pathlib import Path
 import random
+import re
+import sys
 import threading
 import time
-from types import SimpleNamespace
+import tomllib
+from types import ModuleType, SimpleNamespace
 from typing import Any, Mapping
 import weakref
 
@@ -25,6 +29,7 @@ from mbcorpus.export.proxy_eval import (
     LoadedStagingSplits,
     ProxyTrainingConfig,
     StageProxyMetrics,
+    compute_stage_paired_mcnemar_from_dir,
     evaluate_ablation_progression,
     evaluate_stage_on_holdouts,
     format_cpt_fim_example,
@@ -430,6 +435,7 @@ def test_cli_7b8b_flags_and_new_scripts_utf8_lf_hygiene() -> None:
         "src/mbcorpus/cli.py",
         "scripts/run_proxy_ablation.py",
         "scripts/vllm_eval_worker.py",
+        "src/mbcorpus/export/vllm_eval_worker.py",
         "scripts/run_colab_7b8b_eval.py",
         "tests/test_proxy_eval_7b8b.py",
     ):
@@ -1238,6 +1244,1031 @@ def test_gemma4_softcapping_val_ppl_and_text_only_lora_targets(
     lse = m + math.log(sum(math.exp(v - m) for v in capped))
     expected_ppl = math.exp(((lse - capped[1]) + (lse - capped[3])) / 2.0)
     assert math.isclose(got_ppl, expected_ppl, rel_tol=1e-9, abs_tol=1e-9)
+
+
+class _RoundTripTokenizer:
+    """Deterministic lossless whitespace-aware tokenizer for offline PR 6 tests."""
+
+    pad_token = "<pad>"
+    pad_token_id = 0
+    eos_token = "<eos>"
+    eos_token_id = 1
+    unk_token_id = None
+    chat_template = "chatml"
+    padding_side = "right"
+
+    def __init__(self) -> None:
+        self._s2i: dict[str, int] = {"<pad>": 0, "<eos>": 1}
+        self._i2s: dict[int, str] = {0: "<pad>", 1: "<eos>"}
+
+    @classmethod
+    def from_pretrained(cls, *args: Any, **kwargs: Any) -> "_RoundTripTokenizer":
+        return cls()
+
+    def convert_tokens_to_ids(self, tok: str) -> int | None:
+        return {"<|im_end|>": 2, "<|endoftext|>": 1}.get(tok)
+
+    def apply_chat_template(
+        self,
+        msgs: list[dict[str, Any]],
+        *,
+        tokenize: bool = False,
+        add_generation_prompt: bool = False,
+    ) -> str:
+        _ = tokenize
+        parts = [f"<|im_start|>{m['role']}\n{m['content']}<|im_end|>" for m in msgs]
+        if add_generation_prompt:
+            parts.append("<|im_start|>assistant\n")
+        return "\n".join(parts)
+
+    def encode(self, text: str, *, add_special_tokens: bool = False) -> list[int]:
+        _ = add_special_tokens
+        ids: list[int] = []
+        for piece in re.findall(r"\S+|\s+", text):
+            tid = self._s2i.get(piece)
+            if tid is None:
+                tid = len(self._s2i) + 10
+                self._s2i[piece] = tid
+                self._i2s[tid] = piece
+            ids.append(tid)
+        return ids
+
+    def decode(self, ids: Any, *, skip_special_tokens: bool = False) -> str:
+        _ = skip_special_tokens
+        return "".join(self._i2s.get(int(i), "") for i in ids)
+
+    def save_pretrained(self, out_dir: str) -> None:
+        Path(out_dir).mkdir(parents=True, exist_ok=True)
+        (Path(out_dir) / "tokenizer_config.json").write_text("{}\n", encoding="utf-8")
+
+
+def _build_pr6_mock_stack(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    vram_gb: int = 24,
+    events: dict[str, Any],
+) -> None:
+    """Install lightweight offline torch/transformers/peft/datasets/trl mocks for PR 6 runner tests."""
+
+    class _MockBaseModel:
+        def __init__(self, model_path: str, *, is_4bit: bool = False) -> None:
+            self.model_path = model_path
+            self.is_loaded_in_4bit = is_4bit
+            self.config = SimpleNamespace(
+                use_cache=False,
+                quantization_config=object() if is_4bit else None,
+            )
+
+        def parameters(self) -> Any:
+            return iter([SimpleNamespace(device="cpu", requires_grad=False, dtype="bf16")])
+
+        def save_pretrained(self, save_dir: str) -> None:
+            p = Path(save_dir)
+            p.mkdir(parents=True, exist_ok=True)
+            (p / "config.json").write_text(
+                json.dumps({"merged_from": self.model_path}) + "\n", encoding="utf-8"
+            )
+
+    class _MockPeftModel:
+        def __init__(
+            self,
+            base: _MockBaseModel,
+            *,
+            adapter_source: str,
+            is_trainable: bool = True,
+        ) -> None:
+            self.base_model = base
+            self.adapter_source = adapter_source
+            self.is_trainable = is_trainable
+            self.is_loaded_in_4bit = base.is_loaded_in_4bit
+            self.config = base.config
+            self.peft_config: dict[str, Any] = {"default": {}}
+
+        def parameters(self) -> Any:
+            return iter([SimpleNamespace(device="cpu", requires_grad=self.is_trainable, dtype="bf16")])
+
+        def gradient_checkpointing_enable(self, **kwargs: Any) -> None:
+            _ = kwargs
+
+        def enable_input_require_grads(self) -> None:
+            return None
+
+        def delete_adapter(self, name: str) -> None:
+            self.peft_config.pop(name, None)
+
+        def save_pretrained(self, save_dir: str) -> None:
+            p = Path(save_dir)
+            p.mkdir(parents=True, exist_ok=True)
+            (p / "adapter_config.json").write_text(
+                json.dumps({"peft_type": "LORA", "base": self.base_model.model_path}) + "\n",
+                encoding="utf-8",
+            )
+
+        def merge_and_unload(self) -> _MockBaseModel:
+            events.setdefault("merges", []).append((self.base_model.model_path, self.adapter_source))
+            return _MockBaseModel(
+                f"merged({self.base_model.model_path}+{self.adapter_source})",
+                is_4bit=False,
+            )
+
+    class _MockTA:
+        def __init__(
+            self,
+            *,
+            output_dir: str = "",
+            max_steps: int = 1,
+            save_strategy: str = "no",
+            save_steps: int = 0,
+            save_total_limit: int | None = None,
+            gradient_checkpointing_kwargs: dict[str, Any] | None = None,
+            use_liger_kernel: bool = False,
+            **kwargs: Any,
+        ) -> None:
+            self.output_dir = output_dir
+            self.max_steps = max_steps
+            self.save_strategy = save_strategy
+            self.save_steps = save_steps
+            self.save_total_limit = save_total_limit
+            self.gradient_checkpointing_kwargs = gradient_checkpointing_kwargs
+            self.use_liger_kernel = use_liger_kernel
+            self.extra = kwargs
+
+    class _MockTrainer:
+        def __init__(
+            self,
+            *,
+            model: Any,
+            args: _MockTA,
+            train_dataset: Any,
+            data_collator: Any = None,
+        ) -> None:
+            self.model = model
+            self.args = args
+            self.train_dataset = train_dataset
+            self.data_collator = data_collator
+            events.setdefault("trainer_inits", []).append(args)
+
+        def train(self, resume_from_checkpoint: str | None = None) -> None:
+            events.setdefault("trainer_trains", []).append(
+                (Path(self.args.output_dir).name, resume_from_checkpoint)
+            )
+
+    class _MockGRPOConfig:
+        def __init__(
+            self,
+            *,
+            output_dir: str = "",
+            max_steps: int = 1,
+            per_device_train_batch_size: int = 1,
+            gradient_accumulation_steps: int = 1,
+            num_generations: int = 4,
+            max_completion_length: int = 512,
+            steps_per_generation: int | None = None,
+            optim: str | None = None,
+            save_strategy: str = "no",
+            save_steps: int = 0,
+            save_total_limit: int | None = None,
+            gradient_checkpointing_kwargs: dict[str, Any] | None = None,
+            use_liger_kernel: bool = False,
+            use_vllm: bool = False,
+            **kwargs: Any,
+        ) -> None:
+            self.output_dir = output_dir
+            self.max_steps = max_steps
+            self.per_device_train_batch_size = per_device_train_batch_size
+            self.gradient_accumulation_steps = gradient_accumulation_steps
+            self.num_generations = num_generations
+            self.max_completion_length = max_completion_length
+            self.steps_per_generation = steps_per_generation
+            self.optim = optim
+            self.save_strategy = save_strategy
+            self.save_steps = save_steps
+            self.save_total_limit = save_total_limit
+            self.use_vllm = use_vllm
+            self.extra = kwargs
+
+    class _MockGRPOTrainer:
+        def __init__(
+            self,
+            *,
+            model: Any,
+            reward_funcs: Any,
+            args: _MockGRPOConfig,
+            train_dataset: Any,
+            processing_class: Any = None,
+            peft_config: Any = None,
+        ) -> None:
+            self.model = model
+            self.args = args
+            self.train_dataset = train_dataset
+            self.state = SimpleNamespace(
+                log_history=[{"reward": 0.4}, {"reward": 0.5}, {"reward": 0.6}, {"reward": 0.7}]
+            )
+            events.setdefault("grpo_inits", []).append((args, train_dataset, model))
+
+        def train(self, resume_from_checkpoint: str | None = None) -> None:
+            events.setdefault("grpo_trains", []).append(
+                (Path(self.args.output_dir).name, resume_from_checkpoint)
+            )
+
+    class _MockDataset:
+        def __init__(self, rows: list[dict[str, Any]]) -> None:
+            self.rows = rows
+
+        @classmethod
+        def from_list(cls, rows: list[dict[str, Any]]) -> "_MockDataset":
+            return cls(list(rows))
+
+        @classmethod
+        def from_dict(cls, d: dict[str, list[Any]]) -> "_MockDataset":
+            keys = list(d.keys())
+            n = len(d[keys[0]]) if keys else 0
+            return cls([{k: d[k][i] for k in keys} for i in range(n)])
+
+        def map(self, fn: Any, batched: bool = False, remove_columns: Any = None) -> "_MockDataset":
+            _ = (batched, remove_columns)
+            return self
+
+    def _mock_get_peft_model(base: _MockBaseModel, lora_cfg: Any) -> _MockPeftModel:
+        assert isinstance(base, _MockBaseModel), f"Expected clean base, got {type(base).__name__}"
+        events.setdefault("fresh_lora", []).append((base.model_path, base.is_loaded_in_4bit))
+        return _MockPeftModel(base, adapter_source="fresh_lora", is_trainable=True)
+
+    def _mock_from_pretrained(
+        base: _MockBaseModel,
+        adapter_dir: str,
+        *,
+        is_trainable: bool = False,
+    ) -> _MockPeftModel:
+        assert isinstance(base, _MockBaseModel), f"Expected clean base, got {type(base).__name__}"
+        events.setdefault("peft_loads", []).append(
+            (base.model_path, Path(adapter_dir).name, base.is_loaded_in_4bit, is_trainable)
+        )
+        return _MockPeftModel(base, adapter_source=Path(adapter_dir).name, is_trainable=is_trainable)
+
+    fake_torch = SimpleNamespace(
+        cuda=SimpleNamespace(
+            is_available=lambda: True,
+            is_bf16_supported=lambda: True,
+            get_device_capability=lambda idx=0: (8, 9),
+            get_device_properties=lambda idx=0: SimpleNamespace(
+                total_memory=vram_gb * 1024 * 1024 * 1024
+            ),
+            device_count=lambda: 1,
+            synchronize=lambda: None,
+            empty_cache=lambda: None,
+            ipc_collect=lambda: None,
+        ),
+        float32="float32",
+        float16="float16",
+        bfloat16="bfloat16",
+    )
+    fake_transformers = SimpleNamespace(
+        set_seed=lambda seed: None,
+        AutoTokenizer=_RoundTripTokenizer,
+        DataCollatorForSeq2Seq=lambda **kw: kw,
+        TrainingArguments=_MockTA,
+        Trainer=_MockTrainer,
+        trainer_utils=SimpleNamespace(),
+    )
+    fake_peft = SimpleNamespace(
+        LoraConfig=lambda **kw: SimpleNamespace(**kw),
+        get_peft_model=_mock_get_peft_model,
+        PeftModel=SimpleNamespace(from_pretrained=_mock_from_pretrained),
+    )
+    fake_datasets = SimpleNamespace(Dataset=_MockDataset)
+    fake_trl = SimpleNamespace(GRPOConfig=_MockGRPOConfig, GRPOTrainer=_MockGRPOTrainer)
+
+    monkeypatch.setattr(
+        proxy_eval_mod,
+        "_require_gpu_ml_stack",
+        lambda need_trl=False: {
+            "torch": fake_torch,
+            "datasets": fake_datasets,
+            "transformers": fake_transformers,
+            "peft": fake_peft,
+            "trl": fake_trl if need_trl else None,
+        },
+    )
+
+    def _mock_load_base(
+        self: Any,
+        transformers: Any,
+        torch: Any,
+        torch_dtype: Any,
+        dev_map: Any,
+        *,
+        model_path_override: str | None = None,
+        load_in_4bit_override: bool | None = None,
+    ) -> _MockBaseModel:
+        _ = (transformers, torch, torch_dtype, dev_map)
+        target = model_path_override or self.config.base_model
+        eff_4bit = (
+            self.config.load_in_4bit
+            if load_in_4bit_override is None
+            else bool(load_in_4bit_override)
+        )
+        events.setdefault("base_loads", []).append((target, eff_4bit))
+        return _MockBaseModel(target, is_4bit=eff_4bit)
+
+    monkeypatch.setattr(HfPeftTrlProxyRunner, "_load_base_model", _mock_load_base)
+
+
+def test_pr6_grpo_4bit_weight_handoff_low_vram_and_resume(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Verify PR 6 Plan B1:
+      1. Hard validation rejects `--grpo-load-in-4bit` + `--use-vllm-grpo` and invalid sampling/grad-accum.
+      2. BF16 SFT -> merge into `checkpoints/sft_merged` -> 4-bit NF4 + fresh GRPO LoRA ->
+         BF16 `sft_merged` + `plus_rlvr` reload for precision-aligned `val_ppl` & vLLM eval.
+      3. `low_vram_gpu` (<20 GiB) does NOT clamp explicit `grpo_max_completion_length=1024` or
+         4-bit `grpo_num_generations=4`, honors `--grpo-grad-accum`, auto-selects `paged_adamw_8bit`,
+         and raises RL prompt token cap to `min(3072, max_seq_length - max_comp) = 3072`.
+      4. Stage 4 resume reloads BF16 `sft_merged` + `plus_rlvr` without re-merging or re-training.
+    """
+    with pytest.raises(ValueError, match="grpo-load-in-4bit"):
+        ProxyTrainingConfig(grpo_load_in_4bit=True, use_vllm_grpo=True)
+    with pytest.raises(ValueError, match="eval_temperature"):
+        ProxyTrainingConfig(eval_num_samples=5, eval_temperature=0.0)
+    with pytest.raises(ValueError, match="grpo_grad_accum"):
+        ProxyTrainingConfig(grpo_grad_accum=0)
+
+    events: dict[str, Any] = {}
+    _build_pr6_mock_stack(monkeypatch, vram_gb=16, events=events)
+
+    # Create a ~3600-token RL train prompt so we verify the raised 3072 cap (not the old 2048 cap!)
+    long_scaf = " ".join(f"tok{i}" for i in range(1800))  # ~3600 whitespace+word pieces
+    rl_prompt_text = (
+        "Implement MoonBit 1.0 module.\n\n"
+        f"### Workspace Interface Summary\n{long_scaf}\n"
+        "### Target Interface\npub fn solve(x : Int) -> Int\n\n"
+        "### Public Black-Box Tests\ntest { assert_eq(solve(1), 2) }\n"
+    )
+    dummy_splits = LoadedStagingSplits(
+        cpt_rows=[{"text": "pub fn a() -> Int { 1 }\n", "fim_spans": [], "repo_cluster_id": "c1"}],
+        sft_rows=[
+            {
+                "messages": [
+                    {"role": "user", "content": "write a"},
+                    {"role": "assistant", "content": "```moonbit\npub fn a() -> Int { 1 }\n```"},
+                ],
+                "repo_cluster_id": "c1",
+            }
+        ],
+        rl_train_rows=[
+            {
+                "id": "rl_0",
+                "prompt": [{"role": "user", "content": rl_prompt_text}],
+                "reference_solution": "pub fn solve(x : Int) -> Int { x + 1 }",
+                "repo_cluster_id": "r1",
+            }
+        ],
+        rl_val_rows=[
+            {
+                "id": "rlv_0",
+                "prompt": [{"role": "user", "content": "write v"}],
+                "reference_solution": "pub fn v() -> Int { 3 }",
+                "repo_cluster_id": "r2",
+            }
+        ],
+    )
+    monkeypatch.setattr(proxy_eval_mod, "load_staging_corpus_splits", lambda _: dummy_splits)
+
+    def _mock_val_ppl(self: Any, model: Any, tokenizer: Any, val_pairs: Any) -> float:
+        _ = (self, tokenizer)
+        events.setdefault("val_ppl_calls", []).append(
+            (getattr(model, "is_loaded_in_4bit", None), getattr(model, "adapter_source", "base"), val_pairs[0])
+        )
+        return {"base": 4.0, "fresh_lora": 2.4, "plus_rlvr": 2.1}.get(
+            getattr(model, "adapter_source", "base"), 2.3
+        )
+
+    monkeypatch.setattr(HfPeftTrlProxyRunner, "compute_conditional_val_ppl", _mock_val_ppl)
+
+    def _mock_eval_stage(
+        self: Any,
+        *,
+        stage: str,
+        checkpoint_id: str,
+        val_ppl: float,
+        out_root: Path,
+        vllm_base_model_path: str,
+        vllm_lora_dir: Path | None = None,
+        use_chat_template: bool = False,
+        **kwargs: Any,
+    ) -> StageProxyMetrics:
+        _ = kwargs
+        events.setdefault("eval_stages", []).append(
+            (stage, vllm_base_model_path, vllm_lora_dir.name if vllm_lora_dir else None, use_chat_template)
+        )
+        scores = {
+            "baseline": (0.10, 0.10, 0.05),
+            "plus_cpt": (0.35, 0.30, 0.15),
+            "plus_sft": (0.65, 0.60, 0.40),
+            "plus_rlvr": (0.70, 0.65, 0.45),
+        }[stage]
+        metrics = StageProxyMetrics(
+            stage=stage,  # type: ignore[arg-type]
+            checkpoint_id=checkpoint_id,
+            val_ppl=val_ppl,
+            compile_at_1=scores[0],
+            strict_compile_at_1=scores[1],
+            pass_at_1=scores[2],
+            by_benchmark={"humaneval": {"total_tasks": 1, "pass_at_1": scores[2]}},
+        )
+        self._save_stage_metrics(out_root, metrics, num_tasks=1)
+        return metrics
+
+    monkeypatch.setattr(HfPeftTrlProxyRunner, "_eval_stage_with_fast_backend", _mock_eval_stage)
+
+    dummy_task = HoldoutBenchmarkTask(
+        benchmark="humaneval",
+        task_id="humaneval/0",
+        original_id="HumanEval/0",
+        raw_prompt="pub fn f() -> Int {",
+        raw_tests="test { assert_eq(f(), 1) }\n",
+        adapted_1_0_tests="test { assert_eq(f(), 1) }\n",
+        expected_test_count=1,
+    )
+    out_dir = tmp_path / "pr6_4bit_run"
+    cfg = ProxyTrainingConfig(
+        base_model="demo/base-7b",
+        max_seq_length=4096,
+        max_new_tokens=512,
+        grpo_max_completion_length=1024,
+        grpo_num_generations=4,
+        grpo_load_in_4bit=True,
+        grpo_grad_accum=2,
+        cpt_max_steps=4,
+        sft_max_steps=4,
+        rlvr_max_steps=4,
+        cpt_save_steps=100,
+        sft_save_steps=50,
+        rlvr_save_steps=20,
+        save_total_limit=2,
+        use_vllm_eval=False,
+        resume=True,
+        skip_post_train_decontam=True,
+    )
+    runner = HfPeftTrlProxyRunner(cfg)
+    verdict = runner.run(
+        tmp_path / "staging",
+        out_dir,
+        holdout_tasks=[dummy_task],
+        pool=SimpleNamespace(),  # type: ignore[arg-type]
+    )
+
+    assert verdict.passed is True
+    assert [s.stage for s in verdict.stages] == ["baseline", "plus_cpt", "plus_sft", "plus_rlvr"]
+
+    # 1. CPT & SFT TrainerArguments have step checkpointing configured
+    ta_by_dir = {Path(ta.output_dir).name: ta for ta in events["trainer_inits"]}
+    assert ta_by_dir["plus_cpt"].save_strategy == "steps"
+    assert ta_by_dir["plus_cpt"].save_steps == 100
+    assert ta_by_dir["plus_cpt"].save_total_limit == 2
+    assert ta_by_dir["plus_sft"].save_strategy == "steps"
+    assert ta_by_dir["plus_sft"].save_steps == 50
+    assert ta_by_dir["plus_sft"].save_total_limit == 2
+
+    # 2. BF16 SFT was merged into checkpoints/sft_merged before 4-bit GRPO
+    sft_merged = (out_dir / "checkpoints" / "sft_merged").resolve()
+    assert (sft_merged / "merged_complete.json").is_file()
+    assert (out_dir / "checkpoints" / "plus_rlvr" / "stage_completed.json").is_file()
+    assert ("demo/base-7b", "plus_sft") in events["merges"]
+
+    # 3. GRPO loaded sft_merged in 4-bit + fresh LoRA, kept G=4, max_comp=1024, grad_accum=2, paged_adamw_8bit
+    assert len(events["grpo_inits"]) == 1
+    grpo_cfg, rl_ds, grpo_model = events["grpo_inits"][0]
+    assert grpo_model.is_loaded_in_4bit is True
+    assert grpo_model.base_model.model_path == str(sft_merged)
+    assert grpo_cfg.optim == "paged_adamw_8bit"
+    assert grpo_cfg.gradient_accumulation_steps == 2
+    assert grpo_cfg.num_generations == 4
+    assert grpo_cfg.max_completion_length == 1024
+    assert grpo_cfg.save_strategy == "steps"
+    assert grpo_cfg.save_steps == 20
+    assert grpo_cfg.save_total_limit == 2
+
+    # 4. Exact tokenizer truncation raised above old 2048 cap (now 4096 - 1024 = 3072)
+    rt_tok = _RoundTripTokenizer()
+    grpo_user_prompt = rl_ds.rows[0]["prompt"][0]["content"]
+    tok_count = len(rt_tok.encode(grpo_user_prompt))
+    assert 2048 < tok_count <= 3072
+    assert "pub fn solve(x : Int) -> Int" in grpo_user_prompt
+
+    # 5. Post-GRPO val_ppl & vLLM eval BOTH ran on BF16 sft_merged (is_4bit=False) + plus_rlvr!
+    rl_val_ppl_is_4bit, rl_val_ppl_adapter, _ = events["val_ppl_calls"][-1]
+    assert rl_val_ppl_is_4bit is False
+    assert rl_val_ppl_adapter == "plus_rlvr"
+    assert events["eval_stages"][-1] == ("plus_rlvr", str(sft_merged), "plus_rlvr", True)
+
+    # 6. Verify Stage 4 resume path also reloads BF16 sft_merged + plus_rlvr without re-training or re-merging
+    (out_dir / "stages" / "plus_rlvr_metrics.json").unlink()
+    merges_before = len(events["merges"])
+    grpo_inits_before = len(events["grpo_inits"])
+    events["val_ppl_calls"].clear()
+    events["eval_stages"].clear()
+    verdict_resumed = runner.run(
+        tmp_path / "staging",
+        out_dir,
+        holdout_tasks=[dummy_task],
+        pool=SimpleNamespace(),  # type: ignore[arg-type]
+    )
+    assert verdict_resumed.passed is True
+    assert len(events["merges"]) == merges_before
+    assert len(events["grpo_inits"]) == grpo_inits_before
+    assert events["val_ppl_calls"][-1][0] is False
+    assert events["val_ppl_calls"][-1][1] == "plus_rlvr"
+    assert events["eval_stages"][-1] == ("plus_rlvr", str(sft_merged), "plus_rlvr", True)
+
+
+def test_pr6_skip_cpt_merge_cpt_before_sft_baseline_chat_and_true_checkpoint_resume(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Verify:
+      A. `--skip-cpt --baseline-use-chat-template` skips Stage 2 completely (no max_steps=0 Trainer),
+         runs SFT as `sft_only` on clean base, and aligns baseline val_ppl + eval to chat template.
+      B. `--merge-cpt-before-sft` persists `checkpoints/cpt_merged` and links it to SFT & vLLM eval
+         (even when CPT metrics are resumed from cache).
+      C. True checkpoint resume: interrupted `checkpoint-100` without `stage_completed.json` is NOT
+         treated as completed and passes `resume_from_checkpoint=.../checkpoint-100` to `trainer.train`.
+    """
+    dummy_splits = LoadedStagingSplits(
+        cpt_rows=[{"text": "pub fn a() -> Int { 1 }\n", "fim_spans": [], "repo_cluster_id": "c1"}],
+        sft_rows=[
+            {
+                "messages": [
+                    {"role": "user", "content": "write a"},
+                    {"role": "assistant", "content": "```moonbit\npub fn a() -> Int { 1 }\n```"},
+                ],
+                "repo_cluster_id": "c1",
+            }
+        ],
+        rl_train_rows=[],
+        rl_val_rows=[
+            {
+                "id": "rlv_0",
+                "prompt": [{"role": "user", "content": "write v"}],
+                "reference_solution": "pub fn v() -> Int { 3 }",
+                "repo_cluster_id": "r2",
+            }
+        ],
+    )
+    monkeypatch.setattr(proxy_eval_mod, "load_staging_corpus_splits", lambda _: dummy_splits)
+    dummy_task = HoldoutBenchmarkTask(
+        benchmark="humaneval",
+        task_id="humaneval/0",
+        original_id="HumanEval/0",
+        raw_prompt="pub fn f() -> Int {",
+        raw_tests="test { assert_eq(f(), 1) }\n",
+        adapted_1_0_tests="test { assert_eq(f(), 1) }\n",
+        expected_test_count=1,
+    )
+
+    # --- Part A: --skip-cpt + --baseline-use-chat-template ---
+    events_a: dict[str, Any] = {}
+    _build_pr6_mock_stack(monkeypatch, vram_gb=24, events=events_a)
+    monkeypatch.setattr(
+        HfPeftTrlProxyRunner,
+        "compute_conditional_val_ppl",
+        lambda self, model, tok, pairs: (
+            events_a.setdefault("val_pairs", []).append(pairs[0]) or 2.5
+        ),
+    )
+
+    def _eval_a(
+        self: Any,
+        *,
+        stage: str,
+        checkpoint_id: str,
+        val_ppl: float,
+        out_root: Path,
+        vllm_base_model_path: str,
+        vllm_lora_dir: Path | None = None,
+        use_chat_template: bool = False,
+        **kwargs: Any,
+    ) -> StageProxyMetrics:
+        _ = kwargs
+        events_a.setdefault("evals", []).append((stage, vllm_base_model_path, use_chat_template))
+        sc = {"baseline": (0.10, 0.10, 0.05), "sft_only": (0.60, 0.55, 0.35)}[stage]
+        m = StageProxyMetrics(
+            stage=stage,  # type: ignore[arg-type]
+            checkpoint_id=checkpoint_id,
+            val_ppl=val_ppl,
+            compile_at_1=sc[0],
+            strict_compile_at_1=sc[1],
+            pass_at_1=sc[2],
+            by_benchmark={"humaneval": {"total_tasks": 1, "pass_at_1": sc[2]}},
+        )
+        self._save_stage_metrics(out_root, m, num_tasks=1)
+        return m
+
+    monkeypatch.setattr(HfPeftTrlProxyRunner, "_eval_stage_with_fast_backend", _eval_a)
+
+    out_a = tmp_path / "skip_cpt_run"
+    verdict_a = HfPeftTrlProxyRunner(
+        ProxyTrainingConfig(
+            base_model="demo/base-7b",
+            skip_cpt=True,
+            baseline_use_chat_template=True,
+            sft_max_steps=4,
+            rlvr_max_steps=0,
+            use_vllm_eval=False,
+            skip_post_train_decontam=True,
+        )
+    ).run(tmp_path / "staging", out_a, holdout_tasks=[dummy_task], pool=SimpleNamespace())  # type: ignore[arg-type]
+
+    assert verdict_a.passed is True
+    assert [s.stage for s in verdict_a.stages] == ["baseline", "sft_only"]
+    assert [Path(ta.output_dir).name for ta in events_a["trainer_inits"]] == ["sft_only"]
+    assert events_a["evals"] == [
+        ("baseline", "demo/base-7b", True),
+        ("sft_only", "demo/base-7b", True),
+    ]
+    # Baseline val_ppl used chat template + ```moonbit fence!
+    assert "<|im_start|>assistant\n" in events_a["val_pairs"][0][0]
+    assert events_a["val_pairs"][0][1].startswith("```moonbit\n")
+
+    # --- Part B + C: --merge-cpt-before-sft + true step checkpoint resume ---
+    events_b: dict[str, Any] = {}
+    _build_pr6_mock_stack(monkeypatch, vram_gb=24, events=events_b)
+    monkeypatch.setattr(
+        HfPeftTrlProxyRunner,
+        "compute_conditional_val_ppl",
+        lambda self, model, tok, pairs: 4.0 if getattr(model, "adapter_source", "base") == "base" else 2.0,
+    )
+
+    def _eval_b(
+        self: Any,
+        *,
+        stage: str,
+        checkpoint_id: str,
+        val_ppl: float,
+        out_root: Path,
+        vllm_base_model_path: str,
+        vllm_lora_dir: Path | None = None,
+        use_chat_template: bool = False,
+        **kwargs: Any,
+    ) -> StageProxyMetrics:
+        _ = (vllm_lora_dir, use_chat_template, kwargs)
+        events_b.setdefault("evals", []).append((stage, vllm_base_model_path))
+        sc = {
+            "baseline": (0.10, 0.10, 0.05),
+            "plus_cpt": (0.30, 0.25, 0.15),
+            "plus_sft": (0.65, 0.60, 0.40),
+        }[stage]
+        m = StageProxyMetrics(
+            stage=stage,  # type: ignore[arg-type]
+            checkpoint_id=checkpoint_id,
+            val_ppl=val_ppl,
+            compile_at_1=sc[0],
+            strict_compile_at_1=sc[1],
+            pass_at_1=sc[2],
+            by_benchmark={"humaneval": {"total_tasks": 1, "pass_at_1": sc[2]}},
+        )
+        self._save_stage_metrics(out_root, m, num_tasks=1)
+        return m
+
+    monkeypatch.setattr(HfPeftTrlProxyRunner, "_eval_stage_with_fast_backend", _eval_b)
+
+    out_b = tmp_path / "merge_cpt_resume_run"
+    cpt_dir = out_b / "checkpoints" / "plus_cpt"
+    (cpt_dir / "checkpoint-50").mkdir(parents=True)
+    (cpt_dir / "checkpoint-100").mkdir(parents=True)
+    (cpt_dir / "adapter_config.json").write_text('{"peft_type": "LORA"}\n', encoding="utf-8")
+
+    # Interrupted checkpoint-* dir WITHOUT stage_completed.json must NOT be treated as completed!
+    assert HfPeftTrlProxyRunner._is_stage_completed(cpt_dir) is False
+    # Legacy fixture (adapter_config.json with zero checkpoint-* subdirs) remains backward-compatible!
+    legacy_dir = tmp_path / "legacy_adapter"
+    legacy_dir.mkdir()
+    (legacy_dir / "adapter_config.json").write_text("{}\n", encoding="utf-8")
+    assert HfPeftTrlProxyRunner._is_stage_completed(legacy_dir) is True
+
+    verdict_b = HfPeftTrlProxyRunner(
+        ProxyTrainingConfig(
+            base_model="demo/base-7b",
+            merge_cpt_before_sft=True,
+            cpt_max_steps=200,
+            sft_max_steps=4,
+            rlvr_max_steps=0,
+            save_steps=50,
+            use_vllm_eval=False,
+            resume=True,
+            skip_post_train_decontam=True,
+        )
+    ).run(tmp_path / "staging", out_b, holdout_tasks=[dummy_task], pool=SimpleNamespace())  # type: ignore[arg-type]
+
+    assert verdict_b.passed is True
+    assert ("plus_cpt", str((cpt_dir / "checkpoint-100").resolve())) in events_b["trainer_trains"]
+    assert (cpt_dir / "stage_completed.json").is_file()
+    cpt_merged = (out_b / "checkpoints" / "cpt_merged").resolve()
+    assert (cpt_merged / "merged_complete.json").is_file()
+    assert (str(cpt_merged), False) in events_b["fresh_lora"]
+    assert events_b["evals"][-1] == ("plus_sft", str(cpt_merged))
+
+
+def test_pr6_multisample_vllm_hf_mcnemar_and_scripts_cli(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Verify multi-sample vLLM worker, batched HF multi-sample, paired McNemar, CLI/scripts & pyproject train extra."""
+    from mbcorpus.export import vllm_eval_worker
+
+    # 1. vllm_eval_worker multi-sample + validation
+    in_jsonl = tmp_path / "in.jsonl"
+    out_jsonl = tmp_path / "out.jsonl"
+    in_jsonl.write_text(json.dumps({"task_id": "humaneval/0", "prompt": "pub fn f() -> Int {"}) + "\n", encoding="utf-8")
+
+    seen_sp: list[dict[str, Any]] = []
+
+    class _FakeSamplingParams:
+        def __init__(self, **kw: Any) -> None:
+            seen_sp.append(kw)
+
+    class _FakeLLM:
+        def __init__(self, **kw: Any) -> None:
+            _ = kw
+
+        def get_tokenizer(self) -> Any:
+            return None
+
+        def generate(self, prompts: list[str], sp: Any, lora_request: Any = None) -> list[Any]:
+            _ = (sp, lora_request)
+            return [
+                SimpleNamespace(
+                    outputs=[SimpleNamespace(text=f"  {i}\n}}\n") for i in range(5)]
+                )
+                for _ in prompts
+            ]
+
+    fake_vllm = ModuleType("vllm")
+    fake_vllm.LLM = _FakeLLM  # type: ignore[attr-defined]
+    fake_vllm.SamplingParams = _FakeSamplingParams  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "vllm", fake_vllm)
+
+    with pytest.raises(ValueError, match="--temperature > 0.0"):
+        vllm_eval_worker.main(
+            [
+                "--input-jsonl", str(in_jsonl),
+                "--output-jsonl", str(out_jsonl),
+                "--model", "demo/m",
+                "--num-samples", "5",
+                "--temperature", "0.0",
+            ]
+        )
+
+    rc = vllm_eval_worker.main(
+        [
+            "--input-jsonl", str(in_jsonl),
+            "--output-jsonl", str(out_jsonl),
+            "--model", "demo/m",
+            "--num-samples", "5",
+            "--temperature", "0.2",
+        ]
+    )
+    assert rc == 0
+    assert seen_sp[-1]["n"] == 5
+    assert seen_sp[-1]["temperature"] == 0.2
+    rows = read_jsonl(out_jsonl)
+    assert len(rows) == 1
+    assert rows[0]["task_id"] == "humaneval/0"
+    assert len(rows[0]["completions"]) == 5
+
+    # 2. _build_batched_hf_completion_fn multi-sample (n=3, T=0.2)
+    class _MiniTensor:
+        def __init__(self, mat: list[list[int]]) -> None:
+            self._m = mat
+            self.shape = (len(mat), len(mat[0]) if mat else 0)
+
+        def to(self, _dev: Any) -> "_MiniTensor":
+            return self
+
+        def __getitem__(self, idx: tuple[int, slice]) -> list[int]:
+            return self._m[idx[0]][idx[1]]
+
+    class _NoGrad:
+        def __enter__(self) -> None:
+            return None
+
+        def __exit__(self, *a: Any) -> None:
+            return None
+
+    monkeypatch.setattr(
+        proxy_eval_mod,
+        "_require_gpu_ml_stack",
+        lambda need_trl=False: {"torch": SimpleNamespace(no_grad=lambda: _NoGrad())},
+    )
+
+    seen_gen_kwargs: list[dict[str, Any]] = []
+
+    class _FakeHFModel:
+        def parameters(self) -> Any:
+            return iter([SimpleNamespace(device="cpu")])
+
+        def generate(self, **kw: Any) -> _MiniTensor:
+            seen_gen_kwargs.append(kw)
+            n_ret = int(kw.get("num_return_sequences", 1))
+            bs = kw["input_ids"].shape[0]
+            return _MiniTensor([[10, 11, 20 + i] for i in range(bs * n_ret)])
+
+    class _FakeHFTok:
+        pad_token_id = 0
+        eos_token_id = 1
+        padding_side = "right"
+
+        def __call__(self, prompts: list[str], **kw: Any) -> dict[str, _MiniTensor]:
+            _ = kw
+            return {"input_ids": _MiniTensor([[10, 11] for _ in prompts])}
+
+        def decode(self, ids: list[int], skip_special_tokens: bool = True) -> str:
+            _ = skip_special_tokens
+            return f"comp_{ids[0]}"
+
+    task_he = HoldoutBenchmarkTask("humaneval", "humaneval/0", "HE/0", "fn f() {", "test {}", "test {}", 1)
+    task_mc = HoldoutBenchmarkTask("mceval_hard", "mceval_hard/0", "MC/0", "fn g() {", "test {}", "test {}", 1)
+    hf_runner = HfPeftTrlProxyRunner(
+        ProxyTrainingConfig(eval_num_samples=3, eval_temperature=0.2, eval_batch_size=4)
+    )
+    batch_fn = hf_runner._build_batched_hf_completion_fn(
+        _FakeHFModel(), _FakeHFTok(), use_chat_template=False
+    )
+    batch_preds = batch_fn([task_he, task_mc])
+    assert seen_gen_kwargs[0]["do_sample"] is True
+    assert seen_gen_kwargs[0]["num_return_sequences"] == 3
+    assert batch_preds["humaneval/0"] == ["comp_20", "comp_21", "comp_22"]
+    assert batch_preds["mceval_hard/0"] == ["comp_23", "comp_24", "comp_25"]
+
+    # 3. evaluate_stage_on_holdouts multi-sample + paired McNemar table (overall + McEval-Hard)
+    class _MockPool:
+        pool_size = 1
+
+        def verify_submission(
+            self,
+            *,
+            task_id: str,
+            impl_code: str,
+            test_code: str,
+            test_filename: str = "eval_wbtest.mbt",
+            scaffold_files: Mapping[str, str] | None = None,
+            expected_test_count: int | None = None,
+            enforce_anticheat: bool = True,
+            deny_warn: bool = True,
+        ) -> SnippetEvalResult:
+            _ = (task_id, test_code, test_filename, scaffold_files, enforce_anticheat, deny_warn)
+            ok = "GOOD" in impl_code
+            return SnippetEvalResult(
+                compile_passed=ok,
+                tests_passed=ok,
+                anticheat_passed=True,
+                timed_out=False,
+                output_truncated=False,
+                returncode=0 if ok else 1,
+                expected_test_count=expected_test_count or 1,
+                executed_outline_count=1 if ok else 0,
+                reward=1.0 if ok else 0.0,
+            )
+
+    stages_dir = tmp_path / "stages"
+    stages_dir.mkdir()
+    m_base = evaluate_stage_on_holdouts(
+        "baseline",
+        [task_he, task_mc],
+        None,
+        _MockPool(),  # type: ignore[arg-type]
+        batch_completion_fn=lambda ts: {t.task_id: ["BAD", "BAD"] for t in ts},
+        predictions_out_path=stages_dir / "baseline_predictions.jsonl",
+        ks=(1, 2),
+        val_ppl=4.0,
+    )
+    m_sft = evaluate_stage_on_holdouts(
+        "sft_only",
+        [task_he, task_mc],
+        None,
+        _MockPool(),  # type: ignore[arg-type]
+        batch_completion_fn=lambda ts: {t.task_id: ["GOOD", "GOOD"] for t in ts},
+        predictions_out_path=stages_dir / "sft_only_predictions.jsonl",
+        ks=(1, 2),
+        val_ppl=2.0,
+    )
+    assert m_sft.pass_at_1 == 1.0
+    assert m_sft.pass_at_k[2] == 1.0
+    pred_rows = read_jsonl(stages_dir / "sft_only_predictions.jsonl")
+    assert pred_rows[0]["completions"] == ["GOOD", "GOOD"]
+    assert pred_rows[0]["passed"] is True
+
+    mcnemar = compute_stage_paired_mcnemar_from_dir([m_base, m_sft], stages_dir)
+    assert "baseline_vs_sft_only" in mcnemar
+    assert mcnemar["baseline_vs_sft_only"]["overall"]["n01_b_only"] == 2
+    assert "mceval_hard" in mcnemar["baseline_vs_sft_only"]["by_benchmark"]
+
+    verdict = evaluate_ablation_progression([m_base, m_sft], paired_mcnemar=mcnemar)
+    md = render_proxy_ablation_markdown(verdict)
+    assert "## Paired Exact McNemar Significance" in md
+    assert "McEval-Hard Δ (`p`)" in md
+    assert "| `Baseline → SFT-only` | 2 | 2 | 0 | +100.00pp | `0.5` | +100.00pp (`1`) |" in md
+    assert verdict.to_dict()["paired_mcnemar"]["baseline_vs_sft_only"]["overall"]["total_paired_tasks"] == 2
+
+    # 4. CLI & scripts parsers + replay_texts wiring in run_colab_7b8b_eval.py + pyproject.toml train extra
+    cli_parsed = build_cli_parser().parse_args(
+        [
+            "proxy-eval",
+            "--grpo-load-in-4bit",
+            "--grpo-optim", "paged_adamw_8bit",
+            "--grpo-grad-accum", "2",
+            "--eval-num-samples", "5",
+            "--eval-temperature", "0.2",
+            "--skip-cpt",
+            "--baseline-use-chat-template",
+            "--merge-cpt-before-sft",
+            "--save-steps", "50",
+            "--cpt-save-steps", "100",
+            "--sft-save-steps", "50",
+            "--rlvr-save-steps", "20",
+            "--save-total-limit", "3",
+        ]
+    )
+    assert cli_parsed.grpo_load_in_4bit is True
+    assert cli_parsed.grpo_optim == "paged_adamw_8bit"
+    assert cli_parsed.grpo_grad_accum == 2
+    assert cli_parsed.eval_num_samples == 5
+    assert cli_parsed.eval_temperature == 0.2
+    assert cli_parsed.skip_cpt is True
+    assert cli_parsed.baseline_use_chat_template is True
+    assert cli_parsed.merge_cpt_before_sft is True
+    assert cli_parsed.cpt_save_steps == 100
+    assert cli_parsed.sft_save_steps == 50
+    assert cli_parsed.rlvr_save_steps == 20
+    assert cli_parsed.save_total_limit == 3
+
+    def _load_script_mod(rel_path: str, name: str) -> Any:
+        spec = importlib.util.spec_from_file_location(name, WORKTREE_ROOT / rel_path)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    proxy_script = _load_script_mod("scripts/run_proxy_ablation.py", "_test_run_proxy_ablation")
+    ps_args = proxy_script.build_parser().parse_args(
+        ["--grpo-load-in-4bit", "--grpo-grad-accum", "2", "--skip-cpt", "--save-steps", "50"]
+    )
+    assert ps_args.grpo_load_in_4bit is True
+    assert ps_args.grpo_grad_accum == 2
+    assert ps_args.skip_cpt is True
+    assert ps_args.save_steps == 50
+
+    colab_script = _load_script_mod("scripts/run_colab_7b8b_eval.py", "_test_run_colab_7b8b_eval")
+    replay_file = tmp_path / "replay.jsonl"
+    replay_file.write_text(
+        json.dumps({"text": "def helper(): return 1"}) + "\n"
+        + json.dumps({"code": "fn rust_code() {}"}) + "\n",
+        encoding="utf-8",
+    )
+    captured_run_kwargs: list[dict[str, Any]] = []
+    monkeypatch.setattr(colab_script, "collect_environment_report", lambda: {"ok": True})
+    monkeypatch.setattr(colab_script, "download_hf_corpus_staging", lambda repo, d: tmp_path / "stg")
+    monkeypatch.setattr(
+        colab_script.HfPeftTrlProxyRunner,
+        "run",
+        lambda self, **kw: captured_run_kwargs.append({"cfg": self.config, **kw}) or verdict,
+    )
+    colab_rc = colab_script.main(
+        [
+            "--mode", "full",
+            "--models", "demo/base-7b",
+            "--output-dir", str(tmp_path / "colab_out"),
+            "--replay-jsonl", str(replay_file),
+            "--replay-ratio", "0.25",
+            "--grpo-load-in-4bit",
+            "--grpo-grad-accum", "2",
+            "--merge-cpt-before-sft",
+            "--eval-num-samples", "5",
+            "--eval-temperature", "0.2",
+            "--cpt-save-steps", "100",
+            "--sft-save-steps", "50",
+            "--rlvr-save-steps", "20",
+        ]
+    )
+    assert colab_rc == 0
+    assert len(captured_run_kwargs) == 1
+    assert captured_run_kwargs[0]["replay_texts"] == ["def helper(): return 1", "fn rust_code() {}"]
+    assert captured_run_kwargs[0]["cfg"].replay_ratio == 0.25
+    assert captured_run_kwargs[0]["cfg"].grpo_load_in_4bit is True
+    assert captured_run_kwargs[0]["cfg"].grpo_grad_accum == 2
+    assert captured_run_kwargs[0]["cfg"].merge_cpt_before_sft is True
+    assert captured_run_kwargs[0]["cfg"].eval_num_samples == 5
+
+    # 5. pyproject.toml declares `[project.optional-dependencies] train` with Linux-scoped GPU extras
+    pyproj = tomllib.loads((WORKTREE_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    train_deps = pyproj["project"]["optional-dependencies"]["train"]
+    joined_train = "\n".join(train_deps)
+    for pkg in ("torch", "transformers", "peft", "trl", "accelerate", "bitsandbytes", "liger-kernel"):
+        assert pkg in joined_train
+    assert any("bitsandbytes" in d and "sys_platform == 'linux'" in d for d in train_deps)
+    assert any("liger-kernel" in d and "sys_platform == 'linux'" in d for d in train_deps)
+
 
 
 
