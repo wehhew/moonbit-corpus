@@ -1763,6 +1763,9 @@ def test_pr75_grok_followups_multiline_private_let_split_rejection_and_hidden_de
         "let compound_bias : Int =\n"
         "  100 +\n"
         "  200\n\n"
+        "let raw_banner : String =\n"
+        "  #|hello {unbalanced\n"
+        "  #|world\n\n"
         "let keep_for_sibling : Array[Int] = [\n"
         "  7,\n"
         "  8,\n"
@@ -1770,6 +1773,7 @@ def test_pr75_grok_followups_multiline_private_let_split_rejection_and_hidden_de
         "///|\n"
         "/// Compute weighted value.\n"
         "pub fn compute_a(i : Int) -> Int {\n"
+        "  let _ = raw_banner\n"
         "  lookup_table[i] + compound_bias\n"
         "}\n\n"
         "///|\n"
@@ -1781,6 +1785,9 @@ def test_pr75_grok_followups_multiline_private_let_split_rejection_and_hidden_de
     stub_all, _ = synthesize_hollowed_stub(multiline_src, bridge=None)
     assert "lookup_table" not in stub_all
     assert "compound_bias" not in stub_all
+    assert "raw_banner" not in stub_all
+    assert "#|hello" not in stub_all
+    assert "#|world" not in stub_all
     assert "let keep_for_sibling" not in stub_all
     assert "7," not in stub_all
     assert "10," not in stub_all
@@ -1797,6 +1804,9 @@ def test_pr75_grok_followups_multiline_private_let_split_rejection_and_hidden_de
     assert zero_single is not None
     assert "lookup_table" not in zero_single
     assert "compound_bias" not in zero_single
+    assert "raw_banner" not in zero_single
+    assert "#|hello" not in zero_single
+    assert "#|world" not in zero_single
     assert "10," not in zero_single
     assert "200" not in zero_single
     # Sibling's multiline private let must be preserved intact

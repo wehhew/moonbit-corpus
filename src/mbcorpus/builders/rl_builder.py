@@ -195,9 +195,6 @@ _ASSERTION_STMT_START_RE = re.compile(
     r"^[ \t]*(?:assert_eq|assert_ne|assert_not_eq|assert_true|assert_false|inspect|json_inspect)\s*\("
 )
 _ABORT_OR_PANIC_RE = re.compile(r"\b(?:abort|panic)\s*[!(]|\.\s*todo\s*\(")
-_PRIVATE_TOP_LET_RE = re.compile(
-    r"(?m)^let[ \t]+(?:mut[ \t]+)?([A-Za-z_][A-Za-z0-9_]*)\b[^\n]*"
-)
 
 RLVR_TASK_ARROW_SCHEMA = pa.schema(
     [
