@@ -516,7 +516,9 @@ def test_live_admits_genuine_rl_exclusive_packages_with_two_sided_probes(
         ),
     }
 
-    # Candidate 2: Single `test` block with 3 assertions (tests assertion-level splitting!)
+    # Candidate 2: Single `test` block with 4 assertions and NO docstring
+    # (verifies assertion-level splitting, `>= 2 public I/O assertions` semantic gate,
+    # and independent `hidden_tests` N2/N3 rejection of both `false` and `true` stubs!)
     routing_val = _make_routed_record(
         candidate_id="cand_palindrome_02",
         module_or_repo="acme/strcheck",
@@ -547,6 +549,7 @@ def test_live_admits_genuine_rl_exclusive_packages_with_two_sided_probes(
             'test "palindrome_cases" {\n'
             '  assert_eq(@strcheck.is_strict_palindrome("racecar"), true)\n'
             '  assert_eq(@strcheck.is_strict_palindrome("moonbit"), false)\n'
+            '  assert_eq(@strcheck.is_strict_palindrome("level"), true)\n'
             '  assert_eq(@strcheck.is_strict_palindrome(""), false)\n'
             '}\n'
         ),
@@ -599,6 +602,16 @@ def test_live_admits_genuine_rl_exclusive_packages_with_two_sided_probes(
     assert probe.secondary_probe_result is not None
     assert probe.secondary_probe_result.compile_passed is True
     assert probe.secondary_probe_result.reward == 0.0
+    assert probe.public_abort_runtime_result is not None
+    assert probe.public_abort_runtime_result.reward == 0.0
+    assert probe.hidden_abort_runtime_result is not None
+    assert probe.hidden_abort_runtime_result.reward == 0.0
+    assert probe.hidden_zero_probe_result is not None
+    assert probe.hidden_zero_probe_result.compile_passed is True
+    assert probe.hidden_zero_probe_result.reward == 0.0
+    assert probe.hidden_secondary_probe_result is not None
+    assert probe.hidden_secondary_probe_result.compile_passed is True
+    assert probe.hidden_secondary_probe_result.reward == 0.0
 
 
 @pytest.mark.skipif(not HAS_MOON, reason="MoonBit toolchain not installed")
@@ -617,6 +630,7 @@ def test_live_rejects_weak_tests_passed_by_constant_stubs_and_broken_refs(
         "moon.pkg": "",
         "even.mbt": (
             "///|\n"
+            "/// Return whether `n` is a strictly positive even integer.\n"
             "pub fn is_positive_even(n : Int) -> Bool {\n"
             "  n > 0 && n % 2 == 0\n"
             "}\n"
@@ -647,6 +661,7 @@ def test_live_rejects_weak_tests_passed_by_constant_stubs_and_broken_refs(
         "moon.pkg": "",
         "sum.mbt": (
             "///|\n"
+            "/// Return the sum of all integers in `xs`.\n"
             "pub fn sum_items(xs : Array[Int]) -> Int {\n"
             "  let mut acc = 0\n"
             "  for x in xs {\n"
@@ -680,6 +695,7 @@ def test_live_rejects_weak_tests_passed_by_constant_stubs_and_broken_refs(
         "moon.pkg": "",
         "buggy.mbt": (
             "///|\n"
+            "/// Return twice `x`.\n"
             "pub fn double_val(x : Int) -> Int {\n"
             "  x + 1\n"
             "}\n"
@@ -775,7 +791,8 @@ def test_live_all_synthesized_constant_stubs_compile_and_wbtest_upgrades_to_blac
     (pkg_dir / "moon.mod").write_bytes(b'\xef\xbb\xbfname = "acme/gcdpkg"\r\nversion = "0.1.0"\r\n')
     (pkg_dir / "moon.pkg").write_bytes(b"\xef\xbb\xbf\r\n")
     (pkg_dir / "gcd.mbt").write_bytes(
-        b"\xef\xbb\xbf///|\r\npub fn gcd(a : Int, b : Int) -> Int {\r\n"
+        b"\xef\xbb\xbf///|\r\n/// Compute the greatest common divisor of `a` and `b`.\r\n"
+        b"pub fn gcd(a : Int, b : Int) -> Int {\r\n"
         b"  let mut x = if a < 0 { -a } else { a }\r\n"
         b"  let mut y = if b < 0 { -b } else { b }\r\n"
         b"  while y != 0 {\r\n"
@@ -1010,4 +1027,720 @@ def test_rc1_syntax_upgrade_sibling_subpkgs_and_multifile_broken_package_fast_fa
     assert len(batch.rejected) == 15
     # 1st target positive probe + 1 package baseline check = 2 calls total (NOT 15+ calls!)
     assert fake_pool.calls == 2
+
+
+# ---------------------------------------------------------------------------
+# PR 5: `source = "src"` / `wasm-gc` Mounting, Independent Hidden Negative Probes,
+# Single-`pub fn` Hollowing, Private Helper `--deny-warn` Guard, Prompt Slimming
+# & RL Decontamination Closure
+# ---------------------------------------------------------------------------
+
+
+def test_pr5_source_src_and_wasm_gc_unit_resolution() -> None:
+    from mbcorpus.builders.rl_builder import (
+        _upgrade_mbt_for_rc1,
+        extract_module_and_pkg_short_name,
+    )
+    from mbcorpus.toolchain.snippet_pool import resolve_sandbox_wasm_target
+
+    src_mod = 'name = "hustcer/fbr"\nversion = "0.8.2"\nsource = "src"\n'
+    assert extract_module_and_pkg_short_name(src_mod, "src") == ("hustcer/fbr", "fbr")
+    assert extract_module_and_pkg_short_name(src_mod, "src/common") == ("hustcer/fbr", "common")
+    assert extract_module_and_pkg_short_name(src_mod, "src/decode") == ("hustcer/fbr", "decode")
+
+    # Root-layout repos must remain unchanged
+    root_mod = 'name = "acme/calc"\nversion = "0.1.0"\n'
+    assert extract_module_and_pkg_short_name(root_mod, "") == ("acme/calc", "calc")
+    assert extract_module_and_pkg_short_name(root_mod, "analysis") == ("acme/calc", "analysis")
+
+    # Wasm-only target resolver: supports `wasm-gc`, never permits `native`/`js`
+    assert resolve_sandbox_wasm_target({"moon.mod": 'name = "a/b"\npreferred_target = "wasm-gc"\n'}) == "wasm-gc"
+    assert resolve_sandbox_wasm_target({"moon.mod": 'name = "a/b"\nsupported_targets = "+wasm-gc"\n'}) == "wasm-gc"
+    assert resolve_sandbox_wasm_target({"moon.mod": 'name = "a/b"\npreferred_target = "native"\n'}) == "wasm"
+    assert resolve_sandbox_wasm_target({"moon.mod": 'name = "a/b"\n'}) == "wasm"
+
+    # Multiline `StringBuilder::new(\n  size_hint=...)` upgrades cleanly to `capacity=`
+    sb_legacy = "pub fn mk(n : Int) -> String {\n  let b = StringBuilder::new(\n    size_hint=n * 2,\n  )\n  b.to_string()\n}\n"
+    sb_upgraded = _upgrade_mbt_for_rc1(sb_legacy)
+    assert "size_hint=" not in sb_upgraded
+    assert "StringBuilder(capacity=n * 2," in sb_upgraded
+
+
+@pytest.mark.skipif(not HAS_MOON, reason="MoonBit toolchain not installed")
+def test_pr5_live_source_src_subpkg_and_wasm_gc_packages_pass_probes(
+    tmp_path: Path,
+    sandbox_pool: SnippetSandboxPool,
+    bridge: MbtCoreBridge,
+) -> None:
+    from mbcorpus.rl_verifier.reward_server import RewardVerifierConfig, RlvrRewardVerifier
+
+    # 1. `source = "src"` package with subpackage `src/common` (pub enum variants) and external `src/tests/`
+    src_routing = _make_routed_record(
+        candidate_id="cand_src_layout",
+        module_or_repo="acme/srcpack",
+        repo_cluster_id="cluster_srcpack",
+    )
+    src_files = {
+        "moon.mod": 'name = "acme/srcpack"\nversion = "0.1.0"\nsource = "src"\n',
+        "src/moon.pkg": 'import {\n  "acme/srcpack/common",\n}\n',
+        "src/common/moon.pkg": "",
+        "src/common/mode.mbt": (
+            "///|\n"
+            "#derive(Eq, Debug)\n"
+            "pub(all) enum ScaleMode {\n"
+            "  Double\n"
+            "  Triple\n"
+            "}\n\n"
+            "///|\n"
+            "/// Apply a `ScaleMode` multiplier to `x`.\n"
+            "pub fn apply_mode(mode : ScaleMode, x : Int) -> Int {\n"
+            "  match mode {\n"
+            "    Double => x * 2\n"
+            "    Triple => x * 3\n"
+            "  }\n"
+            "}\n"
+        ),
+        "src/common/mode_wbtest.mbt": (
+            '///|\n'
+            'test "double_case" {\n'
+            '  assert_eq(apply_mode(Double, 5), 10)\n'
+            '}\n\n'
+            '///|\n'
+            'test "triple_case" {\n'
+            '  assert_eq(apply_mode(Triple, 4), 12)\n'
+            '}\n'
+        ),
+        "src/api.mbt": (
+            "///|\n"
+            "/// Compute scaled offset using `@common.apply_mode`.\n"
+            "pub fn scaled_offset(x : Int, triple : Bool) -> Int {\n"
+            "  let m = if triple { @common.Triple } else { @common.Double }\n"
+            "  @common.apply_mode(m, x) + 1\n"
+            "}\n"
+        ),
+        "src/tests/moon.pkg": 'import {\n  "acme/srcpack",\n} for "test"\n',
+        "src/tests/api_test.mbt": (
+            '///|\n'
+            'test "offset_double" {\n'
+            '  assert_eq(@srcpack.scaled_offset(5, false), 11)\n'
+            '}\n\n'
+            '///|\n'
+            'test "offset_triple" {\n'
+            '  assert_eq(@srcpack.scaled_offset(4, true), 13)\n'
+            '}\n'
+        ),
+    }
+    src_batch = build_rlvr_tasks_for_candidate(
+        src_routing,
+        src_files,
+        pool=sandbox_pool,
+        bridge=bridge,
+    )
+    admitted_rels = {t.id for t in src_batch.tasks}
+    assert any("src/api.mbt" in tid for tid in admitted_rels), f"Expected src/api.mbt admitted: {src_batch.rejected}"
+    assert any("src/common/mode.mbt" in tid for tid in admitted_rels), f"Expected src/common/mode.mbt admitted: {src_batch.rejected}"
+    api_task = next(t for t in src_batch.tasks if "src/api.mbt" in t.id)
+    assert 'name = "acme/srcpack"' in api_task.scaffold_files["moon.mod"]
+    assert "source =" not in api_task.scaffold_files["moon.mod"]
+    assert "common/mode.mbt" in api_task.scaffold_files
+
+    # 2. `preferred_target = "wasm-gc"` package builds AND verifies via `RlvrRewardVerifier`
+    wgc_routing = _make_routed_record(
+        candidate_id="cand_wasm_gc",
+        module_or_repo="acme/wgcmath",
+        repo_cluster_id="cluster_wgcmath",
+    )
+    wgc_files = {
+        "moon.mod": 'name = "acme/wgcmath"\nversion = "0.1.0"\npreferred_target = "wasm-gc"\n',
+        "moon.pkg": "",
+        "math.mbt": (
+            "///|\n"
+            "/// Compute `a * a + b`.\n"
+            "pub fn quad_step(a : Int, b : Int) -> Int {\n"
+            "  let sb = StringBuilder::new(\n"
+            "    size_hint=8,\n"
+            "  )\n"
+            "  ignore(sb.to_string())\n"
+            "  a * a + b\n"
+            "}\n"
+        ),
+        "math_test.mbt": (
+            '///|\n'
+            'test "t1" {\n'
+            '  assert_eq(@wgcmath.quad_step(3, 2), 11)\n'
+            '}\n\n'
+            '///|\n'
+            'test "t2" {\n'
+            '  assert_eq(@wgcmath.quad_step(5, -4), 21)\n'
+            '}\n'
+        ),
+    }
+    wgc_batch = build_rlvr_tasks_for_candidate(
+        wgc_routing,
+        wgc_files,
+        pool=sandbox_pool,
+        bridge=bridge,
+    )
+    assert len(wgc_batch.tasks) == 1, f"Unexpected wasm-gc rejection: {wgc_batch.rejected}"
+    wgc_task = wgc_batch.tasks[0]
+    assert 'preferred_target = "wasm-gc"' in wgc_task.scaffold_files["moon.mod"]
+
+    verifier = RlvrRewardVerifier(
+        RewardVerifierConfig(pool_dir=tmp_path / "wgc_verifier_pool", pool_size=1),
+        bridge=bridge,
+    )
+    gt = wgc_task.reward_model["ground_truth"]
+    good_res = verifier.verify(
+        solution_str=f"```moonbit\n{wgc_task.reference_solution}\n```",
+        task_id=gt["task_id"],
+        target_file=gt["target_file"],
+        public_tests=gt["public_tests"],
+        hidden_tests=gt["hidden_tests"],
+        scaffold_files=gt["scaffold_files"],
+        expected_test_count=gt["expected_test_count"],
+    )
+    assert good_res.reward == 1.0, f"wasm-gc verifier failed on reference: {good_res.stderr}"
+    bad_res = verifier.verify(
+        solution_str="```moonbit\npub fn quad_step(a : Int, b : Int) -> Int {\n  ignore(a)\n  ignore(b)\n  0\n}\n```",
+        task_id=gt["task_id"],
+        target_file=gt["target_file"],
+        public_tests=gt["public_tests"],
+        hidden_tests=gt["hidden_tests"],
+        scaffold_files=gt["scaffold_files"],
+        expected_test_count=gt["expected_test_count"],
+    )
+    assert bad_res.reward == 0.0
+
+
+@pytest.mark.skipif(not HAS_MOON, reason="MoonBit toolchain not installed")
+def test_pr5_live_hidden_negative_probes_close_public_only_reward_hacking(
+    sandbox_pool: SnippetSandboxPool,
+    bridge: MbtCoreBridge,
+) -> None:
+    # Case 1: Target `pub fn` is ONLY called in `public_tests`; `hidden_tests` only calls sibling `pub fn`.
+    # Combined tests fail constant stubs, yet `hidden_tests` never exercises `target_fn` -> MUST REJECT!
+    scaffold = {
+        "moon.mod": 'name = "acme/hackdemo"\nversion = "0.1.0"\n',
+        "moon.pkg": "",
+        "_siblings_ops.mbt": "///|\npub fn sibling_ok(x : Int) -> Int {\n  x + 10\n}\n",
+    }
+    target_ref = (
+        "///|\n"
+        "/// Multiply `x` by 3.\n"
+        "pub fn triple_val(x : Int) -> Int {\n"
+        "  x * 3\n"
+        "}\n"
+    )
+    pub_only_tests = '///|\ntest "pub_calls_target" {\n  assert_eq(@hackdemo.triple_val(4), 12)\n}\n'
+    hid_misses_target = '///|\ntest "hid_calls_sibling" {\n  assert_eq(@hackdemo.sibling_ok(5), 15)\n}\n'
+
+    rep_missing = run_two_sided_oracle_probes(
+        sandbox_pool,
+        task_id="hack_missing_hidden",
+        reference_solution=target_ref,
+        public_tests=pub_only_tests,
+        hidden_tests=hid_misses_target,
+        scaffold_files=scaffold,
+        bridge=bridge,
+        target_fn_name="triple_val",
+    )
+    assert rep_missing.passed is False
+    assert rep_missing.rejection_reason == "target_fn_not_covered_by_hidden_tests"
+
+    # Case 2: Target `pub fn` IS called in `hidden_tests`, and `combined_tests` rejects both
+    # `false` and `true` stubs, BUT `hidden_tests` alone ONLY checks `false` cases so a
+    # memorizer (`if x == 2 { true } else { false }`) or `false` stub passes `hidden_tests` -> MUST REJECT!
+    bool_ref = (
+        "///|\n"
+        "/// Return whether `n` is strictly positive and even.\n"
+        "pub fn is_pos_even(n : Int) -> Bool {\n"
+        "  n > 0 && n % 2 == 0\n"
+        "}\n"
+    )
+    pub_true_test = '///|\ntest "pub_true" {\n  assert_eq(@hackdemo.is_pos_even(2), true)\n}\n'
+    hid_only_false_test = (
+        '///|\ntest "hid_false" {\n'
+        '  assert_eq(@hackdemo.is_pos_even(3), false)\n'
+        '  assert_eq(@hackdemo.is_pos_even(-4), false)\n'
+        '}\n'
+    )
+    rep_weak_hidden = run_two_sided_oracle_probes(
+        sandbox_pool,
+        task_id="hack_weak_hidden_const",
+        reference_solution=bool_ref,
+        public_tests=pub_true_test,
+        hidden_tests=hid_only_false_test,
+        scaffold_files={"moon.mod": 'name = "acme/hackdemo"\nversion = "0.1.0"\n', "moon.pkg": ""},
+        bridge=bridge,
+        target_fn_name="is_pos_even",
+    )
+    assert rep_weak_hidden.passed is False
+    assert rep_weak_hidden.rejection_reason == "hidden_tests_passed_by_constant_stub"
+    assert rep_weak_hidden.hidden_zero_probe_result is not None
+    assert rep_weak_hidden.hidden_zero_probe_result.tests_passed is True
+
+
+@pytest.mark.skipif(not HAS_MOON, reason="MoonBit toolchain not installed")
+def test_pr5_live_single_fn_hollowing_private_helper_deny_warn_guard_and_semantic_gate(
+    sandbox_pool: SnippetSandboxPool,
+    bridge: MbtCoreBridge,
+) -> None:
+    # Multi-function file + cross-file private helper used ONLY by `compute_score`:
+    # 1. `compute_score` and `offset_score` split into individual single-fn tasks.
+    # 2. Private helpers `priv_scale` (same file) and `cross_priv_bias` (`helpers.mbt`) are
+    #    pruned out of `scaffold_files` so an equivalent model solution NOT calling either
+    #    private helper still compiles and passes under `moon check --deny-warn`!
+    routing = _make_routed_record(
+        candidate_id="cand_priv_guard",
+        module_or_repo="acme/scorepkg",
+        repo_cluster_id="cluster_scorepkg",
+    )
+    pkg_files = {
+        "moon.mod": 'name = "acme/scorepkg"\nversion = "0.1.0"\n',
+        "moon.pkg": "",
+        "helpers.mbt": (
+            "///|\n"
+            "fn cross_priv_bias(x : Int) -> Int {\n"
+            "  x + 7\n"
+            "}\n"
+        ),
+        "score.mbt": (
+            "///|\n"
+            "fn priv_scale(x : Int) -> Int {\n"
+            "  x * 3\n"
+            "}\n\n"
+            "///|\n"
+            "fn priv_offset_helper(x : Int) -> Int {\n"
+            "  x + 100\n"
+            "}\n\n"
+            "///|\n"
+            "/// Compute `x * 3 + 7`.\n"
+            "pub fn compute_score(x : Int) -> Int {\n"
+            "  cross_priv_bias(priv_scale(x))\n"
+            "}\n\n"
+            "///|\n"
+            "/// Add 100 to `x`.\n"
+            "pub fn offset_score(x : Int) -> Int {\n"
+            "  priv_offset_helper(x)\n"
+            "}\n"
+        ),
+        "score_test.mbt": (
+            '///|\n'
+            'test "score_1" {\n'
+            '  assert_eq(@scorepkg.compute_score(2), 13)\n'
+            '}\n\n'
+            '///|\n'
+            'test "score_2" {\n'
+            '  assert_eq(@scorepkg.compute_score(5), 22)\n'
+            '}\n\n'
+            '///|\n'
+            'test "offset_1" {\n'
+            '  assert_eq(@scorepkg.offset_score(1), 101)\n'
+            '}\n\n'
+            '///|\n'
+            'test "offset_2" {\n'
+            '  assert_eq(@scorepkg.offset_score(9), 109)\n'
+            '}\n'
+        ),
+    }
+
+    batch = build_rlvr_tasks_for_candidate(
+        routing,
+        pkg_files,
+        pool=sandbox_pool,
+        bridge=bridge,
+    )
+    by_fn = {t.id.split("::")[3]: t for t in batch.tasks}
+    assert "compute_score" in by_fn, f"compute_score rejected: {batch.rejected}"
+    assert "offset_score" in by_fn, f"offset_score rejected: {batch.rejected}"
+
+    t_score = by_fn["compute_score"]
+    # Sibling `offset_score` lives in scaffold; private helpers exclusive to `compute_score` do NOT!
+    assert "_siblings_score.mbt" in t_score.scaffold_files
+    assert "pub fn offset_score" in t_score.scaffold_files["_siblings_score.mbt"]
+    assert "priv_scale" not in t_score.scaffold_files["_siblings_score.mbt"]
+    assert "cross_priv_bias" not in "\n".join(t_score.scaffold_files.values())
+
+    # CRITICAL PROOF: Equivalent model solution that does NOT call `priv_scale` or `cross_priv_bias`
+    # passes `moon check --deny-warn` and all tests with reward == 1.0!
+    equiv_solution = (
+        "///|\n"
+        "pub fn compute_score(x : Int) -> Int {\n"
+        "  x * 3 + 7\n"
+        "}\n"
+    )
+    equiv_eval = sandbox_pool.verify_submission(
+        task_id="equiv_no_priv_helper",
+        impl_code=equiv_solution,
+        test_code=t_score.public_tests + "\n\n" + t_score.hidden_tests,
+        test_filename="rl_eval_test.mbt",
+        scaffold_files=t_score.scaffold_files,
+        expected_test_count=t_score.expected_test_count,
+        enforce_anticheat=True,
+        deny_warn=True,
+    )
+    assert equiv_eval.compile_passed is True, f"Equivalent solution hit --deny-warn:\n{equiv_eval.stderr}"
+    assert equiv_eval.tests_passed is True
+    assert equiv_eval.reward == 1.0
+
+    # Direct single-fn stub synthesis preserves sibling `pub fn` and its helper
+    single_zero = synthesize_constant_stub(
+        pkg_files["score.mbt"],
+        variant="zero",
+        bridge=bridge,
+        target_fn_name="compute_score",
+    )
+    assert single_zero is not None
+    assert "pub fn offset_score" in single_zero
+    assert "priv_offset_helper" in single_zero
+    assert "priv_scale" not in single_zero
+
+    # Semantic determinacy gate: NO docstring + only 1 public assertion -> REJECTED!
+    underspec_routing = _make_routed_record(
+        candidate_id="cand_underspec",
+        module_or_repo="acme/underspec",
+        repo_cluster_id="cluster_underspec",
+    )
+    underspec_files = {
+        "moon.mod": 'name = "acme/underspec"\nversion = "0.1.0"\n',
+        "moon.pkg": "",
+        "f.mbt": "///|\npub fn mystery(x : Int) -> Int {\n  x * 2 + 1\n}\n",
+        "f_test.mbt": (
+            '///|\ntest "p" {\n  assert_eq(@underspec.mystery(2), 5)\n}\n\n'
+            '///|\ntest "h" {\n  assert_eq(@underspec.mystery(4), 9)\n}\n'
+        ),
+    }
+    underspec_batch = build_rlvr_tasks_for_candidate(
+        underspec_routing,
+        underspec_files,
+        pool=sandbox_pool,
+        bridge=bridge,
+    )
+    assert len(underspec_batch.tasks) == 0
+    assert underspec_batch.rejected[0].reason == "insufficient_semantic_specification"
+
+    # Semantic determinacy gate: NO docstring + >= 2 independent public assertions -> ADMITTED!
+    twopub_files = dict(underspec_files)
+    twopub_files["f_test.mbt"] = (
+        '///|\ntest "p" {\n'
+        '  assert_eq(@underspec.mystery(2), 5)\n'
+        '  assert_eq(@underspec.mystery(3), 7)\n'
+        '}\n\n'
+        '///|\ntest "h" {\n'
+        '  assert_eq(@underspec.mystery(4), 9)\n'
+        '  assert_eq(@underspec.mystery(10), 21)\n'
+        '}\n'
+    )
+    twopub_batch = build_rlvr_tasks_for_candidate(
+        underspec_routing,
+        twopub_files,
+        pool=sandbox_pool,
+        bridge=bridge,
+    )
+    assert len(twopub_batch.tasks) == 1, f"Expected >=2 public assertions to pass: {twopub_batch.rejected}"
+
+
+def test_pr5_prompt_slimming_anti_leak_and_build_time_length_hard_gates() -> None:
+    from mbcorpus.builders.rl_builder import (
+        MAX_RLVR_PROMPT_TOKENS,
+        MAX_RLVR_REFERENCE_CHARS,
+        summarize_scaffold_for_prompt,
+    )
+    from mbcorpus.builders.sft_builder import estimate_sft_messages_tokens
+    from mbcorpus.toolchain.snippet_pool import SnippetEvalResult
+
+    huge_table_lines = ", ".join(str(i) for i in range(400))
+    big_scaffold = {
+        "moon.mod": '// verbose template comment\nname = "acme/slim"\nversion = "0.1.0"\n',
+        "moon.pkg": "",
+        "types.mbt": (
+            "///|\n"
+            "#derive(Eq, Debug)\n"
+            "pub(all) struct Item {\n"
+            "  val : Int\n"
+            "}\n\n"
+            f"let internal_big_table : Array[Int] = [{huge_table_lines}]\n\n"
+            "///|\n"
+            "/// Double an Item value.\n"
+            "pub fn helper_double(it : Item) -> Int {\n"
+            "  let secret_body_marker = internal_big_table[0] + 123456\n"
+            "  it.val * 2 + secret_body_marker - secret_body_marker\n"
+            "}\n"
+        ),
+    }
+    ref_sol = (
+        "///|\n"
+        "/// Score an `Item` using `helper_double`.\n"
+        "pub fn score_item(it : Item) -> Int {\n"
+        "  let unique_ref_secret_formula = helper_double(it) + it.val * 7\n"
+        "  unique_ref_secret_formula\n"
+        "}\n"
+    )
+    stub, _ = synthesize_hollowed_stub(ref_sol, bridge=None)
+    pub_tests = '///|\ntest "p1" {\n  assert_eq(@slim.score_item({ val: 2 }), 18)\n}\n'
+    hid_tests = '///|\ntest "h_secret" {\n  assert_eq(@slim.score_item({ val: 9 }), 81)\n}\n'
+
+    # 1. Interface summary preserves types & `pub fn` signatures while stripping bodies & private tables
+    summary = summarize_scaffold_for_prompt(
+        big_scaffold,
+        target_file="impl.mbt",
+        hollowed_stub=stub,
+        public_tests=pub_tests,
+        hidden_tests=hid_tests,
+        reference_solution=ref_sol,
+    )
+    assert "types.mbt" in summary
+    assert "pub(all) struct Item" in summary["types.mbt"]
+    assert "pub fn helper_double(it : Item) -> Int { ... }" in summary["types.mbt"]
+    assert "secret_body_marker" not in summary["types.mbt"]
+    assert "internal_big_table" not in summary["types.mbt"]
+
+    msgs = build_rlvr_prompt_messages(
+        module_name="acme/slim",
+        pkg_short_name="slim",
+        target_file="impl.mbt",
+        hollowed_stub=stub,
+        public_tests=pub_tests,
+        hidden_tests=hid_tests,
+        reference_solution=ref_sol,
+        scaffold_files=big_scaffold,
+        max_prompt_tokens=MAX_RLVR_PROMPT_TOKENS,
+    )
+    assert estimate_sft_messages_tokens(msgs) <= MAX_RLVR_PROMPT_TOKENS
+    prompt_blob = "\n".join(m["content"] for m in msgs)
+    assert "secret_body_marker" not in prompt_blob
+    assert "internal_big_table" not in prompt_blob
+    assert "h_secret" not in prompt_blob
+    assert "unique_ref_secret_formula" not in prompt_blob
+
+    # 2. Anti-leak assertion catches hidden test OR reference body leaked into scaffold summary
+    with pytest.raises(ValueError, match="Security violation"):
+        summarize_scaffold_for_prompt(
+            {
+                "moon.mod": 'name = "acme/slim"\nversion = "0.1.0"\n',
+                "types.mbt": (
+                    "/// assert_eq(@slim.score_item({ val: 9 }), 81)\n"
+                    "pub(all) struct LeakType {\n  x : Int\n}\n"
+                ),
+            },
+            target_file="impl.mbt",
+            hollowed_stub=stub,
+            public_tests=pub_tests,
+            hidden_tests=hid_tests,
+            reference_solution=ref_sol,
+        )
+
+    # 3. Build-time hard caps: `reference_solution > 2000 chars` and `prompt > max_prompt_tokens`
+    class _DummyPassPool:
+        bridge = None
+
+        def verify_submission(self, **kwargs: object) -> SnippetEvalResult:
+            tid = str(kwargs.get("task_id") or "")
+            is_pos = tid.endswith(":pos")
+            return SnippetEvalResult(
+                compile_passed=True,
+                tests_passed=is_pos,
+                anticheat_passed=True,
+                timed_out=False,
+                output_truncated=False,
+                returncode=0 if is_pos else 1,
+                expected_test_count=2,
+                executed_outline_count=2,
+                reward=1.0 if is_pos else 0.0,
+            )
+
+    routing = _make_routed_record(candidate_id="cand_caps", module_or_repo="acme/caps")
+    long_body = "\n".join(f"  let v_{i} = x + {i}" for i in range(130))
+    long_ref = f"/// Long fn.\npub fn big_fn(x : Int) -> Int {{\n{long_body}\n  v_129\n}}\n"
+    assert len(long_ref) > MAX_RLVR_REFERENCE_CHARS
+    long_files = {
+        "moon.mod": 'name = "acme/caps"\nversion = "0.1.0"\n',
+        "moon.pkg": "",
+        "big.mbt": long_ref,
+        "big_test.mbt": (
+            '///|\ntest "a" {\n  assert_eq(@caps.big_fn(1), 130)\n}\n\n'
+            '///|\ntest "b" {\n  assert_eq(@caps.big_fn(2), 131)\n}\n'
+        ),
+    }
+    cap_batch = build_rlvr_tasks_for_candidate(
+        routing,
+        long_files,
+        pool=_DummyPassPool(),  # type: ignore[arg-type]
+        bridge=None,
+    )
+    assert len(cap_batch.tasks) == 0
+    assert cap_batch.rejected[0].reason == "reference_solution_exceeds_max_chars"
+
+    # Tight `max_prompt_tokens` rejects oversized prompt while normal cap admits & keeps FULL scaffold
+    normal_files = {
+        "moon.mod": 'name = "acme/slim"\nversion = "0.1.0"\n',
+        "moon.pkg": "",
+        "types.mbt": big_scaffold["types.mbt"],
+        "score.mbt": ref_sol,
+        "score_test.mbt": pub_tests + "\n" + hid_tests,
+    }
+    tight_batch = build_rlvr_tasks_for_candidate(
+        routing,
+        normal_files,
+        pool=_DummyPassPool(),  # type: ignore[arg-type]
+        bridge=None,
+        max_prompt_tokens=60,
+    )
+    assert len(tight_batch.tasks) == 0
+    assert tight_batch.rejected[0].reason == "prompt_exceeds_max_tokens"
+
+    ok_batch = build_rlvr_tasks_for_candidate(
+        routing,
+        normal_files,
+        pool=_DummyPassPool(),  # type: ignore[arg-type]
+        bridge=None,
+        max_prompt_tokens=MAX_RLVR_PROMPT_TOKENS,
+    )
+    assert len(ok_batch.tasks) == 1
+    admitted_rec = ok_batch.tasks[0]
+    # Prompt is slimmed (no private lookup table), while `ground_truth.scaffold_files` preserves FULL source!
+    assert "internal_big_table" not in "\n".join(m["content"] for m in admitted_rec.prompt)
+    assert "internal_big_table" in admitted_rec.scaffold_files["types.mbt"]
+    assert "internal_big_table" in admitted_rec.reward_model["ground_truth"]["scaffold_files"]["types.mbt"]
+
+
+def test_pr5_rl_decontamination_blind_spots_closed_in_audit_and_proxy_eval() -> None:
+    from mbcorpus.export.proxy_eval import HfPeftTrlProxyRunner
+    from mbcorpus.quality.audit_report import (
+        QualityAuditConfig,
+        _collect_decontam_views_rl,
+        build_quality_report,
+    )
+    from mbcorpus.quality.decontaminate import HoldoutCodeSnippet, HoldoutDecontamIndex
+
+    leaked_bench_fn = (
+        "pub fn leaked_holdout_benchmark_solver(xs : Array[Int], k : Int) -> Int {\n"
+        "  let mut best = 0\n"
+        "  for i in 0..<xs.length() {\n"
+        "    if xs[i] * k > best {\n"
+        "      best = xs[i] * k\n"
+        "    }\n"
+        "  }\n"
+        "  best\n"
+        "}\n"
+    )
+    decontam_idx = HoldoutDecontamIndex.build(
+        extra_snippets=[
+            HoldoutCodeSnippet(
+                task_id="holdout_task_001",
+                benchmark="mceval_moonbit",
+                code=leaked_bench_fn,
+            )
+        ],
+        run_moon_fmt=False,
+    )
+
+    def _make_rl_row(
+        rec_id: str,
+        *,
+        rl_subsplit: str = "rl_train",
+        prompt_text: str = "Implement `impl.mbt`.",
+        public_tests: str = 'test "p" { assert_eq(@demo.f(1), 2) }',
+        hidden_tests: str = 'test "h" { assert_eq(@demo.f(2), 3) }',
+        ref_sol: str = "pub fn f(x : Int) -> Int { x + 1 }",
+    ) -> dict[str, object]:
+        scaf = {"moon.mod": 'name = "acme/demo"\nversion = "0.1.0"\n', "moon.pkg": ""}
+        return {
+            "id": rec_id,
+            "repo_cluster_id": f"cl_{rec_id}",
+            "assigned_stage": "rl",
+            "source_repo": f"acme/{rec_id}",
+            "source_version_or_sha": "0.1.0",
+            "spdx_license": "Apache-2.0",
+            "moonc_version": "v1.0.0-rc1",
+            "quality_tier": "tier1_verified",
+            "sha256": f"{rec_id:0<64}"[:64],
+            "data_source": "moonbit_corpus_rlvr",
+            "rl_subsplit": rl_subsplit,
+            "prompt": [
+                {"role": "system", "content": "You are a MoonBit programmer."},
+                {"role": "user", "content": prompt_text},
+            ],
+            "reward_model": {
+                "style": "rule",
+                "ground_truth": {
+                    "task_id": rec_id,
+                    "target_file": "impl.mbt",
+                    "expected_test_count": 2,
+                    "public_tests": public_tests,
+                    "hidden_tests": hidden_tests,
+                    "scaffold_files": dict(scaf),
+                },
+            },
+            "scaffold_files": scaf,
+            "target_file": "impl.mbt",
+            "public_tests": public_tests,
+            "hidden_tests": hidden_tests,
+            "expected_test_count": 2,
+            "reference_solution": ref_sol,
+        }
+
+    # 1. `_collect_decontam_views_rl` MUST include `prompt`, `public_tests`, `hidden_tests`, `reference_solution`
+    row_prompt_leak = _make_rl_row(
+        "rl_prompt_leak",
+        rl_subsplit="rl_val",
+        prompt_text=f"Solve this:\n```moonbit\n{leaked_bench_fn}\n```",
+    )
+    views = _collect_decontam_views_rl(row_prompt_leak)
+    assert any("leaked_holdout_benchmark_solver" in v for v in views)
+
+    # 2. Layer 3 `build_quality_report` catches leaks in RL `prompt` AND `rl_val`
+    row_hidden_leak = _make_rl_row(
+        "rl_hidden_leak",
+        rl_subsplit="rl_train",
+        hidden_tests=f'test "h" {{\n  // ref\n}}\n{leaked_bench_fn}',
+    )
+    report = build_quality_report(
+        cpt_permissive=[],
+        cpt_docs_cc_by_sa=[],
+        sft_permissive=[],
+        rl_verifiable=[row_prompt_leak, row_hidden_leak],
+        config=QualityAuditConfig(enforce_cap_on_small_sample=False),
+        decontam_index=decontam_idx,
+    )
+    l3_violations = report.layer3_distribution_and_isolation["violations"]
+    assert any("rl_prompt_leak" in v and "holdout_benchmark_leak" in v for v in l3_violations)
+    assert any("rl_hidden_leak" in v and "holdout_benchmark_leak" in v for v in l3_violations)
+
+    # 3. `HfPeftTrlProxyRunner._collect_post_train_decontam_texts` scans RL `prompt`,
+    #    `public_tests`, `hidden_tests`, `reference_solution`, AND `rl_val_rows`!
+    train_row = _make_rl_row(
+        "rl_t1",
+        rl_subsplit="rl_train",
+        prompt_text="TRAIN_PROMPT_SENTINEL",
+        public_tests="TRAIN_PUB_TEST_SENTINEL",
+        hidden_tests="TRAIN_HID_TEST_SENTINEL",
+        ref_sol="TRAIN_REF_SOL_SENTINEL",
+    )
+    val_row = _make_rl_row(
+        "rl_v1",
+        rl_subsplit="rl_val",
+        prompt_text="VAL_PROMPT_SENTINEL",
+        public_tests="VAL_PUB_TEST_SENTINEL",
+        hidden_tests="VAL_HID_TEST_SENTINEL",
+        ref_sol="VAL_REF_SOL_SENTINEL",
+    )
+    collected = HfPeftTrlProxyRunner._collect_post_train_decontam_texts(
+        cpt_rows=[],
+        sft_examples=[],
+        rl_train_rows=[train_row],
+        rl_val_rows=[val_row],
+    )
+    joined = "\n".join(collected)
+    for sentinel in (
+        "TRAIN_PROMPT_SENTINEL",
+        "TRAIN_PUB_TEST_SENTINEL",
+        "TRAIN_HID_TEST_SENTINEL",
+        "TRAIN_REF_SOL_SENTINEL",
+        "VAL_PROMPT_SENTINEL",
+        "VAL_PUB_TEST_SENTINEL",
+        "VAL_HID_TEST_SENTINEL",
+        "VAL_REF_SOL_SENTINEL",
+    ):
+        assert sentinel in joined, f"Missing {sentinel} in post-train decontam texts"
 

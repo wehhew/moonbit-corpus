@@ -2167,16 +2167,50 @@ class HfPeftTrlProxyRunner:
         cpt_rows: Sequence[Mapping[str, Any]],
         sft_examples: Sequence[Mapping[str, Any]],
         rl_train_rows: Sequence[Mapping[str, Any]],
+        rl_val_rows: Sequence[Mapping[str, Any]] = (),
     ) -> list[str]:
-        """Collect all training texts across CPT, ALL SFT `user + assistant` turns, and RL train."""
+        """Collect all texts across CPT, ALL SFT `user + assistant` turns, and ALL RL (`rl_train` + `rl_val`) fields."""
         texts: list[str] = [str(r["text"]) for r in cpt_rows if r.get("text")]
         for ex in sft_examples:
             for msg in ex.get("messages") or ():
                 if isinstance(msg, Mapping) and msg.get("role") in ("user", "assistant") and msg.get("content"):
                     texts.append(str(msg["content"]))
+
+        def _append_rl_row(r: Mapping[str, Any]) -> None:
+            raw_prompt = r.get("prompt")
+            if isinstance(raw_prompt, str) and raw_prompt.strip():
+                texts.append(raw_prompt)
+            elif isinstance(raw_prompt, Sequence) and not isinstance(raw_prompt, (str, bytes)):
+                for msg in raw_prompt:
+                    if isinstance(msg, Mapping) and msg.get("content"):
+                        texts.append(str(msg["content"]))
+            for field_name in ("reference_solution", "public_tests", "hidden_tests"):
+                val = r.get(field_name)
+                if isinstance(val, str) and val.strip():
+                    texts.append(val)
+            rm = r.get("reward_model")
+            if isinstance(rm, Mapping):
+                gt = rm.get("ground_truth")
+                if isinstance(gt, Mapping):
+                    for gt_field in ("public_tests", "hidden_tests"):
+                        gval = gt.get(gt_field)
+                        if isinstance(gval, str) and gval.strip():
+                            texts.append(gval)
+                    gt_scaf = gt.get("scaffold_files")
+                    if isinstance(gt_scaf, Mapping):
+                        for rel_p, body in sorted(gt_scaf.items()):
+                            if str(rel_p).lower().endswith((".mbt", ".mbti")) and isinstance(body, str) and body.strip():
+                                texts.append(body)
+            scaf = r.get("scaffold_files")
+            if isinstance(scaf, Mapping):
+                for rel_p, body in sorted(scaf.items()):
+                    if str(rel_p).lower().endswith((".mbt", ".mbti")) and isinstance(body, str) and body.strip():
+                        texts.append(body)
+
         for r in rl_train_rows:
-            if r.get("reference_solution"):
-                texts.append(str(r["reference_solution"]))
+            _append_rl_row(r)
+        for r in rl_val_rows:
+            _append_rl_row(r)
         return texts
 
     @staticmethod
@@ -3152,7 +3186,10 @@ class HfPeftTrlProxyRunner:
             all_training_texts: list[str] = []
             if not self.config.skip_post_train_decontam:
                 all_training_texts = self._collect_post_train_decontam_texts(
-                    splits.cpt_rows, sft_examples, splits.rl_train_rows
+                    splits.cpt_rows,
+                    sft_examples,
+                    splits.rl_train_rows,
+                    splits.rl_val_rows,
                 )
 
             verdict = evaluate_ablation_progression(

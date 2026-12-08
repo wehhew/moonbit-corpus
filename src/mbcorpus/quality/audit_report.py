@@ -546,6 +546,72 @@ def _collect_doc_code_views_rl(row: Mapping[str, Any]) -> tuple[list[str], list[
     return mbt_views, mbti_views
 
 
+def _collect_decontam_views_rl(row: Mapping[str, Any]) -> list[str]:
+    """Collect ALL decontam views from an RL row (`rl_train` or `rl_val`):
+    `prompt` (all turns + fenced blocks), `public_tests`, `hidden_tests`,
+    `reference_solution`, `scaffold_files`, and `reward_model.ground_truth`.
+    """
+    views: list[str] = []
+    seen: set[str] = set()
+
+    def _add(val: str) -> None:
+        norm = _normalize_lf(val)
+        if norm.strip() and norm not in seen:
+            seen.add(norm)
+            views.append(norm)
+
+    raw_prompt = row.get("prompt")
+    if isinstance(raw_prompt, str):
+        for blk in extract_moonbit_code_blocks(raw_prompt):
+            _add(blk)
+        for m in _FENCED_BLOCK_ANY_RE.finditer(raw_prompt):
+            _add(m.group("body"))
+        _add(raw_prompt)
+    else:
+        for msg in _to_python_list(raw_prompt):
+            if not isinstance(msg, Mapping):
+                continue
+            content = str(msg.get("content") or "")
+            if not content.strip():
+                continue
+            for blk in extract_moonbit_code_blocks(content):
+                _add(blk)
+            for m in _FENCED_BLOCK_ANY_RE.finditer(content):
+                _add(m.group("body"))
+            _add(content)
+
+    for key in ("reference_solution", "public_tests", "hidden_tests"):
+        val = str(row.get(key) or "")
+        if val.strip():
+            _add(val)
+
+    rm = row.get("reward_model")
+    if isinstance(rm, Mapping):
+        gt = rm.get("ground_truth")
+        if isinstance(gt, Mapping):
+            for key in ("public_tests", "hidden_tests"):
+                val = str(gt.get(key) or "")
+                if val.strip():
+                    _add(val)
+            try:
+                gt_scaffolds = _coerce_scaffold_files(gt.get("scaffold_files"))
+            except ValueError:
+                gt_scaffolds = {}
+            for rel_p, body in sorted(gt_scaffolds.items()):
+                if rel_p.lower().endswith((".mbt", ".mbti")):
+                    _add(body)
+
+    try:
+        scaffolds = _coerce_scaffold_files(row.get("scaffold_files"))
+    except ValueError:
+        scaffolds = {}
+    for rel_p, body in sorted(scaffolds.items()):
+        if rel_p.lower().endswith((".mbt", ".mbti")):
+            _add(body)
+
+    return views
+
+
 def _audit_sft_record_layer4(row: Mapping[str, Any]) -> dict[str, list[str]]:
     """Inspect a single SFT record's prompt and assistant code blocks for Gate 4 antipatterns."""
     rec_id = str(row.get("id") or "<unknown>")
@@ -1337,8 +1403,8 @@ def build_quality_report(
                             if hits:
                                 break
                     else:
-                        mbt_v, _ = _collect_doc_code_views_rl(r)
-                        for b_i, code_v in enumerate(mbt_v):
+                        rl_decontam_views = _collect_decontam_views_rl(r)
+                        for b_i, code_v in enumerate(rl_decontam_views):
                             hits = decontam_index.audit_code_text(
                                 code_v, rel_path=f"rl_{b_i}.mbt"
                             )
