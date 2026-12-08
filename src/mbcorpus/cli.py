@@ -180,9 +180,14 @@ def _cmd_proxy_eval(args: argparse.Namespace) -> int:
             bf16=not bool(args.no_bf16),
             fp16=not bool(getattr(args, "no_fp16", False)),
             load_in_4bit=bool(getattr(args, "load_in_4bit", False)),
+            grpo_load_in_4bit=bool(getattr(args, "grpo_load_in_4bit", False)),
+            grpo_optim=getattr(args, "grpo_optim", None),
+            grpo_grad_accum=getattr(args, "grpo_grad_accum", None),
             gradient_checkpointing=bool(getattr(args, "gradient_checkpointing", False)),
             max_eval_tasks=getattr(args, "max_eval_tasks", None),
             eval_batch_size=int(getattr(args, "eval_batch_size", 16)),
+            eval_num_samples=int(getattr(args, "eval_num_samples", 1)),
+            eval_temperature=float(getattr(args, "eval_temperature", 0.0)),
             use_vllm_eval=not bool(getattr(args, "no_vllm_eval", False)),
             vllm_gpu_memory_utilization=float(getattr(args, "vllm_gpu_memory_utilization", 0.75)),
             vllm_enforce_eager=bool(getattr(args, "vllm_enforce_eager", False)),
@@ -196,6 +201,14 @@ def _cmd_proxy_eval(args: argparse.Namespace) -> int:
             grpo_max_completion_length=getattr(args, "grpo_max_completion_length", None),
             pack_cpt_sequences=not bool(getattr(args, "no_pack_cpt", False)),
             grpo_num_generations=int(getattr(args, "grpo_num_generations", 4)),
+            skip_cpt=bool(getattr(args, "skip_cpt", False)),
+            baseline_use_chat_template=bool(getattr(args, "baseline_use_chat_template", False)),
+            merge_cpt_before_sft=bool(getattr(args, "merge_cpt_before_sft", False)),
+            save_steps=int(getattr(args, "save_steps", 0)),
+            cpt_save_steps=getattr(args, "cpt_save_steps", None),
+            sft_save_steps=getattr(args, "sft_save_steps", None),
+            rlvr_save_steps=getattr(args, "rlvr_save_steps", None),
+            save_total_limit=int(getattr(args, "save_total_limit", 2)),
             resume=not bool(getattr(args, "no_resume", False)),
             skip_post_train_decontam=bool(getattr(args, "skip_post_train_decontam", False)),
             sandbox_pool_size=int(getattr(args, "sandbox_pool_size", 0)),
@@ -607,18 +620,31 @@ def build_parser() -> argparse.ArgumentParser:
     p_prx.add_argument("--max-new-tokens", type=int, default=512, help="Max generated tokens for holdout eval")
     p_prx.add_argument("--grpo-max-completion-length", type=int, default=None, help="Optional separate max completion length for GRPO RLVR (defaults to --max-new-tokens)")
     p_prx.add_argument("--grpo-num-generations", type=int, default=4, help="GRPO group size G")
+    p_prx.add_argument("--grpo-load-in-4bit", action="store_true", help="Enable BF16 SFT -> 4-bit NF4 QLoRA GRPO -> BF16 eval weight handoff (incompatible with --use-vllm-grpo)")
+    p_prx.add_argument("--grpo-optim", default=None, help="Optional GRPO optimizer name (e.g. paged_adamw_8bit; auto-selected when --grpo-load-in-4bit is enabled)")
+    p_prx.add_argument("--grpo-grad-accum", type=int, default=None, help="Explicit GRPO gradient_accumulation_steps overriding the default scaling formula")
     p_prx.add_argument("--no-bf16", action="store_true", help="Disable BF16 mixed precision")
     p_prx.add_argument("--no-fp16", action="store_true", help="Disable FP16 fallback on non-BF16 GPUs (e.g. Colab T4)")
     p_prx.add_argument("--load-in-4bit", action="store_true", help="Enable 4-bit NF4 QLoRA loading (e.g. 12B on 40GB)")
     p_prx.add_argument("--gradient-checkpointing", action="store_true", help="Enable gradient checkpointing to save GPU VRAM")
     p_prx.add_argument("--max-eval-tasks", type=int, default=None, help="Optional stratified holdout task cap for fast pilot evals")
     p_prx.add_argument("--eval-batch-size", type=int, default=16, help="Batch size for HF fallback greedy evaluation")
+    p_prx.add_argument("--eval-num-samples", type=int, default=1, help="Number of completions per task for holdout evaluation (pass@1 / pass@n)")
+    p_prx.add_argument("--eval-temperature", type=float, default=0.0, help="Sampling temperature for holdout evaluation (0.0 for greedy)")
     p_prx.add_argument("--no-vllm-eval", action="store_true", help="Disable isolated vLLM batch eval and force HF batched generate")
     p_prx.add_argument("--vllm-gpu-memory-utilization", type=float, default=0.75, help="GPU memory fraction for vLLM eval worker")
     p_prx.add_argument("--vllm-enforce-eager", action="store_true", help="Pass --enforce-eager to vLLM eval worker")
     p_prx.add_argument("--use-vllm-grpo", action="store_true", help="Enable TRL GRPOConfig(use_vllm=True) when supported")
     p_prx.add_argument("--grpo-vllm-mode", default="colocate", help="TRL GRPO vLLM mode ('colocate' or 'server')")
     p_prx.add_argument("--grpo-vllm-gpu-memory-utilization", type=float, default=0.35, help="GPU memory fraction for colocated GRPO vLLM")
+    p_prx.add_argument("--skip-cpt", action="store_true", help="Skip Stage 2 CPT cleanly for SFT-only ablation (never runs Trainer with max_steps=0)")
+    p_prx.add_argument("--baseline-use-chat-template", action="store_true", help="Evaluate baseline with chat template and chat-aligned val_ppl")
+    p_prx.add_argument("--merge-cpt-before-sft", action="store_true", help="Merge CPT LoRA into a persisted BF16 base directory before attaching a fresh SFT LoRA")
+    p_prx.add_argument("--save-steps", type=int, default=0, help="Default step checkpoint interval across stages (0 = disable step checkpoints)")
+    p_prx.add_argument("--cpt-save-steps", type=int, default=None, help="Optional CPT step checkpoint interval override (e.g. 100)")
+    p_prx.add_argument("--sft-save-steps", type=int, default=None, help="Optional SFT step checkpoint interval override (e.g. 50)")
+    p_prx.add_argument("--rlvr-save-steps", type=int, default=None, help="Optional GRPO RLVR step checkpoint interval override (e.g. 20)")
+    p_prx.add_argument("--save-total-limit", type=int, default=2, help="Maximum retained step checkpoints per stage")
     p_prx.add_argument("--no-pack-cpt", action="store_true", help="Disable token-level CPT packing/windowing")
     p_prx.add_argument("--no-resume", action="store_true", help="Ignore cached stage checkpoints/metrics and run from scratch")
     p_prx.add_argument("--skip-post-train-decontam", action="store_true", help="Skip post-train full corpus decontam rescan when Stage 6 QA already passed")

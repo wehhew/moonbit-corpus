@@ -65,7 +65,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--max-lora-rank", type=int, default=64, help="Maximum LoRA rank")
     parser.add_argument("--dtype", default="bfloat16", help="vLLM dtype (bfloat16, float16, auto)")
     parser.add_argument("--max-model-len", type=int, default=4096, help="Maximum context length")
-    parser.add_argument("--max-new-tokens", type=int, default=512, help="Greedy max_tokens")
+    parser.add_argument("--max-new-tokens", type=int, default=512, help="Max generated tokens per completion")
+    parser.add_argument("--num-samples", type=int, default=1, help="Number of completions per prompt (n)")
+    parser.add_argument("--temperature", type=float, default=0.0, help="Sampling temperature (0.0 for greedy)")
     parser.add_argument(
         "--gpu-memory-utilization",
         type=float,
@@ -139,8 +141,16 @@ def main(argv: list[str] | None = None) -> int:
         tok = None
     safe_prompts = _truncate_prompts_to_budget(prompts, tok, max_prompt_tokens)
 
+    num_samples = max(1, int(args.num_samples))
+    temperature = float(args.temperature)
+    if num_samples > 1 and temperature <= 0.0:
+        raise ValueError(
+            f"--num-samples={num_samples} (> 1) requires --temperature > 0.0, got {temperature}"
+        )
+
     sampling_params = SamplingParams(
-        temperature=0.0,
+        n=num_samples,
+        temperature=temperature,
         max_tokens=int(args.max_new_tokens),
         stop_token_ids=stop_ids if stop_ids else None,
         skip_special_tokens=True,
@@ -154,8 +164,12 @@ def main(argv: list[str] | None = None) -> int:
     out_path.parent.mkdir(parents=True, exist_ok=True)
     with out_path.open("w", encoding="utf-8", newline="\n") as fh:
         for tid, req_out in zip(task_ids, outputs):
-            comp = req_out.outputs[0].text if req_out.outputs else ""
-            fh.write(json.dumps({"task_id": tid, "completion": comp}, ensure_ascii=False) + "\n")
+            comps = [str(o.text) for o in (req_out.outputs or [])]
+            first_comp = comps[0] if comps else ""
+            row_out: dict[str, Any] = {"task_id": tid, "completion": first_comp}
+            if num_samples > 1 or len(comps) > 1:
+                row_out["completions"] = comps if comps else [""]
+            fh.write(json.dumps(row_out, ensure_ascii=False) + "\n")
 
     return 0
 
