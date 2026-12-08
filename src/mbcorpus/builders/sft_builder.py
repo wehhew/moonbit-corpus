@@ -520,6 +520,18 @@ def has_legacy_bang_call(code_or_sig: str) -> bool:
     return False
 
 
+_FORBIDDEN_COMPILER_ATTR_RE = re.compile(
+    r"#\s*(?:warnings\b|coverage\s*\.\s*skip\b|cfg\b)"
+)
+_CFG_ATTR_RE = re.compile(r"#\s*cfg\b")
+
+
+def has_cfg_attribute(code_or_sig: str) -> bool:
+    """Return `True` if `code_or_sig` contains any `#cfg(...)` attribute outside comments/strings."""
+    scrubbed = _strip_comments_and_strings_keep_layout(code_or_sig)
+    return bool(_CFG_ATTR_RE.search(scrubbed))
+
+
 def scan_sft_antipatterns(
     code: str,
     *,
@@ -540,9 +552,11 @@ def scan_sft_antipatterns(
     parse_err = False
     violations: list[str] = []
 
+    anticheat_checked = False
     if bridge is not None:
         try:
             ac = bridge.scan_anticheat(filename, norm, allow_abort=allow_abort)
+            anticheat_checked = True
             if ac.get("has_double_option_antipattern"):
                 double_opt = True
             if ac.get("has_parse_error"):
@@ -562,13 +576,16 @@ def scan_sft_antipatterns(
                 legacy_bang = True
         except (FileNotFoundError, RuntimeError):
             pass
-    else:
+
+    if not anticheat_checked:
         if not allow_tests and _TOP_TEST_DECL_RE.search(scrubbed):
             violations.append("forbidden_test_block_in_impl")
         if re.search(r"(?m)^\s*(?:pub\s+)?extern\b", scrubbed):
             violations.append("forbidden_extern_ffi")
-        if re.search(r"#\s*(?:warnings|coverage\.skip)\b", norm):
+        if _FORBIDDEN_COMPILER_ATTR_RE.search(scrubbed):
             violations.append("forbidden_compiler_attribute")
+    elif _FORBIDDEN_COMPILER_ATTR_RE.search(scrubbed) and "forbidden_compiler_attribute" not in violations:
+        violations.append("forbidden_compiler_attribute")
 
     if parse_err and "parse_or_lexical_error" not in violations:
         violations.append("parse_or_lexical_error")
@@ -1516,7 +1533,9 @@ def build_docstring_to_code_pairs(
             user_content = "\n\n".join(prompt_sections)
             prompt_mbt_blocks = extract_moonbit_code_blocks(user_content)
             if any(
-                has_legacy_bang_call(blk) or has_double_option_antipattern(blk)
+                has_legacy_bang_call(blk)
+                or has_double_option_antipattern(blk)
+                or has_cfg_attribute(blk)
                 for blk in prompt_mbt_blocks
             ):
                 continue
@@ -1716,6 +1735,8 @@ def build_compiler_repair_pairs(
             continue
         raw_code = _normalize_lf(cf.content)
         if not raw_code.strip():
+            continue
+        if has_cfg_attribute(raw_code):
             continue
         if decontam_index is not None and decontam_index.audit_code_text(raw_code, rel_path=rel):
             continue
@@ -2225,14 +2246,28 @@ def verify_sft_records(
                 raise AssertionError(
                     f"Record {rec_id} prompt Target Signature contains legacy bang syntax: {sig_txt!r}"
                 )
+            if has_cfg_attribute(sig_txt):
+                raise AssertionError(
+                    f"Record {rec_id} prompt Target Signature contains forbidden #cfg attribute: {sig_txt!r}"
+                )
             if task_type == "docstring_to_code" and not signature_preserves_parameter_names(sig_txt):
                 raise AssertionError(
                     f"Record {rec_id} prompt Target Signature erased parameter names: {sig_txt!r}"
                 )
 
         if context_code:
-            if has_double_option_antipattern(context_code) or has_legacy_bang_call(context_code):
+            if (
+                has_double_option_antipattern(context_code)
+                or has_legacy_bang_call(context_code)
+                or has_cfg_attribute(context_code)
+            ):
                 raise AssertionError(f"Record {rec_id} Context Declarations contain banned syntax")
+
+        for u_blk in extract_moonbit_code_blocks(combined_user):
+            if has_cfg_attribute(u_blk):
+                raise AssertionError(
+                    f"Record {rec_id} user prompt MoonBit block contains forbidden #cfg attribute"
+                )
 
         assistant_blocks: list[str] = []
         for atxt in assistant_texts:

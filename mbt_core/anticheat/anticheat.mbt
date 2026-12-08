@@ -87,6 +87,7 @@ pub fn scan_candidate(
         }
         if full == "coverage.skip" ||
           attr_name == "warnings" ||
+          attr_name == "cfg" ||
           attr_raw.contains("coverage.skip") ||
           attr_raw.contains("warnings") {
           has_suppressed_attrs = true
