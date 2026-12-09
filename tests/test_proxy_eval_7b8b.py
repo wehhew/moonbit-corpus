@@ -2276,20 +2276,31 @@ def test_pr6_multisample_vllm_hf_mcnemar_and_scripts_cli(
     assert any("liger-kernel" in d and "sys_platform == 'linux'" in d for d in train_deps)
 
 
-def test_encode_sft_masked_chat_supervises_trailing_im_end_token() -> None:
-    """Verify `_encode_sft_masked_chat` supervises trailing `<|im_end|>` in `labels` for ChatML SFT."""
+def test_encode_sft_masked_chat_base_and_instruct_eos_supervision() -> None:
+    """Verify Option A base-EOS supervision & `val_ppl` alignment:
+      1. Base model (`eos_token_id=151643`, ChatML tail `[151645, 198]`): trailing
+         `[<|im_end|>, \\n]` is cleanly replaced with `[151643]` (no trailing `\\n`,
+         no untrained `151645` in final assistant labels) for both single- and multi-turn SFT.
+      2. Instruct model (`eos_token_id=151645`): ChatML tail `[151645, 198]` is preserved untouched.
+      3. `prepare_rl_val_perplexity_pairs` + `_encode_val_ppl_target_ids` align EOS directly after
+         closing ```` ``` ```` for both Base (`151643`) and Instruct (`151645`) with zero double-EOS.
+    """
+    from mbcorpus.export.proxy_eval import prepare_rl_val_perplexity_pairs
 
     class _ChatMLStopTokenizer:
-        eos_token_id = 151643
         unk_token_id = 0
         chat_template = "chatml"
 
-        def __init__(self) -> None:
+        def __init__(self, *, eos_token_id: int) -> None:
+            self.eos_token_id = eos_token_id
             self._s2i: dict[str, int] = {
                 "<|endoftext|>": 151643,
                 "<|im_start|>": 151644,
                 "<|im_end|>": 151645,
+                "\n": 198,
+                "```": 73594,
             }
+            self._i2s: dict[int, str] = {v: k for k, v in self._s2i.items()}
 
         def convert_tokens_to_ids(self, tok: str) -> int:
             return self._s2i.get(tok, self.unk_token_id)
@@ -2302,39 +2313,43 @@ def test_encode_sft_masked_chat_supervises_trailing_im_end_token() -> None:
             add_generation_prompt: bool = False,
         ) -> str:
             _ = tokenize
-            parts = [f"<|im_start|> {m['role']}\n{m['content']} <|im_end|>" for m in msgs]
+            parts = [f"<|im_start|>{m['role']}\n{m['content']}<|im_end|>" for m in msgs]
             if add_generation_prompt:
-                parts.append("<|im_start|> assistant\n")
+                parts.append("<|im_start|>assistant\n")
             return "\n".join(parts) + "\n"
 
         def encode(self, text: str, *, add_special_tokens: bool = False) -> list[int]:
             _ = add_special_tokens
             ids: list[int] = []
-            for piece in re.findall(r"<\|[^|]+\|>|\S+|\s+", text):
+            for piece in re.findall(r"<\|[^|]+\|>|```|\n|[^\s`<]+|[ \t]+", text):
                 tid = self._s2i.get(piece)
                 if tid is None:
-                    tid = len(self._s2i) + 100
+                    tid = len(self._s2i) + 200
                     self._s2i[piece] = tid
+                    self._i2s[tid] = piece
                 ids.append(tid)
             return ids
 
-    tok = _ChatMLStopTokenizer()
-    assert HfPeftTrlProxyRunner._collect_stop_token_ids(tok) == [151643, 151645]
+        def decode(self, ids: Any, *, skip_special_tokens: bool = False) -> str:
+            _ = skip_special_tokens
+            return "".join(self._i2s.get(int(i), "") for i in ids)
+
+    # 1. Base model (eos=151643, ChatML end=151645 + \n=198)
+    base_tok = _ChatMLStopTokenizer(eos_token_id=151643)
+    assert HfPeftTrlProxyRunner._collect_stop_token_ids(base_tok) == [151643, 151645]
 
     single_msgs = [
         {"role": "system", "content": "You are a MoonBit expert."},
         {"role": "user", "content": "Write add(a, b)."},
         {"role": "assistant", "content": "```moonbit\npub fn add(a : Int, b : Int) -> Int { a + b }\n```"},
     ]
-    enc_single = HfPeftTrlProxyRunner._encode_sft_masked_chat(tok, single_msgs, max_seq_length=256)
-    assert enc_single is not None
-    assert 151645 in enc_single["input_ids"]
-    # The final assistant `<|im_end|>` must be supervised (non--100) in labels!
-    im_end_positions = [i for i, tid in enumerate(enc_single["input_ids"]) if tid == 151645]
-    assert len(im_end_positions) == 3  # system, user, assistant
-    assert enc_single["labels"][im_end_positions[0]] == -100
-    assert enc_single["labels"][im_end_positions[1]] == -100
-    assert enc_single["labels"][im_end_positions[2]] == 151645
+    enc_base_single = HfPeftTrlProxyRunner._encode_sft_masked_chat(base_tok, single_msgs, max_seq_length=256)
+    assert enc_base_single is not None
+    # Final tokens must be [..., 73594 ('```'), 151643 ('<|endoftext|>')] with NO trailing 198 or 151645!
+    assert enc_base_single["input_ids"][-2:] == [73594, 151643]
+    assert enc_base_single["labels"][-2:] == [73594, 151643]
+    supervised_base = [lbl for lbl in enc_base_single["labels"] if lbl != -100]
+    assert 151645 not in supervised_base
 
     multi_msgs = [
         {"role": "system", "content": "You are a MoonBit expert."},
@@ -2343,12 +2358,41 @@ def test_encode_sft_masked_chat_supervises_trailing_im_end_token() -> None:
         {"role": "user", "content": "ERROR [E3002] parse error"},
         {"role": "assistant", "content": "```moonbit\npub fn add(a : Int, b : Int) -> Int { a + b }\n```"},
     ]
-    enc_multi = HfPeftTrlProxyRunner._encode_sft_masked_chat(tok, multi_msgs, max_seq_length=512)
-    assert enc_multi is not None
-    mt_im_end_pos = [i for i, tid in enumerate(enc_multi["input_ids"]) if tid == 151645]
-    assert len(mt_im_end_pos) == 5
-    assert all(enc_multi["labels"][pos] == -100 for pos in mt_im_end_pos[:-1])
-    assert enc_multi["labels"][mt_im_end_pos[-1]] == 151645
+    enc_base_multi = HfPeftTrlProxyRunner._encode_sft_masked_chat(base_tok, multi_msgs, max_seq_length=512)
+    assert enc_base_multi is not None
+    assert enc_base_multi["input_ids"][-2:] == [73594, 151643]
+    assert enc_base_multi["labels"][-2:] == [73594, 151643]
+    # Earlier turns' <|im_end|> remain in prompt history and are masked -100
+    assert [enc_base_multi["labels"][i] for i, t in enumerate(enc_base_multi["input_ids"]) if t == 151645] == [
+        -100, -100, -100, -100
+    ]
+
+    # 2. Instruct model (eos=151645 == <|im_end|>) remains untouched
+    inst_tok = _ChatMLStopTokenizer(eos_token_id=151645)
+    enc_inst = HfPeftTrlProxyRunner._encode_sft_masked_chat(inst_tok, single_msgs, max_seq_length=256)
+    assert enc_inst is not None
+    assert enc_inst["input_ids"][-3:] == [73594, 151645, 198]
+    assert enc_inst["labels"][-3:] == [73594, 151645, 198]
+
+    # 3. `val_ppl` target encoding aligns strictly with SFT tail `[..., 73594 ('```'), eos_id]`
+    rl_val_rows = [
+        {
+            "id": "rlv_eos_0",
+            "assigned_stage": "rl",
+            "rl_subsplit": "rl_val",
+            "prompt": [{"role": "user", "content": "Write add(a, b)."}],
+            "reference_solution": "pub fn add(a : Int, b : Int) -> Int { a + b }",
+        }
+    ]
+    base_pairs = prepare_rl_val_perplexity_pairs(rl_val_rows, tokenizer=base_tok, use_chat_template=True)
+    base_val_tids = HfPeftTrlProxyRunner._encode_val_ppl_target_ids(base_tok, base_pairs[0][1])
+    assert base_val_tids[-2:] == [73594, 151643]
+    assert base_val_tids.count(151643) == 1
+
+    inst_pairs = prepare_rl_val_perplexity_pairs(rl_val_rows, tokenizer=inst_tok, use_chat_template=True)
+    inst_val_tids = HfPeftTrlProxyRunner._encode_val_ppl_target_ids(inst_tok, inst_pairs[0][1])
+    assert inst_val_tids[-2:] == [73594, 151645]
+    assert inst_val_tids.count(151645) == 1
 
 
 def test_grpo_eos_stop_tokens_injected_and_persisted_to_merged_generation_config(

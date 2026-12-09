@@ -1649,9 +1649,7 @@ class HfPeftTrlProxyRunner:
             use_chunked_head = backbone is not None and lm_head is not None
 
             for prompt_text, target_code in val_pairs:
-                target_ids = list(tokenizer.encode(target_code, add_special_tokens=False))
-                if tokenizer.eos_token_id is not None:
-                    target_ids.append(int(tokenizer.eos_token_id))
+                target_ids = self._encode_val_ppl_target_ids(tokenizer, target_code)
                 if not target_ids:
                     continue
                 max_len = int(self.config.max_seq_length)
@@ -1823,6 +1821,94 @@ class HfPeftTrlProxyRunner:
                 model.gradient_checkpointing_enable()
             if was_training and hasattr(model, "train"):
                 model.train()
+
+    @staticmethod
+    def _collect_chat_end_token_ids(tokenizer: Any) -> set[int]:
+        """Collect distinct valid chat-template turn-end token IDs (excluding generic `<|endoftext|>`)."""
+        chat_end_ids: set[int] = set()
+        unk_id = getattr(tokenizer, "unk_token_id", None)
+        if hasattr(tokenizer, "convert_tokens_to_ids"):
+            for tok_str in (
+                "<|im_end|>",
+                "<|eot_id|>",
+                "<end_of_turn>",
+                "<[end\u2581of\u2581sentence]>",
+            ):
+                try:
+                    tid = tokenizer.convert_tokens_to_ids(tok_str)
+                except Exception:
+                    tid = None
+                if isinstance(tid, int) and tid >= 0 and tid != unk_id:
+                    chat_end_ids.add(tid)
+        return chat_end_ids
+
+    @classmethod
+    def _normalize_base_chat_target_eos(
+        cls,
+        tokenizer: Any,
+        target_ids: Sequence[int],
+    ) -> list[int]:
+        """Replace trailing untrained chat stop token (+ optional single newline) with `tokenizer.eos_token_id` on Base models.
+
+        Base models (e.g. `Qwen/Qwen2.5-Coder-7B`) carry an untrained/tiny-norm `lm_head` row for
+        ChatML `<|im_end|>` (`151645`) while their pretrained `eos_token_id` (`<|endoftext|>`, `151643`)
+        has full norm. When LoRA freezes `lm_head` and `chat_end_id != eos_token_id`, supervising
+        `eos_token_id` directly lets the model learn reliable termination with zero extra VRAM.
+        Instruct models where `eos_token_id == chat_end_id` are left untouched.
+        """
+        out = [int(t) for t in target_ids]
+        eos_raw = getattr(tokenizer, "eos_token_id", None)
+        if not (_is_strict_int(eos_raw) and int(eos_raw) >= 0) or not out:
+            return out
+        eos_id = int(eos_raw)
+        chat_end_ids = cls._collect_chat_end_token_ids(tokenizer)
+        if not chat_end_ids:
+            return out
+
+        newline_id: int | None = None
+        if hasattr(tokenizer, "encode"):
+            try:
+                nl_ids = list(tokenizer.encode("\n", add_special_tokens=False))
+                if len(nl_ids) == 1 and _is_strict_int(nl_ids[0]):
+                    newline_id = int(nl_ids[0])
+            except Exception:
+                newline_id = None
+
+        end_idx: int | None = None
+        if out[-1] in chat_end_ids:
+            end_idx = len(out) - 1
+        elif len(out) >= 2 and out[-2] in chat_end_ids:
+            is_single_nl = newline_id is not None and out[-1] == newline_id
+            if not is_single_nl and hasattr(tokenizer, "decode"):
+                try:
+                    is_single_nl = tokenizer.decode([out[-1]], skip_special_tokens=False) == "\n"
+                except Exception:
+                    is_single_nl = False
+            if is_single_nl:
+                end_idx = len(out) - 2
+
+        if end_idx is not None and out[end_idx] != eos_id:
+            return out[:end_idx] + [eos_id]
+        return out
+
+    @classmethod
+    def _encode_val_ppl_target_ids(cls, tokenizer: Any, target_code: str) -> list[int]:
+        """Encode a `val_ppl` target string with EOS aligned to `_encode_sft_masked_chat`.
+
+        For fenced chat targets (` ```moonbit\\n...\\n```\\n `), strips the extra newline after
+        the closing fence so EOS immediately follows closing ` ``` ` just like SFT labels.
+        """
+        effective_target = str(target_code)
+        if effective_target.startswith("```") and effective_target.endswith("\n```\n"):
+            effective_target = effective_target[:-1]
+        target_ids = list(tokenizer.encode(effective_target, add_special_tokens=False))
+        target_ids = cls._normalize_base_chat_target_eos(tokenizer, target_ids)
+        eos_raw = getattr(tokenizer, "eos_token_id", None)
+        if _is_strict_int(eos_raw) and int(eos_raw) >= 0:
+            eos_id = int(eos_raw)
+            if not target_ids or target_ids[-1] != eos_id:
+                target_ids.append(eos_id)
+        return target_ids
 
     @staticmethod
     def _collect_stop_token_ids(tokenizer: Any) -> list[int]:
@@ -2728,7 +2814,9 @@ class HfPeftTrlProxyRunner:
             while common_len < max_common and raw_prompt_ids[common_len] == full_ids[common_len]:
                 common_len += 1
             prompt_ids = full_ids[:common_len]
-            target_ids = full_ids[common_len:]
+            target_ids = HfPeftTrlProxyRunner._normalize_base_chat_target_eos(
+                tokenizer, full_ids[common_len:]
+            )
         else:
             prefix_chunks = [
                 f"### {m['role'].capitalize()}:\n{m['content']}" for m in prefix_msgs
