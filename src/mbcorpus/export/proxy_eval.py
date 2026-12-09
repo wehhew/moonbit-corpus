@@ -1857,6 +1857,77 @@ class HfPeftTrlProxyRunner:
                     stop_ids.append(tid)
         return stop_ids
 
+    @staticmethod
+    def _format_eos_token_id_value(stop_ids: Sequence[int]) -> int | list[int] | None:
+        cleaned: list[int] = []
+        for sid in stop_ids:
+            if _is_strict_int(sid) and int(sid) >= 0 and int(sid) not in cleaned:
+                cleaned.append(int(sid))
+        if not cleaned:
+            return None
+        return cleaned if len(cleaned) > 1 else cleaned[0]
+
+    @classmethod
+    def _apply_stop_token_ids_to_model(cls, model: Any, stop_ids: Sequence[int]) -> None:
+        """Apply multi-stop `eos_token_id` onto `model.generation_config` (and PEFT inner models)."""
+        eos_val = cls._format_eos_token_id_value(stop_ids)
+        if eos_val is None or model is None:
+            return
+        seen: set[int] = set()
+        queue: list[tuple[Any, int]] = [(model, 0)]
+        while queue:
+            obj, depth = queue.pop(0)
+            if obj is None or id(obj) in seen:
+                continue
+            seen.add(id(obj))
+            gen_cfg = getattr(obj, "generation_config", None)
+            if gen_cfg is not None:
+                try:
+                    gen_cfg.eos_token_id = list(eos_val) if isinstance(eos_val, list) else eos_val
+                except Exception:
+                    pass
+            if depth < 3:
+                for attr in ("base_model", "model"):
+                    nxt = getattr(obj, attr, None)
+                    if nxt is not None and id(nxt) not in seen:
+                        queue.append((nxt, depth + 1))
+
+    @classmethod
+    def _sync_generation_config_eos_token_ids(
+        cls,
+        model_dir: Path,
+        stop_ids: Sequence[int],
+        *,
+        model: Any = None,
+    ) -> Path | None:
+        """Persist multi-stop `eos_token_id` into `<model_dir>/generation_config.json`."""
+        eos_val = cls._format_eos_token_id_value(stop_ids)
+        if eos_val is None or not model_dir.is_dir():
+            return None
+        if model is not None:
+            cls._apply_stop_token_ids_to_model(model, stop_ids)
+            gen_cfg = getattr(model, "generation_config", None)
+            if gen_cfg is not None and hasattr(gen_cfg, "save_pretrained"):
+                try:
+                    gen_cfg.save_pretrained(str(model_dir))
+                except Exception:
+                    pass
+        gen_cfg_path = model_dir / "generation_config.json"
+        payload: dict[str, Any] = {}
+        if gen_cfg_path.is_file():
+            try:
+                loaded = json.loads(gen_cfg_path.read_text(encoding="utf-8-sig"))
+                if isinstance(loaded, dict):
+                    payload = loaded
+            except Exception:
+                payload = {}
+        payload["eos_token_id"] = list(eos_val) if isinstance(eos_val, list) else eos_val
+        write_text_lf_nobom(
+            gen_cfg_path,
+            json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
+        )
+        return gen_cfg_path
+
     _NATIVE_FIM_TRIPLETS: tuple[tuple[str, str, str], ...] = (
         # Qwen / Qwen2.5-Coder
         ("<|fim_prefix|>", "<|fim_suffix|>", "<|fim_middle|>"),
@@ -3222,7 +3293,9 @@ class HfPeftTrlProxyRunner:
             adapter_dir: Path,
             merged_dir: Path,
         ) -> Path:
+            stop_ids = self._collect_stop_token_ids(tokenizer)
             if (merged_dir / "config.json").is_file() or (merged_dir / "merged_complete.json").is_file():
+                self._sync_generation_config_eos_token_ids(merged_dir, stop_ids)
                 return merged_dir
             self._release_cuda_vram(model_holder, torch)
             bf16_base = self._load_base_model(
@@ -3237,8 +3310,12 @@ class HfPeftTrlProxyRunner:
                 bf16_base, str(adapter_dir), is_trainable=False
             )
             merged_model = peft_loaded.merge_and_unload()
+            self._apply_stop_token_ids_to_model(merged_model, stop_ids)
             merged_dir.mkdir(parents=True, exist_ok=True)
             merged_model.save_pretrained(str(merged_dir))
+            self._sync_generation_config_eos_token_ids(
+                merged_dir, stop_ids, model=merged_model
+            )
             if hasattr(tokenizer, "save_pretrained"):
                 try:
                     tokenizer.save_pretrained(str(merged_dir))
@@ -3867,6 +3944,17 @@ class HfPeftTrlProxyRunner:
                         if "vllm_max_model_length" in grpo_sig_params:
                             grpo_kwargs["vllm_max_model_length"] = int(self.config.max_seq_length)
 
+                    grpo_stop_ids = self._collect_stop_token_ids(tokenizer)
+                    grpo_eos_val = self._format_eos_token_id_value(grpo_stop_ids)
+                    if grpo_eos_val is not None:
+                        self._apply_stop_token_ids_to_model(model_holder["model"], grpo_stop_ids)
+                        if "generation_kwargs" in grpo_sig_params:
+                            gen_kw = dict(grpo_kwargs.get("generation_kwargs") or {})
+                            gen_kw["eos_token_id"] = (
+                                list(grpo_eos_val) if isinstance(grpo_eos_val, list) else grpo_eos_val
+                            )
+                            grpo_kwargs["generation_kwargs"] = gen_kw
+
                     grpo_cfg = trl_mod.GRPOConfig(**grpo_kwargs)
                     grpo_trainer = trl_mod.GRPOTrainer(
                         model=model_holder["model"],
@@ -3876,6 +3964,18 @@ class HfPeftTrlProxyRunner:
                         processing_class=tokenizer,
                         peft_config=None,
                     )
+                    if grpo_eos_val is not None:
+                        self._apply_stop_token_ids_to_model(grpo_trainer.model, grpo_stop_ids)
+                        trainer_gen_cfg = getattr(grpo_trainer, "generation_config", None)
+                        if trainer_gen_cfg is not None:
+                            try:
+                                trainer_gen_cfg.eos_token_id = (
+                                    list(grpo_eos_val)
+                                    if isinstance(grpo_eos_val, list)
+                                    else grpo_eos_val
+                                )
+                            except Exception:
+                                pass
                     if use_fp16:
                         self._upcast_trainable_params_for_fp16(grpo_trainer.model, torch)
                     last_rl_ckpt = self._find_last_checkpoint(rl_ckpt_dir, transformers)
