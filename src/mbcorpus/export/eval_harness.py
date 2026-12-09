@@ -1407,6 +1407,7 @@ class OpenAICompatibleEvalClient:
         api_key: str | None = None,
         api_key_env: str = "OPENAI_API_KEY",
         reasoning_budget: str | int | None = None,
+        stop: Sequence[str] | None = None,
         timeout_sec: float = 120.0,
         max_retries: int = 3,
         client: httpx.Client | None = None,
@@ -1416,6 +1417,7 @@ class OpenAICompatibleEvalClient:
         self.base_url = base_url.strip() or "https://api.openai.com/v1"
         self._api_key = (api_key if api_key is not None else os.environ.get(api_key_env, "")).strip()
         self.thinking_enabled, self.reasoning_budget = parse_reasoning_budget(reasoning_budget)
+        self.stop: tuple[str, ...] = tuple(str(s) for s in (stop or ()) if str(s))
         self.timeout_sec = float(timeout_sec)
         self.max_retries = max(1, int(max_retries))
         self._owns_client = client is None
@@ -1484,6 +1486,8 @@ class OpenAICompatibleEvalClient:
         }
         if seed is not None:
             payload["seed"] = int(seed)
+        if self.stop:
+            payload["stop"] = list(self.stop)
         if isinstance(self.reasoning_budget, str) and self.reasoning_budget in (
             "minimal",
             "low",
@@ -1521,6 +1525,8 @@ class OpenAICompatibleEvalClient:
         }
         if seed is not None:
             payload["seed"] = int(seed)
+        if self.stop:
+            payload["stop"] = list(self.stop)
 
         data = self._post_json(url, payload)
         choices = data.get("choices") or []

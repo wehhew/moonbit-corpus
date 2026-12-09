@@ -1318,6 +1318,7 @@ def _build_pr6_mock_stack(
                 use_cache=False,
                 quantization_config=object() if is_4bit else None,
             )
+            self.generation_config = SimpleNamespace(eos_token_id=151643)
 
         def parameters(self) -> Any:
             return iter([SimpleNamespace(device="cpu", requires_grad=False, dtype="bf16")])
@@ -1342,6 +1343,7 @@ def _build_pr6_mock_stack(
             self.is_trainable = is_trainable
             self.is_loaded_in_4bit = base.is_loaded_in_4bit
             self.config = base.config
+            self.generation_config = SimpleNamespace(eos_token_id=base.generation_config.eos_token_id)
             self.peft_config: dict[str, Any] = {"default": {}}
 
         def parameters(self) -> Any:
@@ -1431,6 +1433,7 @@ def _build_pr6_mock_stack(
             gradient_checkpointing_kwargs: dict[str, Any] | None = None,
             use_liger_kernel: bool = False,
             use_vllm: bool = False,
+            generation_kwargs: dict[str, Any] | None = None,
             **kwargs: Any,
         ) -> None:
             self.output_dir = output_dir
@@ -1445,6 +1448,7 @@ def _build_pr6_mock_stack(
             self.save_steps = save_steps
             self.save_total_limit = save_total_limit
             self.use_vllm = use_vllm
+            self.generation_kwargs = generation_kwargs
             self.extra = kwargs
 
     class _MockGRPOTrainer:
@@ -1461,10 +1465,12 @@ def _build_pr6_mock_stack(
             self.model = model
             self.args = args
             self.train_dataset = train_dataset
+            self.generation_config = SimpleNamespace(eos_token_id=151643)
             self.state = SimpleNamespace(
                 log_history=[{"reward": 0.4}, {"reward": 0.5}, {"reward": 0.6}, {"reward": 0.7}]
             )
             events.setdefault("grpo_inits", []).append((args, train_dataset, model))
+            events.setdefault("grpo_trainers", []).append(self)
 
         def train(self, resume_from_checkpoint: str | None = None) -> None:
             events.setdefault("grpo_trains", []).append(
@@ -2268,6 +2274,267 @@ def test_pr6_multisample_vllm_hf_mcnemar_and_scripts_cli(
         assert pkg in joined_train
     assert any("bitsandbytes" in d and "sys_platform == 'linux'" in d for d in train_deps)
     assert any("liger-kernel" in d and "sys_platform == 'linux'" in d for d in train_deps)
+
+
+def test_encode_sft_masked_chat_supervises_trailing_im_end_token() -> None:
+    """Verify `_encode_sft_masked_chat` supervises trailing `<|im_end|>` in `labels` for ChatML SFT."""
+
+    class _ChatMLStopTokenizer:
+        eos_token_id = 151643
+        unk_token_id = 0
+        chat_template = "chatml"
+
+        def __init__(self) -> None:
+            self._s2i: dict[str, int] = {
+                "<|endoftext|>": 151643,
+                "<|im_start|>": 151644,
+                "<|im_end|>": 151645,
+            }
+
+        def convert_tokens_to_ids(self, tok: str) -> int:
+            return self._s2i.get(tok, self.unk_token_id)
+
+        def apply_chat_template(
+            self,
+            msgs: list[dict[str, Any]],
+            *,
+            tokenize: bool = False,
+            add_generation_prompt: bool = False,
+        ) -> str:
+            _ = tokenize
+            parts = [f"<|im_start|> {m['role']}\n{m['content']} <|im_end|>" for m in msgs]
+            if add_generation_prompt:
+                parts.append("<|im_start|> assistant\n")
+            return "\n".join(parts) + "\n"
+
+        def encode(self, text: str, *, add_special_tokens: bool = False) -> list[int]:
+            _ = add_special_tokens
+            ids: list[int] = []
+            for piece in re.findall(r"<\|[^|]+\|>|\S+|\s+", text):
+                tid = self._s2i.get(piece)
+                if tid is None:
+                    tid = len(self._s2i) + 100
+                    self._s2i[piece] = tid
+                ids.append(tid)
+            return ids
+
+    tok = _ChatMLStopTokenizer()
+    assert HfPeftTrlProxyRunner._collect_stop_token_ids(tok) == [151643, 151645]
+
+    single_msgs = [
+        {"role": "system", "content": "You are a MoonBit expert."},
+        {"role": "user", "content": "Write add(a, b)."},
+        {"role": "assistant", "content": "```moonbit\npub fn add(a : Int, b : Int) -> Int { a + b }\n```"},
+    ]
+    enc_single = HfPeftTrlProxyRunner._encode_sft_masked_chat(tok, single_msgs, max_seq_length=256)
+    assert enc_single is not None
+    assert 151645 in enc_single["input_ids"]
+    # The final assistant `<|im_end|>` must be supervised (non--100) in labels!
+    im_end_positions = [i for i, tid in enumerate(enc_single["input_ids"]) if tid == 151645]
+    assert len(im_end_positions) == 3  # system, user, assistant
+    assert enc_single["labels"][im_end_positions[0]] == -100
+    assert enc_single["labels"][im_end_positions[1]] == -100
+    assert enc_single["labels"][im_end_positions[2]] == 151645
+
+    multi_msgs = [
+        {"role": "system", "content": "You are a MoonBit expert."},
+        {"role": "user", "content": "Write add(a, b)."},
+        {"role": "assistant", "content": "```moonbit\npub fn add(a : Int, b : Int) -> Int { a + }\n```"},
+        {"role": "user", "content": "ERROR [E3002] parse error"},
+        {"role": "assistant", "content": "```moonbit\npub fn add(a : Int, b : Int) -> Int { a + b }\n```"},
+    ]
+    enc_multi = HfPeftTrlProxyRunner._encode_sft_masked_chat(tok, multi_msgs, max_seq_length=512)
+    assert enc_multi is not None
+    mt_im_end_pos = [i for i, tid in enumerate(enc_multi["input_ids"]) if tid == 151645]
+    assert len(mt_im_end_pos) == 5
+    assert all(enc_multi["labels"][pos] == -100 for pos in mt_im_end_pos[:-1])
+    assert enc_multi["labels"][mt_im_end_pos[-1]] == 151645
+
+
+def test_grpo_eos_stop_tokens_injected_and_persisted_to_merged_generation_config(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Verify multi-stop `eos_token_id` is injected into GRPOConfig + model.generation_config
+    and persisted to `cpt_merged/generation_config.json` and `sft_merged/generation_config.json`
+    (including patching pre-existing resumed merged directories).
+    """
+
+    class _ChatMLRoundTripTokenizer(_RoundTripTokenizer):
+        eos_token_id = 151643
+        unk_token_id = 0
+
+        def convert_tokens_to_ids(self, tok: str) -> int:
+            return {"<|endoftext|>": 151643, "<|im_end|>": 151645}.get(tok, self.unk_token_id)
+
+    events: dict[str, Any] = {}
+    _build_pr6_mock_stack(monkeypatch, vram_gb=24, events=events)
+    monkeypatch.setattr(
+        proxy_eval_mod,
+        "_require_gpu_ml_stack",
+        lambda need_trl=False, _orig=proxy_eval_mod._require_gpu_ml_stack: {
+            **_orig(need_trl=need_trl),
+            "transformers": SimpleNamespace(
+                **{
+                    **_orig(need_trl=need_trl)["transformers"].__dict__,
+                    "AutoTokenizer": _ChatMLRoundTripTokenizer,
+                }
+            ),
+        },
+    )
+
+    dummy_splits = LoadedStagingSplits(
+        cpt_rows=[{"text": "pub fn a() -> Int { 1 }\n", "fim_spans": [], "repo_cluster_id": "c1"}],
+        sft_rows=[
+            {
+                "messages": [
+                    {"role": "user", "content": "write a"},
+                    {"role": "assistant", "content": "```moonbit\npub fn a() -> Int { 1 }\n```"},
+                ],
+                "repo_cluster_id": "c1",
+            }
+        ],
+        rl_train_rows=[
+            {
+                "id": "rl_0",
+                "prompt": [{"role": "user", "content": "write solve"}],
+                "reference_solution": "pub fn solve(x : Int) -> Int { x + 1 }",
+                "repo_cluster_id": "r1",
+            }
+        ],
+        rl_val_rows=[
+            {
+                "id": "rlv_0",
+                "prompt": [{"role": "user", "content": "write v"}],
+                "reference_solution": "pub fn v() -> Int { 3 }",
+                "repo_cluster_id": "r2",
+            }
+        ],
+    )
+    monkeypatch.setattr(proxy_eval_mod, "load_staging_corpus_splits", lambda _: dummy_splits)
+    monkeypatch.setattr(HfPeftTrlProxyRunner, "compute_conditional_val_ppl", lambda self, m, t, p: 2.0)
+
+    def _mock_eval_stage(
+        self: Any,
+        *,
+        stage: str,
+        checkpoint_id: str,
+        val_ppl: float,
+        out_root: Path,
+        tasks: Any,
+        **kwargs: Any,
+    ) -> StageProxyMetrics:
+        _ = kwargs
+        metrics = StageProxyMetrics(
+            stage=stage,  # type: ignore[arg-type]
+            checkpoint_id=checkpoint_id,
+            val_ppl=val_ppl,
+            compile_at_1=0.5,
+            strict_compile_at_1=0.5,
+            pass_at_1=0.4,
+            by_benchmark={"humaneval": {"total_tasks": len(tasks), "pass_at_1": 0.4}},
+        )
+        self._save_stage_metrics(out_root, metrics, num_tasks=len(tasks))
+        return metrics
+
+    monkeypatch.setattr(HfPeftTrlProxyRunner, "_eval_stage_with_fast_backend", _mock_eval_stage)
+
+    dummy_task = HoldoutBenchmarkTask(
+        benchmark="humaneval",
+        task_id="humaneval/0",
+        original_id="HumanEval/0",
+        raw_prompt="pub fn f() -> Int {",
+        raw_tests="test { assert_eq(f(), 1) }\n",
+        adapted_1_0_tests="test { assert_eq(f(), 1) }\n",
+        expected_test_count=1,
+    )
+
+    out_dir = tmp_path / "eos_run"
+    cfg = ProxyTrainingConfig(
+        base_model="Qwen/Qwen2.5-Coder-7B",
+        cpt_max_steps=1,
+        sft_max_steps=1,
+        rlvr_max_steps=1,
+        merge_cpt_before_sft=True,
+        grpo_load_in_4bit=True,
+        grpo_num_generations=4,
+        grpo_grad_accum=4,
+        use_vllm_eval=False,
+        skip_post_train_decontam=True,
+    )
+    runner = HfPeftTrlProxyRunner(config=cfg)
+    runner.run(
+        staging_dir=tmp_path / "stg",
+        output_dir=out_dir,
+        holdout_tasks=[dummy_task],
+        pool=SimpleNamespace(),  # type: ignore[arg-type]
+    )
+
+    # 1. Both merged model directories persist multi-stop eos_token_id to generation_config.json
+    cpt_gen_cfg = json.loads(
+        (out_dir / "checkpoints" / "cpt_merged" / "generation_config.json").read_text(encoding="utf-8")
+    )
+    sft_gen_cfg = json.loads(
+        (out_dir / "checkpoints" / "sft_merged" / "generation_config.json").read_text(encoding="utf-8")
+    )
+    assert cpt_gen_cfg["eos_token_id"] == [151643, 151645]
+    assert sft_gen_cfg["eos_token_id"] == [151643, 151645]
+
+    # 2. GRPOConfig, GRPO model (including base_model), and GRPOTrainer.generation_config all receive [151643, 151645]
+    assert len(events["grpo_inits"]) == 1
+    grpo_args, _rl_ds, grpo_model = events["grpo_inits"][0]
+    assert grpo_args.generation_kwargs is not None
+    assert grpo_args.generation_kwargs["eos_token_id"] == [151643, 151645]
+    assert grpo_model.generation_config.eos_token_id == [151643, 151645]
+    assert grpo_model.base_model.generation_config.eos_token_id == [151643, 151645]
+    assert events["grpo_trainers"][0].generation_config.eos_token_id == [151643, 151645]
+
+    # 3. Direct helper patches a stale single-EOS generation_config.json while preserving existing keys
+    stale_dir = tmp_path / "stale_merged"
+    stale_dir.mkdir()
+    (stale_dir / "generation_config.json").write_text(
+        json.dumps({"bos_token_id": 151643, "eos_token_id": 151643, "do_sample": True}) + "\n",
+        encoding="utf-8",
+    )
+    HfPeftTrlProxyRunner._sync_generation_config_eos_token_ids(stale_dir, [151643, 151645])
+    patched = json.loads((stale_dir / "generation_config.json").read_text(encoding="utf-8"))
+    assert patched == {"bos_token_id": 151643, "eos_token_id": [151643, 151645], "do_sample": True}
+
+
+def test_openai_eval_client_stop_passthrough() -> None:
+    """Verify `OpenAICompatibleEvalClient` forwards `stop` only when explicitly configured."""
+    import httpx
+    from mbcorpus.export.eval_harness import OpenAICompatibleEvalClient
+
+    seen_payloads: list[dict[str, Any]] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        seen_payloads.append(body)
+        if request.url.path.endswith("/chat/completions"):
+            return httpx.Response(200, json={"choices": [{"message": {"content": "ok"}}]})
+        return httpx.Response(200, json={"choices": [{"text": "ok"}]})
+
+    transport = httpx.MockTransport(_handler)
+    c_default = OpenAICompatibleEvalClient(model="m", base_url="http://127.0.0.1:8000/v1", transport=transport)
+    c_default.generate_chat([{"role": "user", "content": "hi"}], max_new_tokens=16, temperature=0.0)
+    c_default.generate_raw("hi", max_new_tokens=16, temperature=0.0)
+    c_default.close()
+    assert "stop" not in seen_payloads[0]
+    assert "stop" not in seen_payloads[1]
+
+    c_stop = OpenAICompatibleEvalClient(
+        model="m",
+        base_url="http://127.0.0.1:8000/v1",
+        stop=["<|im_end|>", "\n```"],
+        transport=transport,
+    )
+    c_stop.generate_chat([{"role": "user", "content": "hi"}], max_new_tokens=16, temperature=0.0)
+    c_stop.generate_raw("hi", max_new_tokens=16, temperature=0.0)
+    c_stop.close()
+    assert seen_payloads[2]["stop"] == ["<|im_end|>", "\n```"]
+    assert seen_payloads[3]["stop"] == ["<|im_end|>", "\n```"]
+
 
 
 
