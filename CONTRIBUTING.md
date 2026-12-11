@@ -88,23 +88,28 @@ Before external repositories enter expensive `moonc 1.0` compilation, AST migrat
 4. **Layer 3 (RL-Exclusive Cluster Isolation)**: Any incoming repository matching an existing `rl_verifiable` URL, file SHA-256, or MinHash signature is **hard-blocked from entering CPT/SFT**, preserving `(CPT ∪ SFT) ∩ RL = ∅`.
 
 ```bash
-# 1. Build a lightweight read-only fingerprint index (stores hashes & MinHash signatures only, zero source code)
+# 1a. Download the pre-built v1.5 read-only fingerprint index (hashes & MinHash signatures only, zero source code)
+huggingface-cli download wehhew/moonbit-corpus reports/v1_5_dedup_index.json.gz \
+  --repo-type dataset --local-dir data
+# (Or direct HTTPS: https://huggingface.co/datasets/wehhew/moonbit-corpus/resolve/main/reports/v1_5_dedup_index.json.gz)
+
+# 1b. Or rebuild the lightweight fingerprint index locally from your own staging artifacts
 uv run mbcorpus build-dedup-index \
   --parquet-dir data/full_scale/parquet \
   --manifests-dir data/full_scale/manifests \
   --raw-dir data/full_scale/raw/mooncakes_unpacked \
   --raw-dir data/full_scale/raw/community_repos \
-  --output data/reports/v1_dedup_index.json.gz
+  --output data/reports/v1_5_dedup_index.json.gz
 
 # 2a. Precheck a community YAML manifest (CI gate mode: exits 1 if any entry is rejected)
 uv run mbcorpus precheck-incoming \
-  --index data/reports/v1_dedup_index.json.gz \
+  --index data/reports/v1_5_dedup_index.json.gz \
   --sources-yaml configs/community_sources.yaml \
   --fail-on-reject
 
 # 2b. Precheck a local drop-in source bundle BEFORE cleaning
 uv run mbcorpus precheck-incoming \
-  --index data/reports/v1_dedup_index.json.gz \
+  --index data/reports/v1_5_dedup_index.json.gz \
   --incoming-dir data/incoming/batch_01 \
   --output-dir data/reports/precheck_batch_01
 ```
@@ -113,7 +118,7 @@ uv run mbcorpus precheck-incoming \
 
 ## 6. Submitting Models to the Open Leaderboard
 
-To add any open, frontier, or fine-tuned model evaluated on the locked 736-task MoonBit 1.0 holdout (`Greedy @1`, `max_new_tokens=512`, zero compiler retries, `leaked_training_docs = 0`), open a **Submit Open Leaderboard Result** issue or submit a PR directly to [`wehhew/moonbit-corpus-site`](https://github.com/wehhew/moonbit-corpus-site/pulls) updating `metrics/benchmarks.json`.
+To add any open, frontier, or fine-tuned model evaluated on the locked 736-task MoonBit 1.0 holdout (`mbcorpus eval-bench`, reporting `max_new_tokens`, `max_turns`, `num_samples`, `temperature`, `chat_template`, `thinking_enabled`, and `leaked_training_docs = 0`), open a **Submit Open Leaderboard Result** issue or submit a PR directly to [`wehhew/moonbit-corpus-site`](https://github.com/wehhew/moonbit-corpus-site/pulls) updating `metrics/benchmarks.json`.
 
 ---
 

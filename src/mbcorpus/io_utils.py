@@ -209,13 +209,39 @@ def iter_project_files(
 
 
 def force_rmtree(path: Path) -> None:
-    """Remove directory tree on Windows even when read-only attributes are present."""
+    """Remove directory tree on Windows and POSIX even when read-only attributes are present."""
     if not path.exists():
         return
 
+    # Pre-pass: restore user write/exec bits on directories (needed on POSIX 0o555 dirs)
+    # and write bits on files (needed on Windows read-only attributes).
+    try:
+        os.chmod(path, stat.S_IRWXU)
+    except OSError:
+        pass
+    for dirpath, dirnames, filenames in os.walk(path, topdown=True, followlinks=False):
+        try:
+            os.chmod(dirpath, stat.S_IRWXU)
+        except OSError:
+            pass
+        for dname in dirnames:
+            try:
+                os.chmod(os.path.join(dirpath, dname), stat.S_IRWXU)
+            except OSError:
+                pass
+        for fname in filenames:
+            try:
+                os.chmod(os.path.join(dirpath, fname), stat.S_IWRITE | stat.S_IREAD)
+            except OSError:
+                pass
+
     def _onerror(func: Any, p: str, _exc_info: Any) -> None:
         try:
-            os.chmod(p, stat.S_IWRITE | stat.S_IREAD)
+            parent = os.path.dirname(p)
+            if parent:
+                os.chmod(parent, stat.S_IRWXU)
+            mode = stat.S_IRWXU if os.path.isdir(p) else (stat.S_IWRITE | stat.S_IREAD)
+            os.chmod(p, mode)
             func(p)
         except OSError:
             pass

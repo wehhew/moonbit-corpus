@@ -20,6 +20,7 @@ from license_expression import (
 )
 import yaml
 
+from mbcorpus._resources import get_config_path
 from mbcorpus.io_utils import (
     iter_project_files,
     read_text_bom_safe,
@@ -39,7 +40,7 @@ AuditStatus = Literal[
     "rejected_spdx",
 ]
 
-DEFAULT_LICENSES_CONFIG: Path = Path(__file__).resolve().parents[3] / "configs" / "licenses.yaml"
+DEFAULT_LICENSES_CONFIG: Path = get_config_path("licenses.yaml")
 HEADER_SCAN_LINES: int = 30
 
 DEFAULT_COPYLEFT_TEXT_PATTERNS: tuple[str, ...] = (

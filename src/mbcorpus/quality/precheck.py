@@ -27,13 +27,14 @@ import numpy as np
 import polars as pl
 import yaml
 
+from mbcorpus._resources import get_config_path
 from mbcorpus.ingest.github_repos import normalize_github_url
 from mbcorpus.io_utils import iter_project_files, read_jsonl, read_text_bom_safe, sha256_bytes
 from mbcorpus.quality.dedup import DedupConfig, compute_document_minhash, load_dedup_config
 
-DEFAULT_SOURCES_YAML = Path(__file__).resolve().parents[3] / "configs" / "sources.yaml"
-DEFAULT_HOLDOUT_YAML = Path(__file__).resolve().parents[3] / "configs" / "holdout_benchmarks.yaml"
-DEFAULT_LICENSES_YAML = Path(__file__).resolve().parents[3] / "configs" / "licenses.yaml"
+DEFAULT_SOURCES_YAML = get_config_path("sources.yaml")
+DEFAULT_HOLDOUT_YAML = get_config_path("holdout_benchmarks.yaml")
+DEFAULT_LICENSES_YAML = get_config_path("licenses.yaml")
 
 _MOON_MOD_ASSIGN_RE = re.compile(
     r'^[ \t]*([A-Za-z0-9_-]+)[ \t]*=[ \t]*"([^"\n]+)"',

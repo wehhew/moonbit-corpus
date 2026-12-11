@@ -44,11 +44,16 @@ from mbcorpus.builders.cpt_builder import (
 )
 from mbcorpus.builders.rl_builder import RlvrTaskRecord
 from mbcorpus.builders.sft_builder import (
+    DEFAULT_MAX_SFT_TOKENS,
     SftRecord,
     _strip_comments_and_strings_keep_layout,
+    estimate_sft_messages_tokens,
     extract_moonbit_code_blocks,
+    has_cfg_attribute,
     has_double_option_antipattern,
     has_legacy_bang_call,
+    is_mechanical_getter_sft_record,
+    is_multiturn_compiler_repair,
     signature_preserves_parameter_names,
 )
 from mbcorpus.ingest.docs_builder import extract_moonbit_fences
@@ -439,15 +444,30 @@ def _collect_doc_code_views_cpt(row: Mapping[str, Any]) -> tuple[list[str], list
     return mbt_fences, mbti_fences
 
 
-def _collect_doc_code_views_sft(row: Mapping[str, Any]) -> tuple[list[str], list[str]]:
-    msgs = _to_python_list(row.get("messages"))
+def _collect_syntax_views_sft(row: Mapping[str, Any]) -> tuple[list[str], list[str]]:
+    """Collect SFT code views for the Layer 3 syntax coverage matrix.
+
+    For multi-turn `compiler_repair` (`len(messages) >= 5`), counts ONLY the final
+    repaired `assistant` turn (`messages[-1]`) so intermediate broken turns and
+    compiler diagnostic echoes do not skew syntax coverage metrics.
+    """
+    msgs = [m for m in _to_python_list(row.get("messages")) if isinstance(m, Mapping)]
     task_type = str(row.get("task_type") or "")
     mbt_views: list[str] = []
     mbti_views: list[str] = []
 
+    if is_multiturn_compiler_repair(task_type, msgs):
+        final_msg = msgs[-1]
+        if str(final_msg.get("role") or "") == "assistant":
+            content = _normalize_lf(str(final_msg.get("content") or ""))
+            blocks = extract_moonbit_code_blocks(content)
+            if blocks:
+                mbt_views.extend(blocks)
+            elif content.strip():
+                mbt_views.append(content)
+        return mbt_views, mbti_views
+
     for msg in msgs:
-        if not isinstance(msg, Mapping):
-            continue
         role = str(msg.get("role") or "")
         content = _normalize_lf(str(msg.get("content") or ""))
         if role == "assistant":
@@ -469,6 +489,39 @@ def _collect_doc_code_views_sft(row: Mapping[str, Any]) -> tuple[list[str], list
                 )
 
     return mbt_views, mbti_views
+
+
+def _collect_decontam_views_sft(row: Mapping[str, Any]) -> list[str]:
+    """Collect ALL SFT text and code views across EVERY `user` and `assistant` turn
+    for Layer 3 HoldoutDecontamIndex screening (NEVER stripping `### Broken Code`).
+    """
+    msgs = [m for m in _to_python_list(row.get("messages")) if isinstance(m, Mapping)]
+    views: list[str] = []
+    seen: set[str] = set()
+
+    def _add(text: str) -> None:
+        cleaned = _normalize_lf(text).strip()
+        if cleaned and cleaned not in seen:
+            seen.add(cleaned)
+            views.append(cleaned + "\n")
+
+    for msg in msgs:
+        role = str(msg.get("role") or "")
+        if role not in ("user", "assistant"):
+            continue
+        content = _normalize_lf(str(msg.get("content") or ""))
+        if not content.strip():
+            continue
+        for blk in extract_moonbit_code_blocks(content):
+            _add(blk)
+        for m in _FENCED_BLOCK_ANY_RE.finditer(content):
+            _add(m.group("body"))
+        _add(content)
+
+    return views
+
+
+_collect_doc_code_views_sft = _collect_syntax_views_sft
 
 
 def _collect_doc_code_views_rl(row: Mapping[str, Any]) -> tuple[list[str], list[str]]:
@@ -493,38 +546,110 @@ def _collect_doc_code_views_rl(row: Mapping[str, Any]) -> tuple[list[str], list[
     return mbt_views, mbti_views
 
 
+def _collect_decontam_views_rl(row: Mapping[str, Any]) -> list[str]:
+    """Collect ALL decontam views from an RL row (`rl_train` or `rl_val`):
+    `prompt` (all turns + fenced blocks), `public_tests`, `hidden_tests`,
+    `reference_solution`, `scaffold_files`, and `reward_model.ground_truth`.
+    """
+    views: list[str] = []
+    seen: set[str] = set()
+
+    def _add(val: str) -> None:
+        norm = _normalize_lf(val)
+        if norm.strip() and norm not in seen:
+            seen.add(norm)
+            views.append(norm)
+
+    raw_prompt = row.get("prompt")
+    if isinstance(raw_prompt, str):
+        for blk in extract_moonbit_code_blocks(raw_prompt):
+            _add(blk)
+        for m in _FENCED_BLOCK_ANY_RE.finditer(raw_prompt):
+            _add(m.group("body"))
+        _add(raw_prompt)
+    else:
+        for msg in _to_python_list(raw_prompt):
+            if not isinstance(msg, Mapping):
+                continue
+            content = str(msg.get("content") or "")
+            if not content.strip():
+                continue
+            for blk in extract_moonbit_code_blocks(content):
+                _add(blk)
+            for m in _FENCED_BLOCK_ANY_RE.finditer(content):
+                _add(m.group("body"))
+            _add(content)
+
+    for key in ("reference_solution", "public_tests", "hidden_tests"):
+        val = str(row.get(key) or "")
+        if val.strip():
+            _add(val)
+
+    rm = row.get("reward_model")
+    if isinstance(rm, Mapping):
+        gt = rm.get("ground_truth")
+        if isinstance(gt, Mapping):
+            for key in ("public_tests", "hidden_tests"):
+                val = str(gt.get(key) or "")
+                if val.strip():
+                    _add(val)
+            try:
+                gt_scaffolds = _coerce_scaffold_files(gt.get("scaffold_files"))
+            except ValueError:
+                gt_scaffolds = {}
+            for rel_p, body in sorted(gt_scaffolds.items()):
+                if rel_p.lower().endswith((".mbt", ".mbti")):
+                    _add(body)
+
+    try:
+        scaffolds = _coerce_scaffold_files(row.get("scaffold_files"))
+    except ValueError:
+        scaffolds = {}
+    for rel_p, body in sorted(scaffolds.items()):
+        if rel_p.lower().endswith((".mbt", ".mbti")):
+            _add(body)
+
+    return views
+
+
 def _audit_sft_record_layer4(row: Mapping[str, Any]) -> dict[str, list[str]]:
     """Inspect a single SFT record's prompt and assistant code blocks for Gate 4 antipatterns."""
     rec_id = str(row.get("id") or "<unknown>")
     task_type = str(row.get("task_type") or "")
-    msgs = _to_python_list(row.get("messages"))
+    msgs = [m for m in _to_python_list(row.get("messages")) if isinstance(m, Mapping)]
 
     issues: dict[str, list[str]] = {
         "double_option_antipattern": [],
         "legacy_bang_or_try_call": [],
         "erased_mbti_signature_in_prompt": [],
         "internal_exposure": [],
+        "forbidden_cfg_attribute": [],
     }
 
     user_texts = [
         _normalize_lf(str(m.get("content") or ""))
         for m in msgs
-        if isinstance(m, Mapping) and str(m.get("role") or "") == "user"
+        if str(m.get("role") or "") == "user"
     ]
     assistant_texts = [
         _normalize_lf(str(m.get("content") or ""))
         for m in msgs
-        if isinstance(m, Mapping) and str(m.get("role") or "") == "assistant"
+        if str(m.get("role") or "") == "assistant"
     ]
 
+    multiturn_repair = is_multiturn_compiler_repair(task_type, msgs)
     combined_user = "\n\n".join(user_texts)
+    # For multi-turn `compiler_repair` (`len(messages) >= 5`), exempt diagnostic echo turns
+    # (`user[1:]`) from `double_option` / `internal_exposure` false positives while still
+    # strictly auditing the initial task specification (`user[0]`).
+    user_for_antipattern = user_texts[0] if (multiturn_repair and user_texts) else combined_user
 
     # 1. Inspect SFT user prompt (excluding `compiler_repair` Broken Code and `.mbti` interface fences)
     if combined_user.strip():
         prompt_to_scan = (
-            _BROKEN_CODE_SECTION_RE.sub("", combined_user)
+            _BROKEN_CODE_SECTION_RE.sub("", user_for_antipattern)
             if task_type == "compiler_repair"
-            else combined_user
+            else user_for_antipattern
         )
         sig_match = _TARGET_SIG_SECTION_RE.search(prompt_to_scan)
         ctx_match = _CONTEXT_DECL_SECTION_RE.search(prompt_to_scan)
@@ -556,6 +681,25 @@ def _audit_sft_record_layer4(row: Mapping[str, Any]) -> dict[str, list[str]]:
                 if rec_id not in issues["internal_exposure"]:
                     issues["internal_exposure"].append(rec_id)
 
+        # Hard-ban `#cfg(...)` across ALL SFT prompt MoonBit sections (including Context Declarations,
+        # Target Signature, and `compiler_repair` Broken Code) without touching CPT records.
+        cfg_prompt_snips: list[str] = list(
+            _extract_fenced_blocks_by_lang(combined_user, frozenset({"moonbit", "mbt"}))
+        )
+        full_sig_match = _TARGET_SIG_SECTION_RE.search(combined_user)
+        full_ctx_match = _CONTEXT_DECL_SECTION_RE.search(combined_user)
+        if full_sig_match:
+            cfg_prompt_snips.append(full_sig_match.group("body"))
+        if full_ctx_match:
+            cfg_prompt_snips.append(full_ctx_match.group("body"))
+        if not cfg_prompt_snips and task_type != "verified_translation":
+            unfenced_all = _FENCED_BLOCK_ANY_RE.sub("", combined_user)
+            if unfenced_all.strip():
+                cfg_prompt_snips.append(unfenced_all)
+        if any(has_cfg_attribute(snip) for snip in cfg_prompt_snips):
+            if rec_id not in issues["forbidden_cfg_attribute"]:
+                issues["forbidden_cfg_attribute"].append(rec_id)
+
         if task_type == "docstring_to_code":
             target_sig_candidates: list[str] = []
             if sig_match:
@@ -576,9 +720,29 @@ def _audit_sft_record_layer4(row: Mapping[str, Any]) -> dict[str, list[str]]:
             ):
                 issues["erased_mbti_signature_in_prompt"].append(rec_id)
 
-    # 2. Inspect SFT assistant code blocks (mandatory for ALL task types)
+    # 2. Inspect SFT assistant code blocks.
+    # For multi-turn `compiler_repair` (`len(messages) >= 5`), intermediate assistant turns
+    # intentionally carry real compiler failures; Gate 4 antipatterns apply ONLY to `messages[-1]`
+    # (while `#cfg(...)` remains banned across all assistant turns).
+    if multiturn_repair:
+        final_asst_text = (
+            _normalize_lf(str(msgs[-1].get("content") or ""))
+            if str(msgs[-1].get("role") or "") == "assistant"
+            else (assistant_texts[-1] if assistant_texts else "")
+        )
+        checked_assistant_texts = [final_asst_text] if final_asst_text.strip() else []
+        for prev_atxt in assistant_texts[:-1]:
+            prev_blocks = extract_moonbit_code_blocks(prev_atxt) or (
+                [prev_atxt] if prev_atxt.strip() else []
+            )
+            if any(has_cfg_attribute(blk) for blk in prev_blocks):
+                if rec_id not in issues["forbidden_cfg_attribute"]:
+                    issues["forbidden_cfg_attribute"].append(rec_id)
+    else:
+        checked_assistant_texts = assistant_texts
+
     assistant_blocks: list[str] = []
-    for atxt in assistant_texts:
+    for atxt in checked_assistant_texts:
         extracted = extract_moonbit_code_blocks(atxt)
         if extracted:
             assistant_blocks.extend(extracted)
@@ -596,6 +760,49 @@ def _audit_sft_record_layer4(row: Mapping[str, Any]) -> dict[str, list[str]]:
         if _INTERNAL_EXPOSURE_RE.search(scrubbed_blk):
             if rec_id not in issues["internal_exposure"]:
                 issues["internal_exposure"].append(rec_id)
+        if has_cfg_attribute(code_blk):
+            if rec_id not in issues["forbidden_cfg_attribute"]:
+                issues["forbidden_cfg_attribute"].append(rec_id)
+
+    return issues
+
+
+def _audit_rl_record_layer4(row: Mapping[str, Any]) -> dict[str, list[str]]:
+    """Inspect a single RLVR record (`reference_solution`, tests, scaffolds, and user prompt) for `#cfg(...)`."""
+    rec_id = str(row.get("id") or "<unknown>")
+    issues: dict[str, list[str]] = {"forbidden_cfg_attribute": []}
+
+    code_surfaces: list[str] = []
+    for key in ("reference_solution", "public_tests", "hidden_tests"):
+        val = _normalize_lf(str(row.get(key) or ""))
+        if val.strip():
+            code_surfaces.append(val)
+
+    try:
+        scaffolds = _coerce_scaffold_files(row.get("scaffold_files"))
+    except ValueError:
+        scaffolds = {}
+    for rel_p, body in sorted(scaffolds.items()):
+        if rel_p.lower().endswith(".mbt"):
+            code_surfaces.append(_normalize_lf(body))
+
+    for msg in _to_python_list(row.get("prompt")):
+        if not isinstance(msg, Mapping):
+            continue
+        role = str(msg.get("role") or "")
+        if role != "user":
+            continue
+        content = _normalize_lf(str(msg.get("content") or ""))
+        fenced = _extract_fenced_blocks_by_lang(content, frozenset({"moonbit", "mbt"}))
+        if fenced:
+            code_surfaces.extend(fenced)
+        else:
+            unfenced = _FENCED_BLOCK_ANY_RE.sub("", content)
+            if unfenced.strip():
+                code_surfaces.append(unfenced)
+
+    if any(has_cfg_attribute(surface) for surface in code_surfaces):
+        issues["forbidden_cfg_attribute"].append(rec_id)
 
     return issues
 
@@ -724,6 +931,10 @@ def build_quality_report(
     sft_test_bearing_count = 0
     sft_test_bearing_ok_count = 0
     sft_legacy_bang_violations = 0
+    sft_multiturn_count = 0
+    sft_mechanical_getter_count = 0
+    sft_over_max_tokens_count = 0
+    sft_max_estimated_tokens = 0
 
     for idx, r in enumerate(sft_rows):
         rec_id = str(r.get("id") or f"sft_permissive[{idx}]")
@@ -741,16 +952,38 @@ def build_quality_report(
         else:
             l1_violations.append(f"layer1:sft_permissive:compile_unverified:{rec_id}")
 
-        msgs = _to_python_list(r.get("messages"))
+        msgs = [m for m in _to_python_list(r.get("messages")) if isinstance(m, Mapping)]
+        est_tok = estimate_sft_messages_tokens(msgs)
+        if est_tok > sft_max_estimated_tokens:
+            sft_max_estimated_tokens = est_tok
+        if est_tok > DEFAULT_MAX_SFT_TOKENS:
+            sft_over_max_tokens_count += 1
+        if is_mechanical_getter_sft_record(r):
+            sft_mechanical_getter_count += 1
+
+        multiturn_repair = is_multiturn_compiler_repair(task_type, msgs)
+        if multiturn_repair:
+            sft_multiturn_count += 1
+            if str(msgs[-1].get("role") or "") != "assistant":
+                l1_violations.append(
+                    f"layer1:sft_permissive:missing_final_assistant_turn:{rec_id}"
+                )
+            checked_assistant_msgs = (
+                [msgs[-1]] if str(msgs[-1].get("role") or "") == "assistant" else []
+            )
+        else:
+            checked_assistant_msgs = [
+                m for m in msgs if str(m.get("role") or "") == "assistant"
+            ]
+
         assistant_blocks: list[str] = []
-        for m in msgs:
-            if isinstance(m, Mapping) and str(m.get("role") or "") == "assistant":
-                atxt = _normalize_lf(str(m.get("content") or ""))
-                blks = extract_moonbit_code_blocks(atxt)
-                if blks:
-                    assistant_blocks.extend(blks)
-                elif atxt.strip():
-                    assistant_blocks.append(atxt)
+        for m in checked_assistant_msgs:
+            atxt = _normalize_lf(str(m.get("content") or ""))
+            blks = extract_moonbit_code_blocks(atxt)
+            if blks:
+                assistant_blocks.extend(blks)
+            elif atxt.strip():
+                assistant_blocks.append(atxt)
 
         if not assistant_blocks:
             l1_violations.append(f"layer1:sft_permissive:missing_assistant_code_block:{rec_id}")
@@ -780,6 +1013,9 @@ def build_quality_report(
         (sft_test_bearing_ok_count / sft_test_bearing_count)
         if sft_test_bearing_count > 0
         else 1.0
+    )
+    sft_mechanical_getter_share = (
+        (sft_mechanical_getter_count / len(sft_rows)) if sft_rows else 0.0
     )
 
     # RLVR Layer 1 verification
@@ -846,6 +1082,7 @@ def build_quality_report(
         "legacy_bang_violation_count": total_cpt_bang_violations,
         "sft_permissive": {
             "record_count": len(sft_rows),
+            "multiturn_record_count": sft_multiturn_count,
             "task_type_counts": dict(sorted(sft_task_counts.items())),
             "compile_verified_count": sft_compile_ok_count,
             "compile_verified_rate": sft_compile_rate,
@@ -853,6 +1090,19 @@ def build_quality_report(
             "test_verified_count": sft_test_bearing_ok_count,
             "test_verified_rate": sft_test_rate,
             "legacy_bang_violation_count": sft_legacy_bang_violations,
+            "mechanical_getter_count": sft_mechanical_getter_count,
+            "mechanical_getter_share": sft_mechanical_getter_share,
+            "over_4096_tokens_count": sft_over_max_tokens_count,
+            "max_estimated_tokens": sft_max_estimated_tokens,
+            "upstream_mbti_trimmed_count": int(
+                (upstream_filter_summary or {}).get("sft_mbti_trimmed_count", 0)
+            ),
+            "upstream_dropped_over_max_tokens_count": int(
+                (upstream_filter_summary or {}).get("sft_dropped_over_max_tokens_count", 0)
+            ),
+            "upstream_mechanical_getter_downsampled_count": int(
+                (upstream_filter_summary or {}).get("sft_mechanical_getter_downsampled_count", 0)
+            ),
         },
         "rl_verifiable": {
             "total_tasks": len(rl_rows),
@@ -1027,7 +1277,7 @@ def build_quality_report(
     for r in cpt_docs_rows:
         _accumulate_syntax(*_collect_doc_code_views_cpt(r))
     for r in sft_rows:
-        _accumulate_syntax(*_collect_doc_code_views_sft(r))
+        _accumulate_syntax(*_collect_syntax_views_sft(r))
     for r in rl_rows:
         _accumulate_syntax(*_collect_doc_code_views_rl(r))
 
@@ -1145,16 +1395,16 @@ def build_quality_report(
                             str(r.get("text") or ""), rel_path=rel_ext
                         )
                     elif cfg_name == "sft_permissive":
-                        mbt_v, _ = _collect_doc_code_views_sft(r)
-                        for b_i, code_v in enumerate(mbt_v):
+                        decontam_views = _collect_decontam_views_sft(r)
+                        for b_i, code_v in enumerate(decontam_views):
                             hits = decontam_index.audit_code_text(
                                 code_v, rel_path=f"sft_{b_i}.mbt"
                             )
                             if hits:
                                 break
                     else:
-                        mbt_v, _ = _collect_doc_code_views_rl(r)
-                        for b_i, code_v in enumerate(mbt_v):
+                        rl_decontam_views = _collect_decontam_views_rl(r)
+                        for b_i, code_v in enumerate(rl_decontam_views):
                             hits = decontam_index.audit_code_text(
                                 code_v, rel_path=f"rl_{b_i}.mbt"
                             )
@@ -1209,6 +1459,7 @@ def build_quality_report(
         "legacy_bang_or_try_call": [],
         "erased_mbti_signature_in_prompt": [],
         "internal_exposure": [],
+        "forbidden_cfg_attribute": [],
     }
 
     for r in sft_rows:
@@ -1218,10 +1469,18 @@ def build_quality_report(
                 agg_l4[cat].append(bid)
                 l4_violations.append(f"layer4:sft_permissive:{cat}:{bid}")
 
+    for r in rl_rows:
+        rec_issues = _audit_rl_record_layer4(r)
+        for cat, bad_ids in rec_issues.items():
+            for bid in bad_ids:
+                agg_l4[cat].append(bid)
+                l4_violations.append(f"layer4:rl_verifiable:{cat}:{bid}")
+
     total_antipattern_violations = sum(len(v) for v in agg_l4.values())
     layer4_summary: dict[str, Any] = {
         "passed": len(l4_violations) == 0,
         "audited_sft_records": len(sft_rows),
+        "audited_rl_records": len(rl_rows),
         "total_antipattern_violations": total_antipattern_violations,
         "antipattern_counts": {k: len(v) for k, v in agg_l4.items()},
         "antipattern_violating_ids": agg_l4,

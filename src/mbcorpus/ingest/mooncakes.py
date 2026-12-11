@@ -17,6 +17,8 @@ import zipfile
 import httpx
 import yaml
 
+from mbcorpus import __version__
+from mbcorpus._resources import get_config_path
 from mbcorpus.io_utils import (
     EXCLUDED_DIRS,
     read_text_bom_safe,
@@ -27,6 +29,7 @@ from mbcorpus.toolchain.win_job import run_bounded_subprocess
 
 DEFAULT_GIT_INDEX_URL = "https://mooncakes.io/git/index"
 DEFAULT_MODULES_API_URL = "https://mooncakes.io/api/v0/modules"
+USER_AGENT = f"moonbit-corpus/{__version__}"
 DEFAULT_DOWNLOAD_URL_TEMPLATE = "https://download.mooncakes.io/user/{module_name}/{version}.zip"
 RETRYABLE_HTTP_STATUSES: frozenset[int] = frozenset({408, 429, 500, 502, 503, 504})
 
@@ -115,8 +118,10 @@ class MooncakesSyncSummary:
 def load_mooncakes_config(sources_yaml: Path | None = None) -> MooncakesSourceConfig:
     """Load `mooncakes_registry` settings from `configs/sources.yaml`."""
     if sources_yaml is None:
-        default_path = Path(__file__).resolve().parents[3] / "configs" / "sources.yaml"
-        sources_yaml = default_path if default_path.is_file() else None
+        try:
+            sources_yaml = get_config_path("sources.yaml")
+        except FileNotFoundError:
+            sources_yaml = None
     if sources_yaml is None or not sources_yaml.is_file():
         return MooncakesSourceConfig()
 
@@ -371,7 +376,7 @@ def fetch_api_modules(
     active_client = client or httpx.Client(
         follow_redirects=True,
         timeout=timeout_sec,
-        headers={"User-Agent": "moonbit-corpus/0.1.0"},
+        headers={"User-Agent": USER_AGENT},
     )
     try:
         resp = active_client.get(api_url, follow_redirects=True)
@@ -684,7 +689,7 @@ def download_and_verify_archive(
     active_client = client or httpx.Client(
         follow_redirects=True,
         timeout=timeout_sec,
-        headers={"User-Agent": "moonbit-corpus/0.1.0"},
+        headers={"User-Agent": USER_AGENT},
     )
     resp: httpx.Response | None = None
     last_err: str | None = None
@@ -867,7 +872,7 @@ def download_candidates_concurrent(
                 follow_redirects=True,
                 timeout=effective_timeout,
                 limits=httpx.Limits(max_connections=4, max_keepalive_connections=2),
-                headers={"User-Agent": "moonbit-corpus/0.1.0"},
+                headers={"User-Agent": USER_AGENT},
             )
             tls.client = cur
             tls.uses = 0

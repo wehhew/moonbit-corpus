@@ -37,6 +37,7 @@ from mbcorpus.quality.dedup import (
     load_dedup_config,
     quality_tier_priority_rank,
 )
+from mbcorpus._resources import get_config_path
 from mbcorpus.quality.heuristics import (
     HeuristicFilterConfig,
     ModuleHeuristicAudit,
@@ -53,12 +54,8 @@ from mbcorpus.toolchain.migrator import SafeSyntaxMigrator
 from mbcorpus.toolchain.module_runner import ModuleWorkspaceRunner
 from mbcorpus.toolchain.win_job import run_bounded_subprocess
 
-DEFAULT_PIPELINE_CONFIG: Path = (
-    Path(__file__).resolve().parents[3] / "configs" / "pipeline.yaml"
-)
-DEFAULT_SOURCES_CONFIG: Path = (
-    Path(__file__).resolve().parents[3] / "configs" / "sources.yaml"
-)
+DEFAULT_PIPELINE_CONFIG: Path = get_config_path("pipeline.yaml")
+DEFAULT_SOURCES_CONFIG: Path = get_config_path("sources.yaml")
 DEFAULT_MOONC_VERSION: str = "v1.0.0-rc1+3c0520448"
 
 CptConfigName = Literal["cpt_permissive", "cpt_docs_cc_by_sa"]

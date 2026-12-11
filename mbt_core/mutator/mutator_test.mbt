@@ -34,3 +34,107 @@ test "inject_compile_error creates deterministic syntax or type error" {
   let mutated = @mutator.inject_compile_error(src, 0)
   assert_true(mutated is Some(_))
 }
+
+///|
+test "inject_compile_error cycles across diverse semantic error categories before fat-arrow syntax" {
+  let src =
+    #|pub(all) suberror CalcErr {
+    #|  ZeroDiv
+    #|}
+    #|
+    #|fn step_inc(v : Int) -> Int {
+    #|  v + 1
+    #|}
+    #|
+    #|pub fn process(xs : Array[Int], flag : Bool, opt : Int?) -> Int raise CalcErr {
+    #|  if !flag {
+    #|    raise ZeroDiv
+    #|  }
+    #|  let mut total = xs.length()
+    #|  total = step_inc(total)
+    #|  let extra = match opt {
+    #|    Some(v) => v
+    #|    None => 0
+    #|  }
+    #|  total + extra
+    #|}
+  let seen_kinds : Array[String] = []
+  for seed in 0..<10 {
+    match @mutator.inject_compile_error(src, seed) {
+      Some(m) => {
+        assert_true(m.mutated_source != src)
+        seen_kinds.push(m.mutation_kind)
+      }
+      None => fail("expected mutation for seed \{seed}")
+    }
+  }
+  assert_true(seen_kinds.contains("return_type_mismatch"))
+  assert_true(seen_kinds.contains("param_type_mismatch"))
+  assert_true(seen_kinds.contains("missing_mut_modifier"))
+  assert_true(seen_kinds.contains("missing_raise_or_try"))
+  assert_true(seen_kinds.contains("wrong_method_name"))
+  assert_true(seen_kinds.contains("wrong_arity_call"))
+  assert_true(seen_kinds.contains("non_exhaustive_match"))
+  assert_true(seen_kinds.contains("invalid_fn_visibility"))
+  assert_true(seen_kinds.contains("invalid_return_fat_arrow"))
+  // Seed 0 must NOT default to `[E3002]` fat-arrow when semantic categories exist
+  assert_true(seen_kinds[0] != "invalid_return_fat_arrow")
+}
+
+///|
+test "inject_compile_error produces exact expected edits for method, arity, match, raise, and visibility" {
+  let src =
+    #|pub(all) suberror ParseErr {
+    #|  Bad
+    #|}
+    #|
+    #|fn helper(a : Int) -> Int raise ParseErr {
+    #|  if a < 0 {
+    #|    raise Bad
+    #|  }
+    #|  a
+    #|}
+    #|
+    #|pub fn run_check(xs : Array[Int], opt : Int?) -> Int {
+    #|  let res = try? helper(xs.length())
+    #|  match opt {
+    #|    Some(v) => v + res.unwrap_or(0)
+    #|    None => 0
+    #|  }
+    #|}
+  let mut saw_len = false
+  let mut saw_arity = false
+  let mut saw_match = false
+  let mut saw_try = false
+  let mut saw_vis = false
+  for seed in 0..<12 {
+    if @mutator.inject_compile_error(src, seed) is Some(m) {
+      if m.mutation_kind == "wrong_method_name" &&
+        m.mutated_source.contains("xs.len()") {
+        saw_len = true
+      }
+      if m.mutation_kind == "wrong_arity_call" &&
+        m.mutated_source.contains(", 0)") {
+        saw_arity = true
+      }
+      if m.mutation_kind == "non_exhaustive_match" &&
+        !m.mutated_source.contains("None => 0") {
+        saw_match = true
+      }
+      if m.mutation_kind == "missing_raise_or_try" &&
+        (!m.mutated_source.contains("raise ParseErr") ||
+        !m.mutated_source.contains("try?")) {
+        saw_try = true
+      }
+      if m.mutation_kind == "invalid_fn_visibility" &&
+        m.mutated_source.contains("pub(all) fn run_check") {
+        saw_vis = true
+      }
+    }
+  }
+  assert_true(saw_len)
+  assert_true(saw_arity)
+  assert_true(saw_match)
+  assert_true(saw_try)
+  assert_true(saw_vis)
+}
