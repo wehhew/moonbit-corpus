@@ -11,13 +11,22 @@ import os
 from pathlib import Path, PurePosixPath
 import queue
 import re
+import tempfile
 import threading
 from typing import Any, Callable, Literal, Mapping, Sequence
 
 import yaml
 
+from mbcorpus._resources import (
+    default_work_pool_dir,
+    find_source_repo_root,
+    get_config_path,
+    get_empty_wasm_policy_path,
+    is_writable_source_checkout,
+)
 from mbcorpus.io_utils import EXCLUDED_DIRS, force_rmtree, read_text_bom_safe, write_text_lf_nobom
 from mbcorpus.mbt_bridge import MbtCoreBridge, find_moon_binaries
+from mbcorpus.toolchain.snippet_pool import resolve_sandbox_wasm_target
 from mbcorpus.toolchain.win_job import run_bounded_subprocess
 
 RewardMode = Literal["binary", "curriculum_shaped"]
@@ -25,7 +34,7 @@ RewardMode = Literal["binary", "curriculum_shaped"]
 CURRICULUM_COMPILE_BONUS_CAP: float = 0.05
 DEFAULT_DATA_SOURCE: str = "moonbit_corpus_rlvr"
 
-_DEFAULT_REPO_ROOT: Path = Path(__file__).resolve().parents[3]
+_DEFAULT_REPO_ROOT: Path = find_source_repo_root() or Path(__file__).resolve().parents[3]
 
 _FORBIDDEN_TARGET_BASENAMES: frozenset[str] = frozenset(
     {
@@ -75,7 +84,7 @@ _ABORT_OR_PANIC_RE = re.compile(
     r"|(?<![.\w])(?:@[A-Za-z0-9_/-]+\.)?(?:abort|panic)\b(?!\s*[:~=]))"
 )
 _SUPPRESSED_ATTR_RE = re.compile(
-    r"#\s*(?:warnings\b|coverage\s*\.\s*skip\b)"
+    r"#\s*(?:warnings\b|coverage\s*\.\s*skip\b|cfg\b)"
 )
 _SHADOWED_ASSERT_FN_RE = re.compile(
     r"\bfn(?:[ \t]*\[[^\n\]]+\])?[ \t]+(?:" + "|".join(_ASSERTION_HELPER_NAMES) + r")\b"
@@ -158,9 +167,7 @@ class RewardVerifierConfig:
     memory_limit_mb: int = 1024
     max_output_bytes: int = 1_048_576
     lru_cache_size: int = 4096
-    wasm_policy_path: Path = field(
-        default_factory=lambda: _DEFAULT_REPO_ROOT / "configs" / "empty_wasm_policy.json"
-    )
+    wasm_policy_path: Path = field(default_factory=get_empty_wasm_policy_path)
     reward_mode: RewardMode = "binary"
     curriculum_compile_bonus: float = CURRICULUM_COMPILE_BONUS_CAP
     blackbox: bool = True
@@ -206,7 +213,12 @@ class RewardVerifierConfig:
     ) -> RewardVerifierConfig:
         """Load verifier settings from `configs/pipeline.yaml` merged with explicit overrides."""
         root = (Path(repo_root) if repo_root is not None else _DEFAULT_REPO_ROOT).resolve()
-        cfg_file = (Path(config_path) if config_path is not None else root / "configs" / "pipeline.yaml").resolve()
+        if config_path is not None:
+            cfg_file = Path(config_path).resolve()
+        elif repo_root is not None and (root / "configs" / "pipeline.yaml").is_file():
+            cfg_file = (root / "configs" / "pipeline.yaml").resolve()
+        else:
+            cfg_file = get_config_path("pipeline.yaml")
 
         raw_cfg: dict[str, Any] = {}
         if cfg_file.is_file():
@@ -221,14 +233,25 @@ class RewardVerifierConfig:
         rel_policy = paths_sec.get("wasm_policy_file", "configs/empty_wasm_policy.json")
         policy_path = Path(rel_policy)
         if not policy_path.is_absolute():
-            policy_path = root / policy_path
+            candidate_policy = root / policy_path
+            if candidate_policy.is_file():
+                policy_path = candidate_policy
+            elif len(policy_path.parts) >= 2 and policy_path.parts[0] == "configs":
+                policy_path = get_config_path(policy_path.name)
+            elif policy_path.name == "empty_wasm_policy.json":
+                policy_path = get_empty_wasm_policy_path()
+            else:
+                policy_path = candidate_policy
 
         rel_work_pool = paths_sec.get("work_pool_dir")
         default_pool_dir: Path | None = None
         if isinstance(rel_work_pool, str) and rel_work_pool.strip():
             wp = Path(rel_work_pool)
             if not wp.is_absolute():
-                wp = root / wp
+                if is_writable_source_checkout(root):
+                    wp = root / wp
+                else:
+                    wp = Path(tempfile.gettempdir()) / "mbcorpus_work_pool"
             default_pool_dir = wp / "rl_verifier" / f"pid_{os.getpid()}"
 
         params: dict[str, Any] = {
@@ -359,21 +382,16 @@ def _scan_commonmark_fences(text: str) -> list[tuple[str, str]]:
     return blocks
 
 
-def extract_submission_code(completion: str) -> str:
-    """Extract normalized MoonBit source code from an LLM completion string.
+def strip_thinking_blocks(text: str) -> str:
+    """Strip `<think>...</think>` blocks and prompt-prefilled `</think>` prefixes.
 
-    Handles:
-    - UTF-8 BOM stripping and CRLF / CR -> LF normalization.
-    - `<think>...</think>` reasoning blocks (including multiple blocks, prompt-prefilled `</think>`,
-      and unclosed `<think>` truncations).
-    - Markdown 3-backtick, 4-backtick, and N-backtick (`>= 3`) code fences, selecting the **last**
-      MoonBit code fence (`moonbit` / `mbt` / `moon`), or falling back to the last unlabeled fence.
-    - Empty / whitespace-only outputs -> `""`.
+    Returns `""` if input is empty/whitespace or contains an unclosed `<think>` tag
+    (indicating generation truncated mid-thought before answering).
     """
-    if not isinstance(completion, str):
+    if not isinstance(text, str):
         return ""
 
-    norm = _normalize_lf(completion)
+    norm = _normalize_lf(text)
     if not norm.strip():
         return ""
 
@@ -389,6 +407,23 @@ def extract_submission_code(completion: str) -> str:
         return ""
 
     if not cleaned.strip():
+        return ""
+    return cleaned
+
+
+def extract_submission_code(completion: str) -> str:
+    """Extract normalized MoonBit source code from an LLM completion string.
+
+    Handles:
+    - UTF-8 BOM stripping and CRLF / CR -> LF normalization.
+    - `<think>...</think>` reasoning blocks (including multiple blocks, prompt-prefilled `</think>`,
+      and unclosed `<think>` truncations).
+    - Markdown 3-backtick, 4-backtick, and N-backtick (`>= 3`) code fences, selecting the **last**
+      MoonBit code fence (`moonbit` / `mbt` / `moon`), or falling back to the last unlabeled fence.
+    - Empty / whitespace-only outputs -> `""`.
+    """
+    cleaned = strip_thinking_blocks(completion)
+    if not cleaned:
         return ""
 
     # 4. Extract Markdown fenced code blocks (supporting 3+, 4+ backticks/tildes and multiple fences).
@@ -850,18 +885,20 @@ class RlvrRewardVerifier:
             if self._pool_initialized:
                 return
             if self._bridge is None:
-                self._bridge = MbtCoreBridge(repo_root=self.config.repo_root)
+                bridge_root = (
+                    self.config.repo_root
+                    if (self.config.repo_root / "mbt_core" / "moon.mod").is_file()
+                    else None
+                )
+                self._bridge = MbtCoreBridge(repo_root=bridge_root)
             self._bridge.ensure_built()
             moon_bin, _ = find_moon_binaries()
             self._moon_bin = moon_bin
 
             if self._pool_dir is None:
+                base_work_pool = default_work_pool_dir(self.config.repo_root)
                 self._pool_dir = (
-                    self.config.repo_root
-                    / "data"
-                    / "work_pool"
-                    / "rl_verifier"
-                    / f"pid_{os.getpid()}"
+                    base_work_pool / "rl_verifier" / f"pid_{os.getpid()}"
                 ).resolve()
             self._pool_dir.mkdir(parents=True, exist_ok=True)
 
@@ -931,7 +968,7 @@ class RlvrRewardVerifier:
                 failures.append(obj)
         return failures
 
-    def _count_outline_tests(self, wdir: Path, moon_bin: Path) -> int:
+    def _count_outline_tests(self, wdir: Path, moon_bin: Path, *, target: str = "wasm") -> int:
         res = run_bounded_subprocess(
             [
                 str(moon_bin),
@@ -940,7 +977,7 @@ class RlvrRewardVerifier:
                 "test",
                 "--frozen",
                 "--target",
-                "wasm",
+                target,
                 "--outline",
             ],
             timeout_sec=self.config.test_timeout_sec,
@@ -1065,6 +1102,7 @@ class RlvrRewardVerifier:
 
             write_text_lf_nobom(target_dest, extracted_code)
             write_text_lf_nobom(test_dest, combined_tests)
+            wasm_target = resolve_sandbox_wasm_target(clean_scaffolds)
 
             # Layer 2: Strict zero-warning Wasm compilation under Win32 Job Object + env scrubbing.
             check_cmd = [
@@ -1075,7 +1113,7 @@ class RlvrRewardVerifier:
                 "--frozen",
                 "--deny-warn",
                 "--target",
-                "wasm",
+                wasm_target,
             ]
             if not blackbox:
                 check_cmd.extend(["--warn-list", "-test_unqualified_package"])
@@ -1101,7 +1139,7 @@ class RlvrRewardVerifier:
                 )
 
             # Layer 3: Exact `--outline` test entry verification (`K > 0`).
-            outline_count = self._count_outline_tests(wdir_resolved, self._moon_bin)
+            outline_count = self._count_outline_tests(wdir_resolved, self._moon_bin, target=wasm_target)
             target_expected = (
                 int(expected_test_count) if expected_test_count is not None else outline_count
             )
@@ -1129,7 +1167,7 @@ class RlvrRewardVerifier:
                 "--no-render",
                 "--test-failure-json",
                 "--target",
-                "wasm",
+                wasm_target,
                 "--wasm-policy",
                 str(self.wasm_policy_path),
             ]

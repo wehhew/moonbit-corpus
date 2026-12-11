@@ -1,6 +1,6 @@
 name = "wehhew/mbt_core"
 
-version = "0.1.0"
+version = "1.5.0"
 
 import {
   "moonbitlang/lexer@0.4.5",

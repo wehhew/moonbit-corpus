@@ -70,6 +70,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--max-new-tokens", type=int, default=512, help="Maximum new tokens for holdout eval")
     parser.add_argument("--grpo-max-completion-length", type=int, default=None, help="Optional separate max completion length for GRPO RLVR")
     parser.add_argument("--grpo-num-generations", type=int, default=4, help="GRPO group size G")
+    parser.add_argument("--grpo-load-in-4bit", action="store_true", help="Enable BF16 SFT -> 4-bit NF4 QLoRA GRPO -> BF16 eval handoff (incompatible with --use-vllm-grpo)")
+    parser.add_argument("--grpo-optim", default=None, help="Optional GRPO optimizer (e.g. paged_adamw_8bit; auto-selected when --grpo-load-in-4bit is enabled)")
+    parser.add_argument("--grpo-grad-accum", type=int, default=None, help="Explicit GRPO gradient_accumulation_steps")
     parser.add_argument("--fim-rate", type=float, default=0.5, help="FIM formatting probability during CPT")
     parser.add_argument(
         "--replay-jsonl",
@@ -109,12 +112,22 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional stratified holdout task cap for fast pilot smoke runs on Colab",
     )
     parser.add_argument("--eval-batch-size", type=int, default=16, help="HF fallback evaluation batch size")
+    parser.add_argument("--eval-num-samples", type=int, default=1, help="Number of completions per task for holdout evaluation (pass@1 / pass@n)")
+    parser.add_argument("--eval-temperature", type=float, default=0.0, help="Sampling temperature for holdout evaluation (0.0 for greedy)")
     parser.add_argument("--no-vllm-eval", action="store_true", help="Disable isolated vLLM batch eval")
     parser.add_argument("--vllm-gpu-memory-utilization", type=float, default=0.75, help="vLLM GPU memory fraction")
     parser.add_argument("--vllm-enforce-eager", action="store_true", help="Pass --enforce-eager to vLLM worker")
     parser.add_argument("--use-vllm-grpo", action="store_true", help="Enable TRL GRPOConfig(use_vllm=True)")
     parser.add_argument("--grpo-vllm-mode", default="colocate", help="TRL GRPO vLLM mode")
     parser.add_argument("--grpo-vllm-gpu-memory-utilization", type=float, default=0.35, help="GRPO colocated vLLM memory fraction")
+    parser.add_argument("--skip-cpt", action="store_true", help="Skip Stage 2 CPT cleanly for SFT-only ablation")
+    parser.add_argument("--baseline-use-chat-template", action="store_true", help="Evaluate baseline with chat template and chat-aligned val_ppl")
+    parser.add_argument("--merge-cpt-before-sft", action="store_true", help="Merge CPT LoRA into BF16 base before SFT")
+    parser.add_argument("--save-steps", type=int, default=0, help="Default step checkpoint interval across stages (0 = disable)")
+    parser.add_argument("--cpt-save-steps", type=int, default=None, help="Optional CPT step checkpoint interval override (e.g. 100)")
+    parser.add_argument("--sft-save-steps", type=int, default=None, help="Optional SFT step checkpoint interval override (e.g. 50)")
+    parser.add_argument("--rlvr-save-steps", type=int, default=None, help="Optional GRPO RLVR step checkpoint interval override (e.g. 20)")
+    parser.add_argument("--save-total-limit", type=int, default=2, help="Maximum retained step checkpoints per stage")
     parser.add_argument("--no-pack-cpt", action="store_true", help="Disable token-level CPT packing/windowing")
     parser.add_argument("--no-resume", action="store_true", help="Ignore cached stage checkpoints and metrics")
     parser.add_argument("--skip-post-train-decontam", action="store_true", help="Skip redundant post-train full corpus decontam scan")
@@ -165,9 +178,14 @@ def main(argv: Sequence[str] | None = None) -> int:
             bf16=not args.no_bf16,
             fp16=not args.no_fp16,
             load_in_4bit=bool(args.load_in_4bit),
+            grpo_load_in_4bit=bool(args.grpo_load_in_4bit),
+            grpo_optim=args.grpo_optim,
+            grpo_grad_accum=args.grpo_grad_accum,
             gradient_checkpointing=bool(args.gradient_checkpointing),
             max_eval_tasks=args.max_eval_tasks,
             eval_batch_size=args.eval_batch_size,
+            eval_num_samples=args.eval_num_samples,
+            eval_temperature=args.eval_temperature,
             use_vllm_eval=not bool(args.no_vllm_eval),
             vllm_gpu_memory_utilization=args.vllm_gpu_memory_utilization,
             vllm_enforce_eager=bool(args.vllm_enforce_eager),
@@ -181,6 +199,14 @@ def main(argv: Sequence[str] | None = None) -> int:
             pack_cpt_sequences=not bool(args.no_pack_cpt),
             replay_ratio=args.replay_ratio,
             grpo_num_generations=args.grpo_num_generations,
+            skip_cpt=bool(args.skip_cpt),
+            baseline_use_chat_template=bool(args.baseline_use_chat_template),
+            merge_cpt_before_sft=bool(args.merge_cpt_before_sft),
+            save_steps=args.save_steps,
+            cpt_save_steps=args.cpt_save_steps,
+            sft_save_steps=args.sft_save_steps,
+            rlvr_save_steps=args.rlvr_save_steps,
+            save_total_limit=args.save_total_limit,
             resume=not bool(args.no_resume),
             skip_post_train_decontam=bool(args.skip_post_train_decontam),
             sandbox_pool_size=args.sandbox_pool_size,

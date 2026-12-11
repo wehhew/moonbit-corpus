@@ -6,12 +6,15 @@ from pathlib import Path
 import polars as pl
 import pytest
 
+from mbcorpus.builders.sft_builder import _run_pool_moon_check
 from mbcorpus.export.eval_harness import (
     HoldoutBenchmarkTask,
+    _strip_markdown_code_fences,
     adapt_benchmark_tests_to_1_0,
     assemble_prompt_and_completion,
     download_and_load_hf_benchmarks,
     estimate_pass_at_k,
+    evaluate_model_with_repair,
     evaluate_predictions,
     extract_swe_agi_blocklist,
     load_parquet_benchmark,
@@ -538,3 +541,343 @@ def test_glued_closing_fence_fallback_rescues_base_model_post_fence_repetition()
     assert assembled_fim.count("fn add(") == 1
     assert "x + y" in assembled_fim
 
+
+def test_strip_fences_think_blocks_and_strict_multiblock_last_match() -> None:
+    prompt = "/// Add two integers.\nfn add_pair(a: Int, b: Int) -> Int {"
+
+    # 1. Unclosed `<think>` returns empty string even if a draft fence appeared inside
+    unclosed = "<think>drafting...\n```moonbit\nfn add_pair(a: Int, b: Int) -> Int { a + b }\n```"
+    assert _strip_markdown_code_fences(unclosed, target_fn_name="add_pair") == ""
+    assert assemble_prompt_and_completion(prompt, unclosed) == ""
+
+    # 2. Closed `<think>` with fake draft block ignored; strict multi-block picks LAST matching target_fn_name
+    multi_strict = (
+        "<think>Wrong try:\n```moonbit\nfn add_pair(a: Int, b: Int) -> Int { 0 }\n```\n</think>\n"
+        "First draft:\n"
+        "```moonbit\n"
+        "fn add_pair(a: Int, b: Int) -> Int {\n"
+        "  a - b\n"
+        "}\n"
+        "```\n"
+        "Corrected final version:\n"
+        "```moonbit\n"
+        "fn add_pair(a: Int, b: Int) -> Int {\n"
+        "  a + b\n"
+        "}\n"
+        "```\n"
+        "Example output:\n"
+        "```\n"
+        "3\n"
+        "```\n"
+    )
+    extracted = _strip_markdown_code_fences(multi_strict, target_fn_name="add_pair")
+    assert "a + b" in extracted
+    assert "a - b" not in extracted
+    assert "3" not in extracted
+
+    # 3. Prompt-prefilled `</think>` strips everything prior to closing tag
+    prefilled = (
+        "step 1: think\n```moonbit\nfn add_pair(a: Int, b: Int) -> Int { 999 }\n```\n</think>\n"
+        "```moonbit\nfn add_pair(a: Int, b: Int) -> Int {\n  a + b\n}\n```"
+    )
+    assert "a + b" in _strip_markdown_code_fences(prefilled, target_fn_name="add_pair")
+    assert "999" not in _strip_markdown_code_fences(prefilled, target_fn_name="add_pair")
+
+    # 4. Strict multi-block body-only (no target_fn declaration) falls back to candidates[-1]
+    body_multi = "```moonbit\n  a - b\n```\nActually:\n```moonbit\n  a + b\n```"
+    assert _strip_markdown_code_fences(body_multi, target_fn_name="add_pair").strip() == "a + b"
+
+    # 5. Glued closing fence after `<think>` still rescues glued[:1] (first block before repetition)
+    think_plus_glued = (
+        "<think>reasoning</think>\n"
+        "```moonbit\n"
+        "fn add_pair(a: Int, b: Int) -> Int {\n"
+        "  a + b\n"
+        "}\n"
+        "```methodVisitor\n"
+        "```moonbit\n"
+        "fn add_pair(a: Int, b: Int) -> Int { broken"
+    )
+    rescued = assemble_prompt_and_completion(prompt, think_plus_glued)
+    assert "a + b" in rescued
+    assert "methodVisitor" not in rescued
+    assert "broken" not in rescued
+
+
+def test_mceval_hard_196_preamble_never_duplicated() -> None:
+    prompt_196 = (
+        "let memo : Map[(Int, Int, Int), Int] = {}\n\n"
+        "/// Computes w(a, b, c) with memoization.\n"
+        "fn w(a: Int, b: Int, c: Int) -> Int {"
+    )
+    # 1. Model omits preamble -> prepended exactly once
+    without_pre = "```moonbit\nfn w(a: Int, b: Int, c: Int) -> Int {\n  let _ = memo\n  a + b + c\n}\n```"
+    out_1 = assemble_prompt_and_completion(prompt_196, without_pre)
+    assert out_1.count("let memo") == 1
+
+    # 2. Model includes exact preamble -> never duplicated
+    with_exact_pre = (
+        "```moonbit\n"
+        "let memo : Map[(Int, Int, Int), Int] = {}\n"
+        "fn w(a: Int, b: Int, c: Int) -> Int {\n  let _ = memo\n  a + b + c\n}\n"
+        "```"
+    )
+    out_2 = assemble_prompt_and_completion(prompt_196, with_exact_pre)
+    assert out_2.count("let memo") == 1
+
+    # 3. Model reformats preamble during repair (different spacing/initializer) -> never duplicated
+    with_reformatted_pre = (
+        "```moonbit\n"
+        "let memo: Map[(Int, Int, Int), Int] = Map::new()\n"
+        "fn w(a: Int, b: Int, c: Int) -> Int {\n  let _ = memo\n  a + b + c\n}\n"
+        "```"
+    )
+    out_3 = assemble_prompt_and_completion(prompt_196, with_reformatted_pre)
+    assert out_3.count("let memo") == 1
+    assert "Map::new()" in out_3
+
+
+def test_snippet_pool_check_impl_only_isolated_cache_and_sft_delegation(
+    sandbox_pool: SnippetSandboxPool,
+) -> None:
+    lru_before = len(sandbox_pool._lru)
+
+    warn_code = (
+        "///|\n"
+        "pub fn warn_demo(x : Int) -> Int {\n"
+        "  let unused_local = 42\n"
+        "  x + 1\n"
+        "}\n"
+    )
+    res_allow = sandbox_pool.check_impl_only(warn_code, deny_warn=False)
+    assert res_allow.passed is True
+    assert res_allow.has_errors is False
+    assert res_allow.error_diagnostics == []
+    assert res_allow.cached is False
+
+    # Second call with same deny_warn hits isolated _check_impl_lru
+    res_allow_hit = sandbox_pool.check_impl_only(warn_code, deny_warn=False)
+    assert res_allow_hit.passed is True
+    assert res_allow_hit.cached is True
+
+    # deny_warn=True MUST NOT collide with deny_warn=False cache entry
+    res_deny = sandbox_pool.check_impl_only(warn_code, deny_warn=True)
+    assert res_deny.passed is False
+    assert res_deny.cached is False
+
+    # Real syntax/type error yields structured JSON diagnostics with sanitized filename
+    bad_code = "///|\npub fn broken_demo(x : Int) -> Int {\n  x + \"not_an_int\"\n}\n"
+    res_bad = sandbox_pool.check_impl_only(bad_code, deny_warn=False)
+    assert res_bad.passed is False
+    assert res_bad.has_errors is True
+    assert len(res_bad.error_diagnostics) >= 1
+    assert res_bad.error_diagnostics[0].filename == "impl.mbt"
+    assert res_bad.error_diagnostics[0].level.lower() == "error"
+
+    # verify_submission LRU cache remained completely untouched by check_impl_only
+    assert len(sandbox_pool._lru) == lru_before
+
+    # sft_builder._run_pool_moon_check delegates to check_impl_only cleanly
+    ok_sft, tests_ok_sft, diags_sft, raw_sft = _run_pool_moon_check(
+        sandbox_pool, bad_code, deny_warn=False
+    )
+    assert ok_sft is False
+    assert tests_ok_sft is False
+    assert len(diags_sft) >= 1
+    assert raw_sft.strip()
+
+
+def test_zero_leak_multiturn_repair_private_fn_warning_and_preamble(
+    sandbox_pool: SnippetSandboxPool,
+    migrator: SafeSyntaxMigrator,
+) -> None:
+    float_task = HoldoutBenchmarkTask(
+        benchmark="humaneval",
+        task_id="humaneval/0",
+        original_id="HumanEval_0_has_close_elements",
+        raw_prompt=HUMANEVAL_ROW_0_PROMPT,
+        raw_tests=HUMANEVAL_ROW_0_TESTS,
+        adapted_1_0_tests=adapt_benchmark_tests_to_1_0(HUMANEVAL_ROW_0_TESTS, migrator),
+        expected_test_count=1,
+    )
+
+    mceval_196_prompt = (
+        "let memo : Map[(Int, Int, Int), Int] = {}\n\n"
+        "/// Compute w(a, b, c).\n"
+        "fn w(a: Int, b: Int, c: Int) -> Int {"
+    )
+    mceval_196_tests = (
+        "test {\n"
+        "  assert_eq!(w(0, 0, 0), 1)\n"
+        "  assert_eq!(w(1, 1, 1), 2)\n"
+        "}\n"
+    )
+    task_196 = HoldoutBenchmarkTask(
+        benchmark="mceval_hard",
+        task_id="mceval_hard/196",
+        original_id="McEval_196",
+        raw_prompt=mceval_196_prompt,
+        raw_tests=mceval_196_tests,
+        adapted_1_0_tests=adapt_benchmark_tests_to_1_0(mceval_196_tests, migrator),
+        expected_test_count=1,
+    )
+
+    valid_float_body = (
+        "  for i in 0..<numbers.length() {\n"
+        "    for j in (i + 1)..<numbers.length() {\n"
+        "      let diff = (numbers[i] - numbers[j]).abs()\n"
+        "      if diff < threshold {\n"
+        "        return true\n"
+        "      }\n"
+        "    }\n"
+        "  }\n"
+        "  false\n"
+        "}"
+    )
+
+    # Spy wrapper verifying verify_submission is NEVER called before repair finishes
+    class _SpyPool:
+        def __init__(self, inner: SnippetSandboxPool) -> None:
+            self.inner = inner
+            self.bridge = inner.bridge
+            self.pool_size = 1
+            self.check_impl_calls = 0
+            self.verify_calls = 0
+            self.events: list[str] = []
+
+        def check_impl_only(self, impl_code: str, **kwargs):
+            self.check_impl_calls += 1
+            self.events.append("check_impl_only")
+            return self.inner.check_impl_only(impl_code, **kwargs)
+
+        def verify_submission(self, **kwargs):
+            self.verify_calls += 1
+            self.events.append("verify_submission")
+            return self.inner.verify_submission(**kwargs)
+
+    # Case 1: Private entry fn + unused local warning MUST NOT trigger Turn 2 repair
+    class _WarnOnlyClient:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def endpoint_url(self, *, use_chat_template: bool) -> str:
+            return "mock://warn"
+
+        def generate_chat(self, messages, *, max_new_tokens: int, temperature: float, seed=None) -> str:
+            self.calls += 1
+            return "  let unused_local = 123\n" + valid_float_body
+
+        def generate_raw(self, prompt: str, *, max_new_tokens: int, temperature: float, seed=None) -> str:
+            raise AssertionError("Expected chat mode")
+
+        def close(self) -> None:
+            pass
+
+    spy_warn = _SpyPool(sandbox_pool)
+    warn_client = _WarnOnlyClient()
+    rep_warn = evaluate_model_with_repair(
+        [float_task],
+        warn_client,
+        spy_warn,  # type: ignore[arg-type]
+        max_turns=3,
+        use_chat_template=True,
+    )
+    assert warn_client.calls == 1
+    assert rep_warn.task_reports[0].samples[0].turns_used == 1
+    assert rep_warn.task_reports[0].samples[0].turn1_compile_passed is True
+    assert rep_warn.pass_at_1 == 1.0
+    assert rep_warn.strict_compile_at_1 == 0.0
+
+    # Case 2: Turn 1 real compile error -> Turn 2 repair -> pass@1 == 1.0 with ZERO test leakage
+    class _RepairClient:
+        def __init__(self) -> None:
+            self.prompts_seen: list[list[dict[str, str]]] = []
+            self.turn_by_task: dict[str, int] = {}
+
+        def endpoint_url(self, *, use_chat_template: bool) -> str:
+            return "mock://repair"
+
+        def generate_chat(self, messages, *, max_new_tokens: int, temperature: float, seed=None) -> str:
+            copied = [dict(m) for m in messages]
+            self.prompts_seen.append(copied)
+            first_user = copied[1]["content"]
+            if "has_close_elements" in first_user:
+                key = "float"
+                t = self.turn_by_task.get(key, 0) + 1
+                self.turn_by_task[key] = t
+                if t == 1:
+                    return '```moonbit\nfn has_close_elements(numbers: Array[Float], threshold: Float) -> Bool {\n  "wrong_return_type"\n}\n```'
+                return f"```moonbit\nfn has_close_elements(numbers: Array[Float], threshold: Float) -> Bool {{\n{valid_float_body}\n```"
+            else:
+                key = "w196"
+                t = self.turn_by_task.get(key, 0) + 1
+                self.turn_by_task[key] = t
+                if t == 1:
+                    # Reformatted preamble + compile error on Turn 1
+                    return (
+                        "```moonbit\n"
+                        "let memo: Map[(Int, Int, Int), Int] = Map::new()\n"
+                        "fn w(a: Int, b: Int, c: Int) -> Int {\n"
+                        '  let _ = memo\n  "type_err"\n'
+                        "}\n"
+                        "```"
+                    )
+                # Turn 2 keeps preamble and fixes implementation
+                return (
+                    "```moonbit\n"
+                    "let memo : Map[(Int, Int, Int), Int] = {}\n"
+                    "fn w(a: Int, b: Int, c: Int) -> Int {\n"
+                    "  if a <= 0 || b <= 0 || c <= 0 {\n"
+                    "    return 1\n"
+                    "  }\n"
+                    "  match memo.get((a, b, c)) {\n"
+                    "    Some(v) => return v\n"
+                    "    None => ()\n"
+                    "  }\n"
+                    "  let res = w(a - 1, b, c) + w(a - 1, b - 1, c) + w(a - 1, b, c - 1) - w(a - 1, b - 1, c - 1)\n"
+                    "  memo[(a, b, c)] = res\n"
+                    "  res\n"
+                    "}\n"
+                    "```"
+                )
+
+        def generate_raw(self, prompt: str, *, max_new_tokens: int, temperature: float, seed=None) -> str:
+            raise AssertionError("Expected chat mode")
+
+        def close(self) -> None:
+            pass
+
+    spy_rep = _SpyPool(sandbox_pool)
+    rep_client = _RepairClient()
+    rep_fixed = evaluate_model_with_repair(
+        [float_task, task_196],
+        rep_client,
+        spy_rep,  # type: ignore[arg-type]
+        max_turns=3,
+        use_chat_template=True,
+    )
+    assert rep_fixed.compile_at_1 == 1.0
+    assert rep_fixed.pass_at_1 == 1.0
+    assert rep_fixed.task_reports[0].samples[0].turns_used == 2
+    assert rep_fixed.task_reports[0].samples[0].turn1_compile_passed is False
+    assert rep_fixed.task_reports[0].samples[0].repaired_compile_passed is True
+    assert rep_fixed.task_reports[1].samples[0].turns_used == 2
+    assert rep_fixed.task_reports[1].samples[0].assembled_code.count("let memo") == 1
+    mt = rep_fixed.multi_turn_summary()
+    assert mt["turn1_compile_failures"] == 2
+    assert mt["repaired_compile_count"] == 2
+    assert mt["repair_compile_recovery_rate"] == 1.0
+    assert mt["repair_pass_recovery_rate"] == 1.0
+
+    # Zero-leak verification: NO test file, NO assert_eq, NO test literals ever entered model prompts
+    for msg_list in rep_client.prompts_seen:
+        full_text = "\n".join(m["content"] for m in msg_list)
+        assert "eval_wbtest" not in full_text
+        assert "eval_test" not in full_text
+        assert "assert_eq" not in full_text
+        assert "3.9, 4.0, 5.0, 2.2" not in full_text
+        assert "w(1, 1, 1)" not in full_text
+
+    # Also verify for each task that check_impl_only happened BEFORE verify_submission
+    assert spy_rep.events[0] == "check_impl_only"
+    assert spy_rep.verify_calls > 0

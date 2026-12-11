@@ -11,6 +11,11 @@ import threading
 from pathlib import Path
 from typing import Any
 
+from mbcorpus._resources import (
+    find_mbt_core_source_dir,
+    find_source_repo_root,
+    get_bundled_mbt_core_wasm,
+)
 from mbcorpus.io_utils import read_jsonl, write_jsonl
 from mbcorpus.toolchain.win_job import run_bounded_subprocess
 
@@ -33,7 +38,12 @@ class MbtCoreBridge:
     """Compiles `mbt_core` once to Wasm and executes batch JSONL requests via `moonrun`."""
 
     def __init__(self, repo_root: Path | None = None, *, cache_capacity: int = 4096) -> None:
-        self.repo_root = (repo_root or Path(__file__).resolve().parents[2]).resolve()
+        resolved_root = (
+            Path(repo_root).resolve()
+            if repo_root is not None
+            else (find_source_repo_root() or Path(__file__).resolve().parents[2]).resolve()
+        )
+        self.repo_root = resolved_root
         self.mbt_core_dir = self.repo_root / "mbt_core"
         self.moon_bin, self.moonrun_bin = find_moon_binaries()
         self._wasm_path: Path | None = None
@@ -55,27 +65,45 @@ class MbtCoreBridge:
         if self._wasm_path and self._wasm_path.exists():
             return self._wasm_path
 
-        candidates = [
-            self.mbt_core_dir / "_build" / "wasm" / "release" / "build" / "cmd" / "main" / "main.wasm",
-            self.mbt_core_dir / "_build" / "wasm" / "debug" / "build" / "cmd" / "main" / "main.wasm",
-        ]
-        res = run_bounded_subprocess(
-            [str(self.moon_bin), "-C", str(self.mbt_core_dir), "build", "--target", "wasm", "--release"],
-            timeout_sec=60.0,
-        )
-        if res.returncode != 0:
-            raise RuntimeError(
-                f"Failed to build mbt_core (rc={res.returncode}):\n{res.stdout}\n{res.stderr}"
+        # Single source-first invariant: whenever `mbt_core/moon.mod` exists on disk,
+        # always compile/use the live local build rather than shadowing source edits
+        # with any bundled wheel binary.
+        source_mbt_core = find_mbt_core_source_dir(self.repo_root)
+        if source_mbt_core is not None:
+            candidates = [
+                source_mbt_core / "_build" / "wasm" / "release" / "build" / "cmd" / "main" / "main.wasm",
+                source_mbt_core / "_build" / "wasm" / "debug" / "build" / "cmd" / "main" / "main.wasm",
+            ]
+            res = run_bounded_subprocess(
+                [str(self.moon_bin), "-C", str(source_mbt_core), "build", "--target", "wasm", "--release"],
+                timeout_sec=60.0,
             )
-        for cand in candidates:
-            if cand.exists():
-                self._wasm_path = cand
-                return cand
-        found = list((self.mbt_core_dir / "_build").rglob("main.wasm"))
-        if not found:
-            raise FileNotFoundError(f"Built mbt_core but could not locate main.wasm under {self.mbt_core_dir / '_build'}")
-        self._wasm_path = found[0]
-        return self._wasm_path
+            if res.returncode != 0:
+                raise RuntimeError(
+                    f"Failed to build mbt_core (rc={res.returncode}):\n{res.stdout}\n{res.stderr}"
+                )
+            for cand in candidates:
+                if cand.exists():
+                    self._wasm_path = cand.resolve()
+                    return self._wasm_path
+            found = list((source_mbt_core / "_build").rglob("main.wasm"))
+            if not found:
+                raise FileNotFoundError(
+                    f"Built mbt_core but could not locate main.wasm under {source_mbt_core / '_build'}"
+                )
+            self._wasm_path = found[0].resolve()
+            return self._wasm_path
+
+        # Installed wheel fallback (no `mbt_core/moon.mod` source checkout present):
+        bundled_wasm = get_bundled_mbt_core_wasm()
+        if bundled_wasm is not None and bundled_wasm.is_file():
+            self._wasm_path = bundled_wasm
+            return self._wasm_path
+
+        raise FileNotFoundError(
+            f"Neither source mbt_core ({self.mbt_core_dir / 'moon.mod'}) nor bundled "
+            "mbcorpus/_bundled/mbt_core/main.wasm was found."
+        )
 
     def execute_batch(self, requests: list[dict[str, Any]], timeout_sec: float = 30.0) -> list[dict[str, Any]]:
         if not requests:
@@ -202,4 +230,7 @@ class MbtCoreBridge:
         resp = self.execute_batch([{"id": "0", "op": "mutate_error", "content": content, "seed": seed}])[0]
         if not resp.get("ok"):
             raise RuntimeError(f"mbt_core mutate_error error: {resp.get('error')}")
-        return resp["result"]
+        res = resp["result"]
+        if isinstance(res, list) and len(res) == 1 and isinstance(res[0], dict):
+            return res[0]
+        return res if isinstance(res, dict) else None

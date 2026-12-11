@@ -1,6 +1,6 @@
 [project]
 name = "moonbit-corpus"
-version = "0.1.0"
+dynamic = ["version"]
 description = "MoonBit 1.0 LLM training corpus integration and verifiable RL pipeline"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -17,11 +17,21 @@ dependencies = [
     "huggingface-hub>=0.27.0",
     "rich>=13.9.0",
     "datasets>=3.2.0",
+    "scipy>=1.14.0",
 ]
 
 [project.optional-dependencies]
 dev = [
     "pytest>=8.3.0",
+]
+train = [
+    "torch>=2.4.0",
+    "transformers>=4.46.0",
+    "peft>=0.13.0",
+    "trl>=0.12.0",
+    "accelerate>=1.0.0",
+    "bitsandbytes>=0.44.0; sys_platform == 'linux'",
+    "liger-kernel>=0.5.0; sys_platform == 'linux'",
 ]
 
 [project.scripts]
@@ -31,8 +41,30 @@ mbcorpus = "mbcorpus.cli:main"
 requires = ["hatchling"]
 build-backend = "hatchling.build"
 
+[tool.hatch.version]
+path = "src/mbcorpus/__init__.py"
+
 [tool.hatch.build.targets.wheel]
 packages = ["src/mbcorpus"]
+
+[tool.hatch.build.targets.wheel.hooks.custom]
+path = "hatch_build.py"
+
+[tool.hatch.build.targets.sdist]
+include = [
+    "/src",
+    "/configs",
+    "/mbt_core",
+    "/hatch_build.py",
+    "/pyproject.toml",
+    "/README.md",
+    "/LICENSE",
+]
+exclude = [
+    "/data",
+    "/mbt_core/_build",
+    "/mbt_core/.mooncakes",
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

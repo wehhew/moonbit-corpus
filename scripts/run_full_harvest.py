@@ -27,7 +27,7 @@ import sys
 import tempfile
 import threading
 import time
-from typing import Any, Mapping
+from typing import Any, Mapping, NamedTuple
 import zipfile
 
 # Cap OpenBLAS/OMP/Polars thread arenas BEFORE importing numpy/scipy/pyarrow/polars so
@@ -56,9 +56,14 @@ from mbcorpus.builders.rl_builder import (  # noqa: E402
     write_rlvr_parquet,
 )
 from mbcorpus.builders.sft_builder import (  # noqa: E402
+    DEFAULT_MAX_MBTI_TOKENS,
+    DEFAULT_MAX_SFT_TOKENS,
+    DEFAULT_MECHANICAL_GETTER_MAX_LINES,
+    DEFAULT_MECHANICAL_GETTER_MAX_RATIO,
     SftRecord,
     build_compiler_repair_pairs,
     build_docstring_to_code_pairs,
+    downsample_mechanical_getters,
     verify_sft_records,
     write_sft_parquet,
 )
@@ -855,13 +860,24 @@ def _populate_offline_mooncakes_deps(
     return copied
 
 
-def _collect_bounded_sft_files(
+class BoundedSftModuleFiles(NamedTuple):
+    """Read-only split of module `.mbt`/`.mbti` files vs isolated package test files."""
+
+    impl_and_interface_files: tuple[CandidateFileInput, ...]
+    readonly_test_files: tuple[CandidateFileInput, ...]
+
+
+def _collect_bounded_sft_bundle(
     mod_dir: Path,
     dirty_rels: set[str],
     max_mbt_files: int = 12,
-) -> list[CandidateFileInput]:
+) -> BoundedSftModuleFiles:
+    """Collect bounded implementation/interface files and keep `*_test.mbt` / `*_wbtest.mbt`
+    strictly isolated in `readonly_test_files` (never mixed into `impl_and_interface_files`).
+    """
     mbti_files: list[CandidateFileInput] = []
     mbt_files: list[CandidateFileInput] = []
+    test_files: list[CandidateFileInput] = []
     for fp in sorted(iter_project_files(mod_dir, suffixes=(".mbt", ".mbti"))):
         try:
             rel = fp.resolve().relative_to(mod_dir.resolve()).as_posix()
@@ -876,11 +892,28 @@ def _collect_bounded_sft_files(
             continue
         if low.endswith(".mbti"):
             mbti_files.append(CandidateFileInput(rel_path=rel, content=txt))
-        elif low.endswith(("_test.mbt", "_wbtest.mbt", "_bench.mbt")):
+        elif low.endswith("_bench.mbt"):
             continue
+        elif low.endswith(("_test.mbt", "_wbtest.mbt")):
+            test_files.append(CandidateFileInput(rel_path=rel, content=txt))
         else:
             mbt_files.append(CandidateFileInput(rel_path=rel, content=txt))
-    return [*mbti_files, *mbt_files[:max_mbt_files]]
+    return BoundedSftModuleFiles(
+        impl_and_interface_files=tuple([*mbti_files, *mbt_files[:max_mbt_files]]),
+        readonly_test_files=tuple(test_files),
+    )
+
+
+def _collect_bounded_sft_files(
+    mod_dir: Path,
+    dirty_rels: set[str],
+    max_mbt_files: int = 12,
+) -> list[CandidateFileInput]:
+    return list(
+        _collect_bounded_sft_bundle(
+            mod_dir, dirty_rels, max_mbt_files=max_mbt_files
+        ).impl_and_interface_files
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1966,6 +1999,10 @@ def run_full_harvest(args: argparse.Namespace) -> dict[str, Any]:
     seen_sft_sha: set[str] = set()
     sft_work: list[tuple[dict[str, Any], Path]] = []
 
+    sft_hygiene_totals: dict[str, int] = {
+        "mbti_trimmed_count": 0,
+        "dropped_over_max_tokens_count": 0,
+    }
     for row, mdir in accepted_sft_modules:
         cid = str(row["candidate_id"])
         if cid in s4_done:
@@ -1974,6 +2011,9 @@ def run_full_harvest(args: argparse.Namespace) -> dict[str, Any]:
                 if sr.sha256 not in seen_sft_sha:
                     seen_sft_sha.add(sr.sha256)
                     all_sft_records.append(sr)
+            for k, v in (s4_done[cid].get("hygiene_stats") or {}).items():
+                if k in sft_hygiene_totals:
+                    sft_hygiene_totals[k] += int(v)
         else:
             sft_work.append((row, mdir))
 
@@ -1986,32 +2026,62 @@ def run_full_harvest(args: argparse.Namespace) -> dict[str, Any]:
             tls.bridge = tb
         return tb
 
+    def _get_thread_module_runner() -> ModuleWorkspaceRunner:
+        tr = getattr(tls, "sft_runner", None)
+        if tr is None:
+            tr = ModuleWorkspaceRunner(bridge=_get_thread_bridge(), timeout_sec=30.0)
+            tls.sft_runner = tr
+        return tr
+
     def _process_sft_module(item: tuple[dict[str, Any], Path]) -> dict[str, Any]:
         row, mdir = item
         cid = str(row["candidate_id"])
         dirty_set = dirty_paths_by_cid.get(cid, set())
         t_bridge = _get_thread_bridge()
+        t_runner = _get_thread_module_runner()
+        mod_stats: dict[str, int] = {
+            "mbti_trimmed_count": 0,
+            "dropped_over_max_tokens_count": 0,
+        }
         try:
-            bounded_files = _collect_bounded_sft_files(
+            sft_bundle = _collect_bounded_sft_bundle(
                 mdir, dirty_set, max_mbt_files=int(args.sft_max_files_per_module)
             )
             doc_recs = build_docstring_to_code_pairs(
-                row, bounded_files, pool=sft_pool, bridge=t_bridge, decontam_index=decontam_idx
+                row,
+                sft_bundle.impl_and_interface_files,
+                pool=sft_pool,
+                bridge=t_bridge,
+                decontam_index=decontam_idx,
+                max_sft_tokens=DEFAULT_MAX_SFT_TOKENS,
+                max_mbti_tokens=DEFAULT_MAX_MBTI_TOKENS,
+                stats=mod_stats,
             )
             rep_recs = build_compiler_repair_pairs(
                 row,
-                bounded_files,
+                sft_bundle.impl_and_interface_files,
+                readonly_test_files=sft_bundle.readonly_test_files,
+                package_dir=mdir,
+                module_runner=t_runner,
                 pool=sft_pool,
                 bridge=t_bridge,
                 decontam_index=decontam_idx,
                 max_mutations_per_file=int(args.sft_max_mutations_per_file),
+                max_sft_tokens=DEFAULT_MAX_SFT_TOKENS,
+                stats=mod_stats,
             )
             payload = {
                 "candidate_id": cid,
                 "records": [serialize_sft_record(sr) for sr in (*doc_recs, *rep_recs)],
+                "hygiene_stats": mod_stats,
             }
         except Exception as exc:
-            payload = {"candidate_id": cid, "error": f"{type(exc).__name__}: {exc}", "records": []}
+            payload = {
+                "candidate_id": cid,
+                "error": f"{type(exc).__name__}: {exc}",
+                "records": [],
+                "hygiene_stats": mod_stats,
+            }
         _append_checkpoint_jsonl(s4_ckpt_path, s4_lock, payload)
         return payload
 
@@ -2034,6 +2104,9 @@ def run_full_harvest(args: argparse.Namespace) -> dict[str, Any]:
                         if sr.sha256 not in seen_sft_sha:
                             seen_sft_sha.add(sr.sha256)
                             all_sft_records.append(sr)
+                    for k, v in (res.get("hygiene_stats") or {}).items():
+                        if k in sft_hygiene_totals:
+                            sft_hygiene_totals[k] += int(v)
                     if done_n % 25 == 0 or done_n == len(sft_work):
                         print(
                             f"  [Stage 4] {done_n}/{len(sft_work)} modules | "
@@ -2052,7 +2125,12 @@ def run_full_harvest(args: argparse.Namespace) -> dict[str, Any]:
             sft_dropped_l4 += 1
             continue
         clean_sft_records.append(sr)
-    all_sft_records = clean_sft_records
+    all_sft_records, getter_ds_stats = downsample_mechanical_getters(
+        clean_sft_records,
+        max_ratio=DEFAULT_MECHANICAL_GETTER_MAX_RATIO,
+        max_lines=DEFAULT_MECHANICAL_GETTER_MAX_LINES,
+    )
+    sft_hygiene_totals.update(getter_ds_stats)
 
     sft_verify = verify_sft_records(all_sft_records, sft_pool, max_workers=workers)
     write_sft_parquet(all_sft_records, parquet_root / "sft_permissive" / "train-00000-of-00001.parquet")
@@ -2060,6 +2138,7 @@ def run_full_harvest(args: argparse.Namespace) -> dict[str, Any]:
         "elapsed_sec": round(time.perf_counter() - t_s4, 2),
         "eligible_modules_entered": len(accepted_sft_modules),
         "dropped_layer4_antipattern": sft_dropped_l4,
+        "hygiene_stats": dict(sft_hygiene_totals),
         "total_sft_records": len(all_sft_records),
         "verify_summary": sft_verify,
     }
@@ -2230,6 +2309,22 @@ def run_full_harvest(args: argparse.Namespace) -> dict[str, Any]:
         cpt_docs_cc_by_sa=cpt_fin.cpt_docs_cc_by_sa,
         sft_permissive=all_sft_records,
         rl_verifiable=admitted_rl_tasks,
+        upstream_filter_summary={
+            "sft_mbti_trimmed_count": int(sft_hygiene_totals.get("mbti_trimmed_count", 0)),
+            "sft_dropped_over_max_tokens_count": int(
+                sft_hygiene_totals.get("dropped_over_max_tokens_count", 0)
+            ),
+            "sft_mechanical_getter_total_before": int(
+                sft_hygiene_totals.get("mechanical_getter_total_before", 0)
+            ),
+            "sft_mechanical_getter_kept": int(
+                sft_hygiene_totals.get("mechanical_getter_kept", 0)
+            ),
+            "sft_mechanical_getter_downsampled_count": int(
+                sft_hygiene_totals.get("mechanical_getter_downsampled_count", 0)
+            ),
+            "sft_dropped_layer4_antipattern": int(sft_dropped_l4),
+        },
         decontam_index=decontam_idx,
         config=QualityAuditConfig(),
     )

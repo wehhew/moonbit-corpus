@@ -80,6 +80,71 @@ pub fn migrate_legacy_assertions(source : String) -> MigrationResult {
 }
 
 ///|
+fn is_mutator_trivia(tok : @tokens.Token) -> Bool {
+  tok is @tokens.Token::NEWLINE || tok is @tokens.Token::COMMENT(_)
+}
+
+///|
+fn is_mutator_ignored_call_ident(ident : String) -> Bool {
+  is_known_legacy_assertion_macro(ident) ||
+  ident == "abort" ||
+  ident == "panic" ||
+  ident == "ignore" ||
+  ident == "println" ||
+  ident == "print" ||
+  ident == "json_inspect" ||
+  ident == "debug_inspect" ||
+  ident == "test"
+}
+
+///|
+fn mismatched_primitive_type(ty : String) -> String? {
+  match ty {
+    "Int" => Some("String")
+    "Int64" => Some("String")
+    "UInt" => Some("String")
+    "UInt64" => Some("String")
+    "Double" => Some("String")
+    "Float" => Some("String")
+    "Bool" => Some("Int")
+    "String" => Some("Int")
+    "Char" => Some("Int")
+    "Unit" => Some("Int")
+    _ => None
+  }
+}
+
+///|
+fn hallucinated_method_name(meth : String) -> String {
+  match meth {
+    "length" => "len"
+    "push" => "append"
+    "is_empty" => "empty"
+    "to_string" => "str"
+    "contains" => "includes"
+    "substring" => "slice"
+    "iter" => "items"
+    "get" => "at"
+    "unwrap_or" => "get_or"
+    "map" => "transform"
+    _ => "\{meth}_missing"
+  }
+}
+
+///|
+fn is_decl_introducer(tok : @tokens.Token) -> Bool {
+  tok is @tokens.Token::FN ||
+  tok is @tokens.Token::STRUCT ||
+  tok is @tokens.Token::ENUM ||
+  tok is @tokens.Token::TYPE ||
+  tok is @tokens.Token::TRAIT ||
+  tok is @tokens.Token::SUBERROR ||
+  tok is @tokens.Token::LET ||
+  tok is @tokens.Token::CONST ||
+  tok is @tokens.Token::TEST
+}
+
+///|
 pub fn inject_compile_error(source : String, seed : Int32) -> ErrorMutation? {
   let lex = @lexer.tokens_from_string_with_utf16_location(
     name="mutate.mbt",
@@ -87,32 +152,438 @@ pub fn inject_compile_error(source : String, seed : Int32) -> ErrorMutation? {
     source,
   )
   let toks = lex.tokens
-  let candidates : Array[(Int32, Int32, String, String, Int32)] = []
   let n = toks.length()
+
+  let cat_return_type : Array[(Int32, Int32, String, String, Int32)] = []
+  let cat_param_type : Array[(Int32, Int32, String, String, Int32)] = []
+  let cat_missing_mut : Array[(Int32, Int32, String, String, Int32)] = []
+  let cat_missing_raise : Array[(Int32, Int32, String, String, Int32)] = []
+  let cat_wrong_method : Array[(Int32, Int32, String, String, Int32)] = []
+  let cat_wrong_arity : Array[(Int32, Int32, String, String, Int32)] = []
+  let cat_non_exhaustive_match : Array[(Int32, Int32, String, String, Int32)] = []
+  let cat_invalid_vis : Array[(Int32, Int32, String, String, Int32)] = []
+  let cat_legacy_bang : Array[(Int32, Int32, String, String, Int32)] = []
+  let cat_fat_arrow : Array[(Int32, Int32, String, String, Int32)] = []
+
+  let mut brace_depth = 0
+  let mut in_fn_header = false
+
   for i in 0..<n {
     let (tok, p_start, p_end) = toks[i]
     let s_idx = p_start.cnum
     let e_idx = p_end.cnum
     let line = p_start.lnum
+
+    // Track top-level `fn` header context & extract parameter-type mutations once per `fn`
+    if brace_depth == 0 && tok is @tokens.Token::FN {
+      in_fn_header = true
+      // Scan ahead for parameter list `(...)` of this top-level `fn`
+      let mut p_scan = i + 1
+      let mut brk = 0
+      while p_scan < n {
+        let (pt, _, _) = toks[p_scan]
+        if pt is @tokens.Token::LBRACKET {
+          brk = brk + 1
+        } else if pt is @tokens.Token::RBRACKET && brk > 0 {
+          brk = brk - 1
+        } else if pt is @tokens.Token::LPAREN && brk == 0 {
+          break
+        } else if pt is @tokens.Token::LBRACE || pt is @tokens.Token::EOF {
+          p_scan = n
+          break
+        }
+        p_scan = p_scan + 1
+      }
+      if p_scan < n && toks[p_scan].0 is @tokens.Token::LPAREN {
+        let mut q = p_scan + 1
+        let mut p_dep = 1
+        let mut b_dep = 0
+        while q < n && p_dep > 0 {
+          let (qt, _, _) = toks[q]
+          if qt is @tokens.Token::LPAREN {
+            p_dep = p_dep + 1
+          } else if qt is @tokens.Token::RPAREN {
+            p_dep = p_dep - 1
+          } else if qt is @tokens.Token::LBRACKET {
+            b_dep = b_dep + 1
+          } else if qt is @tokens.Token::RBRACKET && b_dep > 0 {
+            b_dep = b_dep - 1
+          } else if p_dep == 1 && b_dep == 0 && qt is @tokens.Token::COLON {
+            // Confirm preceded by a named parameter (`LIDENT`, `POST_LABEL`, or `QUESTION`)
+            let mut prev = q - 1
+            while prev > p_scan && is_mutator_trivia(toks[prev].0) {
+              prev = prev - 1
+            }
+            let has_named_param = if prev > p_scan {
+              match toks[prev].0 {
+                @tokens.Token::LIDENT(pname) => pname != "_"
+                @tokens.Token::POST_LABEL(_)
+                | @tokens.Token::POST_LABEL_TRANSPARENT(_)
+                | @tokens.Token::QUESTION => true
+                _ => false
+              }
+            } else {
+              false
+            }
+            if has_named_param {
+              let mut nxt = q + 1
+              while nxt < n && is_mutator_trivia(toks[nxt].0) {
+                nxt = nxt + 1
+              }
+              if nxt < n && toks[nxt].0 is @tokens.Token::UIDENT(ty) {
+                match mismatched_primitive_type(ty) {
+                  Some(bad_ty) => {
+                    let mut after_ty = nxt + 1
+                    while after_ty < n && is_mutator_trivia(toks[after_ty].0) {
+                      after_ty = after_ty + 1
+                    }
+                    if after_ty < n &&
+                      (
+                        toks[after_ty].0 is @tokens.Token::COMMA ||
+                        toks[after_ty].0 is @tokens.Token::RPAREN ||
+                        toks[after_ty].0 is @tokens.Token::EQUAL
+                      ) {
+                      let (_, ts, te) = toks[nxt]
+                      cat_param_type.push(
+                        (ts.cnum, te.cnum, bad_ty, "param_type_mismatch", ts.lnum),
+                      )
+                    }
+                  }
+                  None => ()
+                }
+              }
+            }
+          }
+          q = q + 1
+        }
+      }
+    }
+
+    // 1. Invalid `pub(all) fn` visibility modifier (`[E3005]`)
+    if brace_depth == 0 && tok is @tokens.Token::PUB {
+      let mut nxt = i + 1
+      while nxt < n && is_mutator_trivia(toks[nxt].0) {
+        nxt = nxt + 1
+      }
+      if nxt < n && toks[nxt].0 is @tokens.Token::ASYNC {
+        nxt = nxt + 1
+        while nxt < n && is_mutator_trivia(toks[nxt].0) {
+          nxt = nxt + 1
+        }
+      }
+      if nxt < n && toks[nxt].0 is @tokens.Token::FN {
+        cat_invalid_vis.push(
+          (s_idx, e_idx, "pub(all)", "invalid_fn_visibility", line),
+        )
+      }
+    }
+
+    // 2. Return type mismatch (`-> Int` => `-> String`, `[E4014]`) & fallback fat arrow (`=>`)
+    if tok is @tokens.Token::THIN_ARROW {
+      cat_fat_arrow.push(
+        (s_idx, e_idx, "=>", "invalid_return_fat_arrow", line),
+      )
+      if brace_depth == 0 && in_fn_header {
+        let mut nxt = i + 1
+        while nxt < n && is_mutator_trivia(toks[nxt].0) {
+          nxt = nxt + 1
+        }
+        if nxt < n && toks[nxt].0 is @tokens.Token::UIDENT(ty) {
+          match mismatched_primitive_type(ty) {
+            Some(bad_ty) => {
+              let mut after_ty = nxt + 1
+              while after_ty < n && is_mutator_trivia(toks[after_ty].0) {
+                after_ty = after_ty + 1
+              }
+              if after_ty < n &&
+                (
+                  toks[after_ty].0 is @tokens.Token::LBRACE ||
+                  toks[after_ty].0 is @tokens.Token::RAISE ||
+                  toks[after_ty].0 is @tokens.Token::NORAISE ||
+                  toks[after_ty].0 is @tokens.Token::QUESTION
+                ) {
+                let (_, ts, te) = toks[nxt]
+                cat_return_type.push(
+                  (ts.cnum, te.cnum, bad_ty, "return_type_mismatch", ts.lnum),
+                )
+              }
+            }
+            None => ()
+          }
+        }
+      }
+    }
+
+    // 3. Missing `mut` modifier (`[E4087]`)
+    if tok is @tokens.Token::MUTABLE {
+      cat_missing_mut.push((s_idx, e_idx, "", "missing_mut_modifier", line))
+    }
+
+    // 4. Missing `raise` in fn header or stripped `try?`/`try!` (`[E4122]` / `[E4014]`)
+    if brace_depth == 0 && in_fn_header && tok is @tokens.Token::RAISE {
+      let mut end_raise = e_idx
+      let mut scan_r = i + 1
+      let mut steps = 0
+      while scan_r < n && steps < 16 {
+        let (rt, _, re) = toks[scan_r]
+        if rt is @tokens.Token::LBRACE || rt is @tokens.Token::EOF {
+          break
+        }
+        if !is_mutator_trivia(rt) {
+          end_raise = re.cnum
+        }
+        scan_r = scan_r + 1
+        steps = steps + 1
+      }
+      if scan_r < n && toks[scan_r].0 is @tokens.Token::LBRACE {
+        cat_missing_raise.push(
+          (s_idx, end_raise, "", "missing_raise_or_try", line),
+        )
+      }
+    } else if brace_depth >= 1 &&
+      (tok is @tokens.Token::TRY_QUESTION || tok is @tokens.Token::TRY_EXCLAMATION) {
+      cat_missing_raise.push((s_idx, e_idx, "", "missing_raise_or_try", line))
+    }
+
+    // 5. Wrong method name (`.length(` -> `.len(`, `[E4015]`)
+    if brace_depth >= 1 && tok is @tokens.Token::DOT_LIDENT(meth) {
+      let mut nxt = i + 1
+      while nxt < n && is_mutator_trivia(toks[nxt].0) {
+        nxt = nxt + 1
+      }
+      if nxt < n && toks[nxt].0 is @tokens.Token::LPAREN {
+        let bad_meth = hallucinated_method_name(meth)
+        cat_wrong_method.push(
+          (s_idx, e_idx, bad_meth, "wrong_method_name", line),
+        )
+      }
+    }
+
+    // 6. Wrong arity function call (`helper(x)` -> `helper(x, 0)`, `[E4080]`)
+    if brace_depth >= 1 &&
+      tok is @tokens.Token::LIDENT(id) &&
+      !is_mutator_ignored_call_ident(id) &&
+      i + 1 < n &&
+      toks[i + 1].0 is @tokens.Token::LPAREN {
+      let mut prev = i - 1
+      while prev >= 0 && is_mutator_trivia(toks[prev].0) {
+        prev = prev - 1
+      }
+      let prev_ok = if prev >= 0 {
+        !is_decl_introducer(toks[prev].0) &&
+        !(toks[prev].0 is @tokens.Token::COLONCOLON)
+      } else {
+        true
+      }
+      if prev_ok {
+        let mut scan_c = i + 2
+        let mut p_dep = 1
+        let mut has_arg = false
+        let mut last_non_trivia_is_comma = false
+        let mut saw_brace = false
+        while scan_c < n && p_dep > 0 {
+          let (ct, _, _) = toks[scan_c]
+          if ct is @tokens.Token::LPAREN {
+            p_dep = p_dep + 1
+            has_arg = true
+            last_non_trivia_is_comma = false
+          } else if ct is @tokens.Token::RPAREN {
+            p_dep = p_dep - 1
+            if p_dep == 0 {
+              break
+            }
+          } else if ct is @tokens.Token::LBRACE || ct is @tokens.Token::RBRACE {
+            saw_brace = true
+            break
+          } else if !is_mutator_trivia(ct) {
+            has_arg = true
+            last_non_trivia_is_comma = ct is @tokens.Token::COMMA
+          }
+          scan_c = scan_c + 1
+        }
+        if !saw_brace && scan_c < n && toks[scan_c].0 is @tokens.Token::RPAREN {
+          let (_, rp_start, _) = toks[scan_c]
+          let insertion = if !has_arg {
+            "0"
+          } else if last_non_trivia_is_comma {
+            "0"
+          } else {
+            ", 0"
+          }
+          cat_wrong_arity.push(
+            (rp_start.cnum, rp_start.cnum, insertion, "wrong_arity_call", line),
+          )
+        }
+      }
+    }
+
+    // 7. Non-exhaustive `match` (drop final arm -> `[E0011] Partial match`)
+    if brace_depth >= 1 && tok is @tokens.Token::MATCH {
+      let mut scan_m = i + 1
+      let mut p_dep = 0
+      let mut b_dep = 0
+      while scan_m < n {
+        let (mt, _, _) = toks[scan_m]
+        if mt is @tokens.Token::LPAREN {
+          p_dep = p_dep + 1
+        } else if mt is @tokens.Token::RPAREN && p_dep > 0 {
+          p_dep = p_dep - 1
+        } else if mt is @tokens.Token::LBRACKET {
+          b_dep = b_dep + 1
+        } else if mt is @tokens.Token::RBRACKET && b_dep > 0 {
+          b_dep = b_dep - 1
+        } else if mt is @tokens.Token::LBRACE && p_dep == 0 && b_dep == 0 {
+          break
+        } else if mt is @tokens.Token::EOF {
+          scan_m = n
+          break
+        }
+        scan_m = scan_m + 1
+      }
+      if scan_m < n && toks[scan_m].0 is @tokens.Token::LBRACE {
+        let arm_starts : Array[(Int32, Int32)] = []
+        let mut k = scan_m + 1
+        let mut m_brace = 1
+        let mut m_paren = 0
+        let mut m_brack = 0
+        let mut cur_arm_start : Int32 = -1
+        let mut cur_arm_line : Int32 = line
+        let mut cur_arm_has_arrow = false
+        let mut match_close_cnum : Int32 = -1
+        while k < n && m_brace > 0 {
+          let (kt, ks, _) = toks[k]
+          if kt is @tokens.Token::LBRACE {
+            if m_brace == 1 && m_paren == 0 && m_brack == 0 && cur_arm_start < 0 {
+              cur_arm_start = ks.cnum
+              cur_arm_line = ks.lnum
+            }
+            m_brace = m_brace + 1
+          } else if kt is @tokens.Token::RBRACE {
+            m_brace = m_brace - 1
+            if m_brace == 0 {
+              if cur_arm_start >= 0 && cur_arm_has_arrow {
+                arm_starts.push((cur_arm_start, cur_arm_line))
+              }
+              match_close_cnum = ks.cnum
+              break
+            }
+          } else if m_brace == 1 {
+            if kt is @tokens.Token::LPAREN {
+              if m_paren == 0 && m_brack == 0 && cur_arm_start < 0 {
+                cur_arm_start = ks.cnum
+                cur_arm_line = ks.lnum
+              }
+              m_paren = m_paren + 1
+            } else if kt is @tokens.Token::RPAREN && m_paren > 0 {
+              m_paren = m_paren - 1
+            } else if kt is @tokens.Token::LBRACKET {
+              if m_paren == 0 && m_brack == 0 && cur_arm_start < 0 {
+                cur_arm_start = ks.cnum
+                cur_arm_line = ks.lnum
+              }
+              m_brack = m_brack + 1
+            } else if kt is @tokens.Token::RBRACKET && m_brack > 0 {
+              m_brack = m_brack - 1
+            } else if m_paren == 0 && m_brack == 0 {
+              if kt is @tokens.Token::FAT_ARROW {
+                cur_arm_has_arrow = true
+              } else if kt is @tokens.Token::SEMI(_) ||
+                kt is @tokens.Token::NEWLINE {
+                if cur_arm_start >= 0 && cur_arm_has_arrow {
+                  arm_starts.push((cur_arm_start, cur_arm_line))
+                  cur_arm_start = -1
+                  cur_arm_has_arrow = false
+                }
+              } else if !(kt is @tokens.Token::COMMENT(_)) && cur_arm_start < 0 {
+                cur_arm_start = ks.cnum
+                cur_arm_line = ks.lnum
+              }
+            }
+          }
+          k = k + 1
+        }
+        if arm_starts.length() >= 2 && match_close_cnum >= 0 {
+          let (last_start, last_line) = arm_starts[arm_starts.length() - 1]
+          if last_start >= 0 && last_start < match_close_cnum {
+            cat_non_exhaustive_match.push(
+              (
+                last_start,
+                match_close_cnum,
+                "\n",
+                "non_exhaustive_match",
+                last_line,
+              ),
+            )
+          }
+        }
+      }
+    }
+
+    // 8. Legacy bang assertion (`assert_eq(` -> `assert_eq!(`)
     if i + 1 < n {
       let (next_tok, _, _) = toks[i + 1]
       if tok is @tokens.Token::LIDENT(id) &&
         is_known_legacy_assertion_macro(id) &&
         next_tok is @tokens.Token::LPAREN {
-        candidates.push((s_idx, e_idx, "\{id}!", "legacy_bang_assertion", line))
+        cat_legacy_bang.push(
+          (s_idx, e_idx, "\{id}!", "legacy_bang_assertion", line),
+        )
       }
     }
-    if tok is @tokens.Token::THIN_ARROW {
-      candidates.push((s_idx, e_idx, "=>", "invalid_return_fat_arrow", line))
-    } else if tok is @tokens.Token::MUTABLE {
-      candidates.push((s_idx, e_idx, "", "missing_mut_modifier", line))
+
+    // Update brace depth at end of token processing
+    if tok is @tokens.Token::LBRACE {
+      if brace_depth == 0 {
+        in_fn_header = false
+      }
+      brace_depth = brace_depth + 1
+    } else if tok is @tokens.Token::RBRACE && brace_depth > 0 {
+      brace_depth = brace_depth - 1
     }
   }
-  if candidates.is_empty() {
+
+  // Ordered priority buckets: semantic/type/error/method/arity/match/visibility BEFORE syntax-only `=>`
+  let buckets : Array[Array[(Int32, Int32, String, String, Int32)]] = []
+  if !cat_return_type.is_empty() {
+    buckets.push(cat_return_type)
+  }
+  if !cat_param_type.is_empty() {
+    buckets.push(cat_param_type)
+  }
+  if !cat_missing_mut.is_empty() {
+    buckets.push(cat_missing_mut)
+  }
+  if !cat_missing_raise.is_empty() {
+    buckets.push(cat_missing_raise)
+  }
+  if !cat_wrong_method.is_empty() {
+    buckets.push(cat_wrong_method)
+  }
+  if !cat_wrong_arity.is_empty() {
+    buckets.push(cat_wrong_arity)
+  }
+  if !cat_non_exhaustive_match.is_empty() {
+    buckets.push(cat_non_exhaustive_match)
+  }
+  if !cat_invalid_vis.is_empty() {
+    buckets.push(cat_invalid_vis)
+  }
+  if !cat_legacy_bang.is_empty() {
+    buckets.push(cat_legacy_bang)
+  }
+  if !cat_fat_arrow.is_empty() {
+    buckets.push(cat_fat_arrow)
+  }
+
+  if buckets.is_empty() {
     return None
   }
-  let idx = (if seed < 0 { -seed } else { seed }) % candidates.length()
-  let (s_idx, e_idx, replacement, kind, line) = candidates[idx]
+
+  let s = if seed < 0 { -seed } else { seed }
+  let bucket_idx = s % buckets.length()
+  let chosen_bucket = buckets[bucket_idx]
+  let item_idx = (s / buckets.length()) % chosen_bucket.length()
+  let (s_idx, e_idx, replacement, kind, line) = chosen_bucket[item_idx]
   let sb = StringBuilder()
   sb.write_string(source[:s_idx].to_owned())
   sb.write_string(replacement)
