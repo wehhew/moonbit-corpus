@@ -22,7 +22,7 @@ import hashlib
 import json
 from pathlib import Path
 import re
-from typing import Any, Callable, Literal, Mapping, Sequence
+from typing import Any, Callable, Iterable, Literal, Mapping, Sequence
 
 from datasketch import MinHash, MinHashLSH
 import polars as pl
@@ -122,6 +122,18 @@ CLUSTER_ROUTING_ARROW_SCHEMA = pa.schema(
 
 
 @dataclass(frozen=True)
+class PinnedClusterEntry:
+    """Immutable routing lock for an existing cluster (e.g. from v1.5 `cluster_routing.parquet`)."""
+
+    repo_cluster_id: str
+    assigned_cluster: AssignedCluster
+    rl_subsplit: RlSubsplit = ""
+    normalized_repo_urls: frozenset[str] = frozenset()
+    module_slugs: frozenset[str] = frozenset()
+    candidate_ids: frozenset[str] = frozenset()
+
+
+@dataclass(frozen=True)
 class SplitRouterConfig:
     """Configuration for `repo_cluster_id` clustering and CPT vs RLVR split routing."""
 
@@ -135,6 +147,9 @@ class SplitRouterConfig:
     min_impl_files_for_rl: int = 1
     require_tier1_for_rl: bool = True
     repo_stage_locks: Mapping[str, StageLockKind] = field(default_factory=dict)
+    pinned_clusters_manifest: Path | None = None
+    frozen_rl_val_cluster_ids: frozenset[str] = frozenset()
+    pinned_cluster_assignments: Mapping[str, PinnedClusterEntry] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -340,9 +355,168 @@ def _count_files_and_tests(files: Sequence[CandidateFileInput]) -> tuple[int, in
     return impl_files, test_files, test_blocks
 
 
+def load_pinned_clusters(manifest_path: Path) -> dict[str, PinnedClusterEntry]:
+    """Load pinned cluster locks from a prior `cluster_routing.parquet` or JSON lock manifest.
+
+    Supports:
+      - Parquet tables conforming to `CLUSTER_ROUTING_ARROW_SCHEMA`.
+      - JSON list of row dicts (same fields as `cluster_routing.parquet`).
+      - JSON dict with `clusters` / `pinned_clusters` (mapping or list), or
+        split-set format (`rl_val_cluster_ids`, `rl_train_cluster_ids`, `cpt_cluster_ids`,
+        `exclusive_cluster_ids`).
+    """
+    src = Path(manifest_path)
+    if not src.is_file():
+        raise FileNotFoundError(f"Pinned clusters manifest not found: {src}")
+
+    accum: dict[str, dict[str, Any]] = {}
+
+    def _register(
+        cid: str,
+        assigned: str,
+        subsplit: str,
+        *,
+        urls: Iterable[str] = (),
+        slugs: Iterable[str] = (),
+        cand_ids: Iterable[str] = (),
+    ) -> None:
+        clean_cid = str(cid or "").strip()
+        if not clean_cid:
+            return
+        clean_assigned = str(assigned or "").strip()
+        if clean_assigned not in ("cpt_cluster", "rl_exclusive_cluster"):
+            raise ValueError(
+                f"Invalid assigned_cluster={clean_assigned!r} for pinned cluster {clean_cid!r}"
+            )
+        clean_sub = str(subsplit or "").strip()
+        if clean_assigned == "rl_exclusive_cluster":
+            if clean_sub not in ("rl_train", "rl_val"):
+                raise ValueError(
+                    f"Pinned rl_exclusive_cluster {clean_cid!r} requires rl_subsplit in "
+                    f"('rl_train', 'rl_val'), got {clean_sub!r}"
+                )
+        else:
+            clean_sub = ""
+
+        entry = accum.get(clean_cid)
+        if entry is None:
+            entry = {
+                "assigned_cluster": clean_assigned,
+                "rl_subsplit": clean_sub,
+                "urls": set(),
+                "slugs": set(),
+                "cand_ids": set(),
+            }
+            accum[clean_cid] = entry
+        else:
+            if entry["assigned_cluster"] != clean_assigned or entry["rl_subsplit"] != clean_sub:
+                raise ValueError(
+                    f"Conflicting pinned cluster assignment for {clean_cid!r}: "
+                    f"({entry['assigned_cluster']}, {entry['rl_subsplit']}) vs ({clean_assigned}, {clean_sub})"
+                )
+
+        for raw_u in urls:
+            nu = _canonical_cluster_repo_url(str(raw_u or ""))
+            if nu:
+                entry["urls"].add(nu)
+        for raw_s in slugs:
+            ns = _normalize_slug(str(raw_s or ""))
+            if ns:
+                entry["slugs"].add(ns)
+        for raw_c in cand_ids:
+            nc = str(raw_c or "").strip()
+            if nc:
+                entry["cand_ids"].add(nc)
+
+    if src.suffix.lower() == ".parquet":
+        rows = pq.read_table(src).to_pylist()
+        for row in rows:
+            _register(
+                str(row.get("repo_cluster_id") or ""),
+                str(row.get("assigned_cluster") or ""),
+                str(row.get("rl_subsplit") or ""),
+                urls=(row.get("normalized_repo_url"),),
+                slugs=(row.get("module_or_repo"),),
+                cand_ids=(row.get("candidate_id"),),
+            )
+    else:
+        raw = json.loads(read_text_bom_safe(src))
+        if isinstance(raw, list):
+            for row in raw:
+                if not isinstance(row, Mapping):
+                    continue
+                _register(
+                    str(row.get("repo_cluster_id") or ""),
+                    str(row.get("assigned_cluster") or ""),
+                    str(row.get("rl_subsplit") or ""),
+                    urls=row.get("normalized_repo_urls") or (row.get("normalized_repo_url"),),
+                    slugs=row.get("module_slugs") or (row.get("module_or_repo"),),
+                    cand_ids=row.get("candidate_ids") or (row.get("candidate_id"),),
+                )
+        elif isinstance(raw, Mapping):
+            container = raw.get("clusters") or raw.get("pinned_clusters")
+            if isinstance(container, Mapping):
+                for cid, val in container.items():
+                    if not isinstance(val, Mapping):
+                        continue
+                    _register(
+                        str(val.get("repo_cluster_id") or cid),
+                        str(val.get("assigned_cluster") or ""),
+                        str(val.get("rl_subsplit") or ""),
+                        urls=val.get("normalized_repo_urls") or val.get("urls") or (val.get("normalized_repo_url"),),
+                        slugs=val.get("module_slugs") or val.get("modules") or (val.get("module_or_repo"),),
+                        cand_ids=val.get("candidate_ids") or (val.get("candidate_id"),),
+                    )
+            elif isinstance(container, list):
+                for row in container:
+                    if not isinstance(row, Mapping):
+                        continue
+                    _register(
+                        str(row.get("repo_cluster_id") or ""),
+                        str(row.get("assigned_cluster") or ""),
+                        str(row.get("rl_subsplit") or ""),
+                        urls=row.get("normalized_repo_urls") or val_or_empty(row.get("urls")) or (row.get("normalized_repo_url"),),
+                        slugs=row.get("module_slugs") or val_or_empty(row.get("modules")) or (row.get("module_or_repo"),),
+                        cand_ids=row.get("candidate_ids") or (row.get("candidate_id"),),
+                    )
+            for cid in raw.get("rl_val_cluster_ids") or raw.get("frozen_rl_val_cluster_ids") or ():
+                _register(str(cid), "rl_exclusive_cluster", "rl_val")
+            rl_val_seen = set(accum.keys())
+            for cid in raw.get("rl_train_cluster_ids") or ():
+                _register(str(cid), "rl_exclusive_cluster", "rl_train")
+            for cid in raw.get("exclusive_cluster_ids") or ():
+                if str(cid).strip() and str(cid).strip() not in rl_val_seen and str(cid).strip() not in accum:
+                    _register(str(cid), "rl_exclusive_cluster", "rl_train")
+            for cid in raw.get("cpt_cluster_ids") or ():
+                _register(str(cid), "cpt_cluster", "")
+        else:
+            raise ValueError(f"Unsupported pinned clusters JSON root type: {type(raw)!r}")
+
+    return {
+        cid: PinnedClusterEntry(
+            repo_cluster_id=cid,
+            assigned_cluster=info["assigned_cluster"],
+            rl_subsplit=info["rl_subsplit"],
+            normalized_repo_urls=frozenset(info["urls"]),
+            module_slugs=frozenset(info["slugs"]),
+            candidate_ids=frozenset(info["cand_ids"]),
+        )
+        for cid, info in sorted(accum.items())
+    }
+
+
+def val_or_empty(val: Any) -> tuple[Any, ...]:
+    if isinstance(val, (list, tuple, set, frozenset)):
+        return tuple(val)
+    return ()
+
+
 def load_split_router_config(
     pipeline_yaml: Path | None = None,
     sources_yaml: Path | None = None,
+    *,
+    pinned_clusters_manifest: Path | None = None,
+    frozen_rl_val_cluster_ids: Iterable[str] = (),
 ) -> SplitRouterConfig:
     """Load `SplitRouterConfig` from `configs/pipeline.yaml` and `configs/sources.yaml`."""
     p_path = pipeline_yaml or DEFAULT_PIPELINE_CONFIG
@@ -396,6 +570,16 @@ def load_split_router_config(
             if docs_url:
                 locks[docs_url] = "docs_cc_by_sa"
 
+    raw_pin_manifest = pinned_clusters_manifest
+    if raw_pin_manifest is None and sr.get("pinned_clusters_manifest"):
+        raw_pin_manifest = Path(str(sr["pinned_clusters_manifest"]))
+    cfg_frozen_val = {
+        str(c).strip()
+        for c in (sr.get("frozen_rl_val_cluster_ids") or ())
+        if str(c).strip()
+    }
+    cfg_frozen_val.update(str(c).strip() for c in frozen_rl_val_cluster_ids if str(c).strip())
+
     return SplitRouterConfig(
         rl_exclusive_cluster_ratio=rl_ratio,
         rl_val_ratio_within_rl=rl_val_ratio,
@@ -403,6 +587,8 @@ def load_split_router_config(
         minhash_num_perm=num_perm,
         minhash_jaccard_threshold=jaccard_thresh,
         repo_stage_locks=locks,
+        pinned_clusters_manifest=raw_pin_manifest,
+        frozen_rl_val_cluster_ids=frozenset(cfg_frozen_val),
     )
 
 
@@ -498,7 +684,7 @@ def _is_wasm_self_contained_for_rl(files: Sequence[CandidateFileInput]) -> bool:
             m_sup = _MOD_SUPP_TARGETS_RE.search(scrubbed)
             if m_sup:
                 sup_val = m_sup.group(1).lower()
-                if not re.search(r"\bwasm(?![-_]gc)\b", sup_val):
+                if not re.search(r"(?<!-)\bwasm(?:[-_]gc)?\b", sup_val):
                     return False
             m_pref = _MOD_PREF_TARGET_RE.search(scrubbed)
             if m_pref and m_pref.group(1).strip().lower() in _NON_WASM_TARGETS:
@@ -524,7 +710,7 @@ def _is_wasm_self_contained_for_rl(files: Sequence[CandidateFileInput]) -> bool:
                 or opts.get("supported_targets")
                 or ""
             ).lower()
-            if sup_j and not re.search(r"\bwasm(?![-_]gc)\b", sup_j):
+            if sup_j and not re.search(r"(?<!-)\bwasm(?:[-_]gc)?\b", sup_j):
                 return False
             pref_j = str(
                 obj.get("preferred-target")
@@ -843,15 +1029,70 @@ def route_candidates(
             )
         return empty_res
 
-    uf = _UnionFind(n)
+    # Load optional pinned cluster locks & frozen `rl_val` set
+    pinned_map: dict[str, PinnedClusterEntry] = {}
+    if cfg.pinned_clusters_manifest is not None:
+        pinned_map.update(load_pinned_clusters(cfg.pinned_clusters_manifest))
+    for p_cid, p_entry in cfg.pinned_cluster_assignments.items():
+        clean_cid = str(p_cid or p_entry.repo_cluster_id).strip()
+        if clean_cid:
+            pinned_map[clean_cid] = p_entry
+    for f_cid in sorted(cfg.frozen_rl_val_cluster_ids):
+        clean_fcid = str(f_cid).strip()
+        if not clean_fcid:
+            continue
+        existing = pinned_map.get(clean_fcid)
+        if existing is not None:
+            if existing.assigned_cluster != "rl_exclusive_cluster":
+                raise ValueError(
+                    f"frozen_rl_val_cluster_id {clean_fcid!r} conflicts with pinned "
+                    f"assigned_cluster={existing.assigned_cluster!r}"
+                )
+            if existing.rl_subsplit != "rl_val":
+                pinned_map[clean_fcid] = PinnedClusterEntry(
+                    repo_cluster_id=clean_fcid,
+                    assigned_cluster="rl_exclusive_cluster",
+                    rl_subsplit="rl_val",
+                    normalized_repo_urls=existing.normalized_repo_urls,
+                    module_slugs=existing.module_slugs,
+                    candidate_ids=existing.candidate_ids,
+                )
+        else:
+            pinned_map[clean_fcid] = PinnedClusterEntry(
+                repo_cluster_id=clean_fcid,
+                assigned_cluster="rl_exclusive_cluster",
+                rl_subsplit="rl_val",
+            )
+
+    has_pinning = bool(pinned_map)
+    freeze_rl_val = bool(
+        cfg.frozen_rl_val_cluster_ids
+        or cfg.pinned_clusters_manifest is not None
+        or any(e.rl_subsplit == "rl_val" for e in pinned_map.values())
+    )
+
+    url_to_pin_cid: dict[str, str] = {}
+    slug_to_pin_cid: dict[str, str] = {}
+    prefix_to_pin_cid: dict[str, str] = {}
+    cand_id_to_pin_cid: dict[str, str] = {}
+    for p_cid, p_entry in sorted(pinned_map.items()):
+        for u in sorted(p_entry.normalized_repo_urls):
+            url_to_pin_cid.setdefault(u, p_cid)
+        for sl in sorted(p_entry.module_slugs):
+            slug_to_pin_cid.setdefault(sl, p_cid)
+            p_auth = sl.split("/", 1)[0] if "/" in sl else ""
+            rp = _root_module_prefix(sl, p_auth)
+            if rp:
+                prefix_to_pin_cid.setdefault(rp, p_cid)
+        for ci in sorted(p_entry.candidate_ids):
+            cand_id_to_pin_cid.setdefault(ci, p_cid)
+
     norm_urls: list[str] = []
     authors: list[str] = []
     root_prefixes: list[str] = []
     stage_locks: list[StageLockKind] = []
     file_counts: list[tuple[int, int, int]] = []
-
-    url_to_first_idx: dict[str, int] = {}
-    prefix_to_first_idx: dict[str, int] = {}
+    direct_pin_cids: list[str | None] = []
 
     for idx, cand in enumerate(clean_cands):
         n_url = _canonical_cluster_repo_url(cand.repo_url)
@@ -879,21 +1120,16 @@ def route_candidates(
         stage_locks.append(s_lock)
         file_counts.append((impl_c, test_fc, test_bc))
 
-        # Union Signal 1: Same validated canonical repository URL
-        if n_url:
-            prev_u = url_to_first_idx.get(n_url)
-            if prev_u is not None:
-                uf.union(prev_u, idx)
-            else:
-                url_to_first_idx[n_url] = idx
-
-        # Union Signal 2: Same `<author>/<root_module>` namespace prefix
-        if r_prefix:
-            prev_p = prefix_to_first_idx.get(r_prefix)
-            if prev_p is not None:
-                uf.union(prev_p, idx)
-            else:
-                prefix_to_first_idx[r_prefix] = idx
+        matched_pin: str | None = None
+        if has_pinning:
+            slug_c = _normalize_slug(cand.module_or_repo)
+            matched_pin = (
+                cand_id_to_pin_cid.get(cand.candidate_id)
+                or (url_to_pin_cid.get(n_url) if n_url else None)
+                or (slug_to_pin_cid.get(slug_c) if slug_c else None)
+                or (prefix_to_pin_cid.get(r_prefix) if r_prefix else None)
+            )
+        direct_pin_cids.append(matched_pin)
 
     # Union Signal 3: Datasketch MinHash LSH near-duplicate / fork clustering across code files
     minhashes: dict[int, MinHash] = {}
@@ -982,21 +1218,107 @@ def route_candidates(
             if progress_callback is not None:
                 progress_callback("minhash", done_cnt, n)
 
+    minhash_edges: list[tuple[int, int]] = []
     for idx, mh in minhashes.items():
         for nk in lsh.query(mh):
             other_idx = int(nk)
             if other_idx <= idx:
                 continue
             if mh.jaccard(minhashes[other_idx]) >= cfg.minhash_jaccard_threshold:
-                uf.union(idx, other_idx)
+                minhash_edges.append((idx, other_idx))
 
-    # Group connected components and compute collision-free deterministic `repo_cluster_id`s
-    comp_members: dict[int, list[int]] = defaultdict(list)
-    for idx in range(n):
-        comp_members[uf.find(idx)].append(idx)
+    def _build_components(active_indices: set[int]) -> dict[int, list[int]]:
+        uf_local = _UnionFind(n)
+        pin_first: dict[str, int] = {}
+        url_first: dict[str, int] = {}
+        prefix_first: dict[str, int] = {}
+        for i in sorted(active_indices):
+            p_cid = direct_pin_cids[i]
+            if p_cid:
+                prev_pin = pin_first.get(p_cid)
+                if prev_pin is not None:
+                    uf_local.union(prev_pin, i)
+                else:
+                    pin_first[p_cid] = i
+            nu = norm_urls[i]
+            if nu:
+                prev_u = url_first.get(nu)
+                if prev_u is not None:
+                    uf_local.union(prev_u, i)
+                else:
+                    url_first[nu] = i
+            rp = root_prefixes[i]
+            if rp:
+                prev_p = prefix_first.get(rp)
+                if prev_p is not None:
+                    uf_local.union(prev_p, i)
+                else:
+                    prefix_first[rp] = i
+        for a, b in minhash_edges:
+            if a in active_indices and b in active_indices:
+                uf_local.union(a, b)
+        comps: dict[int, list[int]] = defaultdict(list)
+        for i in sorted(active_indices):
+            comps[uf_local.find(i)].append(i)
+        return comps
 
+    active_set: set[int] = set(range(n))
+    comp_members = _build_components(active_set)
+
+    # Guard pinned cluster boundaries: if an unpinned new candidate merges into a pinned
+    # `rl_exclusive_cluster` while carrying an incompatible CPT-only/non-permissive lock, or
+    # bridges two pinned clusters with conflicting `(assigned_cluster, rl_subsplit)`, reject the
+    # conflicting unpinned candidate so it can never leak into CPT/SFT or split-brain a pin.
+    if has_pinning:
+        conflicting_unpinned: dict[int, str] = {}
+        for member_indices in comp_members.values():
+            touched_pins = sorted(
+                {direct_pin_cids[i] for i in member_indices if direct_pin_cids[i] is not None}
+            )
+            if not touched_pins:
+                continue
+            pin_states = {
+                (pinned_map[pc].assigned_cluster, pinned_map[pc].rl_subsplit)
+                for pc in touched_pins
+                if pc in pinned_map
+            }
+            has_rl_pin = any(st[0] == "rl_exclusive_cluster" for st in pin_states)
+            if len(pin_states) > 1:
+                for i in member_indices:
+                    if direct_pin_cids[i] is None:
+                        conflicting_unpinned[i] = (
+                            "rl_exclusive_pin_conflict"
+                            if has_rl_pin
+                            else "pinned_cluster_boundary_conflict"
+                        )
+            elif has_rl_pin:
+                for i in member_indices:
+                    if direct_pin_cids[i] is None and (
+                        stage_locks[i] in ("cpt_only", "cpt_or_sft", "docs_cc_by_sa")
+                        or clean_cands[i].license_status != "permissive"
+                    ):
+                        conflicting_unpinned[i] = "rl_exclusive_pin_conflict"
+
+        if conflicting_unpinned:
+            for c_idx in sorted(conflicting_unpinned.keys()):
+                active_set.discard(c_idx)
+                excluded.append(
+                    ExcludedCandidateRecord(
+                        candidate_id=clean_cands[c_idx].candidate_id,
+                        module_or_repo=clean_cands[c_idx].module_or_repo,
+                        reason=conflicting_unpinned[c_idx],
+                    )
+                )
+            comp_members = _build_components(active_set)
+
+    # Group connected components and compute collision-free deterministic `repo_cluster_id`s,
+    # preserving pinned `repo_cluster_id`s whenever a component matches a pinned cluster.
     cluster_id_to_indices: dict[str, list[int]] = {}
+    cluster_pinned_entry: dict[str, PinnedClusterEntry] = {}
     for member_indices in sorted(comp_members.values(), key=lambda inds: clean_cands[inds[0]].candidate_id):
+        touched_pins = sorted(
+            {direct_pin_cids[i] for i in member_indices if direct_pin_cids[i] is not None}
+        )
         anchor_urls = sorted({norm_urls[i] for i in member_indices if norm_urls[i]})
         anchor_mods = sorted(
             {
@@ -1006,22 +1328,61 @@ def route_candidates(
         )
         anchor_basis = "\n".join(anchor_urls if anchor_urls else anchor_mods)
         full_hex = hashlib.sha256(anchor_basis.encode("utf-8")).hexdigest()
-        cid = f"cluster_{full_hex[:12]}"
+        hashed_cid = f"cluster_{full_hex[:12]}"
+
+        if touched_pins:
+            base_cid = touched_pins[0]
+            pin_entry = pinned_map.get(base_cid)
+        elif hashed_cid in pinned_map:
+            base_cid = hashed_cid
+            pin_entry = pinned_map[hashed_cid]
+        else:
+            base_cid = hashed_cid
+            pin_entry = None
+
+        cid = base_cid
         suffix_idx = 1
         while cid in cluster_id_to_indices:
-            cid = f"cluster_{full_hex[:12]}_{suffix_idx}"
+            cid = f"{base_cid}_{suffix_idx}"
             suffix_idx += 1
         cluster_id_to_indices[cid] = sorted(member_indices)
+        if pin_entry is not None:
+            cluster_pinned_entry[cid] = pin_entry
 
     # Determine cluster-level stage locks and RL eligibility
     cluster_effective_lock: dict[str, StageLockKind] = {}
     eligible_strata: dict[int, list[str]] = {0: [], 1: [], 2: []}
     cluster_ineligible_reason: dict[str, str] = {}
+    pinned_rl_clusters: set[str] = set()
+    pinned_rl_val_clusters: set[str] = set()
+    pinned_rl_train_clusters: set[str] = set()
+    pinned_cpt_clusters: set[str] = set()
 
     for cid in sorted(cluster_id_to_indices.keys()):
         idxs = cluster_id_to_indices[cid]
         eff_lock = _merge_cluster_stage_locks([stage_locks[i] for i in idxs])
         cluster_effective_lock[cid] = eff_lock
+
+        pin_entry = cluster_pinned_entry.get(cid)
+        if pin_entry is not None:
+            if pin_entry.assigned_cluster == "rl_exclusive_cluster":
+                if (
+                    eff_lock in ("cpt_only", "cpt_or_sft", "docs_cc_by_sa")
+                    or any(clean_cands[i].license_status != "permissive" for i in idxs)
+                ):
+                    raise ValueError(
+                        f"Pinned rl_exclusive_cluster {cid!r} contains non-permissive or "
+                        f"CPT-locked member (effective stage_lock={eff_lock!r})"
+                    )
+                pinned_rl_clusters.add(cid)
+                if pin_entry.rl_subsplit == "rl_val":
+                    pinned_rl_val_clusters.add(cid)
+                else:
+                    pinned_rl_train_clusters.add(cid)
+            else:
+                pinned_cpt_clusters.add(cid)
+                cluster_ineligible_reason[cid] = "pinned_cpt_cluster"
+            continue
 
         if eff_lock == "docs_cc_by_sa":
             cluster_ineligible_reason[cid] = "share_alike_docs_cpt_only"
@@ -1071,43 +1432,51 @@ def route_candidates(
             key=lambda c: _deterministic_hash_key(cfg.random_seed, "rl_select", c)
         )
 
-    total_eligible = sum(len(v) for v in eligible_strata.values())
+    new_eligible_count = sum(len(v) for v in eligible_strata.values())
+    total_eligible = new_eligible_count + len(pinned_rl_clusters)
     total_clusters = len(cluster_id_to_indices)
     non_eligible_cpt_count = total_clusters - total_eligible
 
-    if total_eligible == 0:
-        target_rl_count = 0
+    if new_eligible_count == 0:
+        target_new_rl_count = 0
     else:
-        raw_target = round(cfg.rl_exclusive_cluster_ratio * total_eligible)
-        if total_eligible >= 2 and raw_target == 0:
+        raw_target = round(cfg.rl_exclusive_cluster_ratio * new_eligible_count)
+        if new_eligible_count >= 2 and raw_target == 0:
             raw_target = 1
         # Never starve `cpt_cluster` to 0 clusters when every cluster in the input pool is RL-eligible
-        if non_eligible_cpt_count == 0 and total_eligible >= 1:
-            raw_target = min(raw_target, total_eligible - 1)
-        target_rl_count = max(0, min(total_eligible, raw_target))
+        if non_eligible_cpt_count == 0 and len(pinned_cpt_clusters) == 0 and new_eligible_count >= 1:
+            raw_target = min(raw_target, new_eligible_count - 1)
+        target_new_rl_count = max(0, min(new_eligible_count, raw_target))
 
     strata_quotas = _apportion_strata_counts(
         {s: len(v) for s, v in eligible_strata.items()},
-        target_rl_count,
+        target_new_rl_count,
     )
 
-    selected_rl_clusters: set[str] = set()
+    newly_selected_rl_clusters: set[str] = set()
     for s_key, take_n in strata_quotas.items():
-        selected_rl_clusters.update(eligible_strata[s_key][:take_n])
+        newly_selected_rl_clusters.update(eligible_strata[s_key][:take_n])
 
-    sorted_rl_for_val = sorted(
-        selected_rl_clusters,
-        key=lambda c: _deterministic_hash_key(cfg.random_seed, "rl_val", c),
-    )
-    n_rl = len(sorted_rl_for_val)
-    if n_rl >= 2 and cfg.rl_val_ratio_within_rl > 0.0:
-        n_val = max(1, round(cfg.rl_val_ratio_within_rl * n_rl))
-        n_val = min(n_val, n_rl - 1)
+    selected_rl_clusters = pinned_rl_clusters | newly_selected_rl_clusters
+
+    if freeze_rl_val:
+        # Strict frozen `rl_val` invariant: purely new RL clusters ONLY enter `rl_train`.
+        rl_val_set = set(pinned_rl_val_clusters)
+        rl_train_set = set(pinned_rl_train_clusters) | newly_selected_rl_clusters
     else:
-        n_val = 0
+        sorted_rl_for_val = sorted(
+            selected_rl_clusters,
+            key=lambda c: _deterministic_hash_key(cfg.random_seed, "rl_val", c),
+        )
+        n_rl = len(sorted_rl_for_val)
+        if n_rl >= 2 and cfg.rl_val_ratio_within_rl > 0.0:
+            n_val = max(1, round(cfg.rl_val_ratio_within_rl * n_rl))
+            n_val = min(n_val, n_rl - 1)
+        else:
+            n_val = 0
 
-    rl_val_set = set(sorted_rl_for_val[:n_val])
-    rl_train_set = set(sorted_rl_for_val[n_val:])
+        rl_val_set = set(sorted_rl_for_val[:n_val])
+        rl_train_set = set(sorted_rl_for_val[n_val:])
 
     records: list[RoutedCandidateRecord] = []
     cpt_cluster_set: set[str] = set()
@@ -1117,11 +1486,27 @@ def route_candidates(
         member_count = len(idxs)
         eff_lock = cluster_effective_lock[cid]
         is_rl = cid in selected_rl_clusters
+        pin_entry = cluster_pinned_entry.get(cid)
 
         if is_rl:
             assigned: AssignedCluster = "rl_exclusive_cluster"
             subsplit: RlSubsplit = "rl_val" if cid in rl_val_set else "rl_train"
-            reason = f"stratified_rl_exclusive_{subsplit}"
+            if pin_entry is not None:
+                has_new_member = any(direct_pin_cids[i] is None for i in idxs)
+                if subsplit == "rl_val":
+                    reason = (
+                        "pinned_frozen_rl_val_inherited"
+                        if has_new_member
+                        else "pinned_frozen_rl_val"
+                    )
+                else:
+                    reason = (
+                        "pinned_rl_train_inherited"
+                        if has_new_member
+                        else "pinned_rl_train"
+                    )
+            else:
+                reason = f"stratified_rl_exclusive_{subsplit}"
         else:
             assigned = "cpt_cluster"
             cpt_cluster_set.add(cid)

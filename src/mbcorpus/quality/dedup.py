@@ -15,6 +15,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from dataclasses import dataclass, field, replace
+from datetime import datetime, timezone
 from pathlib import Path
 import re
 from typing import Any, Iterable, Mapping, Sequence
@@ -53,6 +54,98 @@ class DedupConfig:
             )
 
 
+_QUALITY_META_KEYS: frozenset[str] = frozenset(
+    {
+        "moon_test_pass",
+        "moon_check_pass",
+        "is_v1_manifest",
+        "is_mooncakes",
+        "pushed_at",
+        "stars",
+    }
+)
+
+
+@dataclass(frozen=True)
+class DedupQualityMeta:
+    """Quality-ranking signals for selecting the canonical representative of a duplicate cluster.
+
+    Higher quality wins in exact precedence order:
+      `(moon_test_pass, moon_check_pass, is_v1_manifest [moon.mod > moon.mod.json],
+        is_mooncakes, newer pushed_at, higher stars)`.
+    """
+
+    moon_test_pass: bool = False
+    moon_check_pass: bool = False
+    is_v1_manifest: bool = False
+    is_mooncakes: bool = False
+    pushed_at: str | float | int = 0
+    stars: int = 0
+
+
+def parse_pushed_at_timestamp(raw: str | float | int | None) -> float:
+    """Parse an ISO-8601 timestamp string or numeric epoch into UTC epoch seconds."""
+    if raw is None or isinstance(raw, bool):
+        return 0.0
+    if isinstance(raw, (int, float)):
+        return float(raw)
+    s = str(raw).strip()
+    if not s:
+        return 0.0
+    try:
+        return float(s)
+    except ValueError:
+        pass
+    iso = s[:-1] + "+00:00" if s.endswith(("Z", "z")) else s
+    try:
+        dt = datetime.fromisoformat(iso)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return float(dt.timestamp())
+    except ValueError:
+        return 0.0
+
+
+def dedup_quality_sort_key(
+    meta: DedupQualityMeta,
+) -> tuple[int, int, int, int, float, int]:
+    """Ascending sort key where smaller tuple = higher quality representative.
+
+    Matches `(moon_test_pass, moon_check_pass, is_v1_manifest, is_mooncakes, -pushed_at, -stars)`
+    with boolean `True` winning over `False`, newer `pushed_at` winning over older, and more
+    `stars` winning over fewer.
+    """
+    return (
+        0 if meta.moon_test_pass else 1,
+        0 if meta.moon_check_pass else 1,
+        0 if meta.is_v1_manifest else 1,
+        0 if meta.is_mooncakes else 1,
+        -parse_pushed_at_timestamp(meta.pushed_at),
+        -int(meta.stars),
+    )
+
+
+def extract_dedup_quality_meta(item: "DedupItem") -> DedupQualityMeta | None:
+    """Return explicit `item.quality_meta`, or reconstruct from `item.metadata` if quality keys exist."""
+    if item.quality_meta is not None:
+        return item.quality_meta
+    if not item.metadata:
+        return None
+    if not any(k in item.metadata for k in _QUALITY_META_KEYS):
+        return None
+    raw_manifest = item.metadata.get("is_v1_manifest")
+    if raw_manifest is None and "manifest_kind" in item.metadata:
+        raw_manifest = str(item.metadata.get("manifest_kind") or "").strip().lower() == "moon.mod"
+    return DedupQualityMeta(
+        moon_test_pass=bool(item.metadata.get("moon_test_pass", False)),
+        moon_check_pass=bool(item.metadata.get("moon_check_pass", False)),
+        is_v1_manifest=bool(raw_manifest),
+        is_mooncakes=bool(item.metadata.get("is_mooncakes", False)),
+        pushed_at=item.metadata.get("pushed_at", 0) or 0,
+        stars=int(item.metadata.get("stars", 0) or 0),
+    )
+
+
 @dataclass(frozen=True)
 class DedupItem:
     """Document candidate for priority-aware exact + near deduplication."""
@@ -61,6 +154,7 @@ class DedupItem:
     text: str
     priority_rank: int = 0
     metadata: Mapping[str, Any] = field(default_factory=dict)
+    quality_meta: DedupQualityMeta | None = None
 
 
 @dataclass(frozen=True)
@@ -135,6 +229,32 @@ def _winner_sort_key(item: DedupItem) -> tuple[int, int, str]:
     return (int(item.priority_rank), -len(item.text), item.doc_id)
 
 
+def _rank_duplicate_group(group: Sequence[DedupItem]) -> list[DedupItem]:
+    """Rank a duplicate cluster so the highest-quality representative is placed at index 0.
+
+    When any item in `group` supplies `DedupQualityMeta` (explicitly or via `metadata`),
+    uses `(moon_test_pass, moon_check_pass, is_v1_manifest, is_mooncakes, -pushed_at, -stars)`
+    before `priority_rank`, `-len(text)`, and `doc_id` so MoonBit 1.0 upstreams deterministically
+    beat stale forks. Otherwise preserves exact legacy `(priority_rank, -len(text), doc_id)`.
+    """
+    extracted = [(it, extract_dedup_quality_meta(it)) for it in group]
+    if any(qm is not None for _, qm in extracted):
+        default_qm = DedupQualityMeta()
+        return [
+            it
+            for it, _ in sorted(
+                extracted,
+                key=lambda pair: (
+                    *dedup_quality_sort_key(pair[1] or default_qm),
+                    int(pair[0].priority_rank),
+                    -len(pair[0].text),
+                    pair[0].doc_id,
+                ),
+            )
+        ]
+    return sorted(group, key=_winner_sort_key)
+
+
 def compute_document_minhash(
     text: str,
     *,
@@ -191,7 +311,7 @@ def deduplicate_documents(
 
     for digest in sorted(by_sha256.keys()):
         group = by_sha256[digest]
-        ranked = sorted(group, key=_winner_sort_key)
+        ranked = _rank_duplicate_group(group)
         exact_survivors.append(ranked[0])
         for loser in ranked[1:]:
             exact_dropped.append(loser.doc_id)
@@ -244,7 +364,7 @@ def deduplicate_documents(
     near_dropped: list[str] = []
 
     for comp_items in components.values():
-        ranked = sorted(comp_items, key=_winner_sort_key)
+        ranked = _rank_duplicate_group(comp_items)
         kept_winners.append(ranked[0])
         for loser in ranked[1:]:
             near_dropped.append(loser.doc_id)
@@ -258,6 +378,16 @@ def deduplicate_documents(
         exact_dropped_ids=tuple(exact_dropped),
         near_dropped_ids=tuple(near_dropped),
     )
+
+
+def deduplicate_files_by_quality(
+    items: Sequence[DedupItem],
+    config: DedupConfig | None = None,
+) -> DedupSummary:
+    """File-level exact + MinHash LSH deduplication preserving the highest-quality representative
+    by `(moon_test_pass, moon_check_pass, is_v1_manifest, is_mooncakes, -pushed_at, -stars)`.
+    """
+    return deduplicate_documents(items, config=config)
 
 
 def to_datatrove_documents(records: Iterable[Any]) -> list[Any]:

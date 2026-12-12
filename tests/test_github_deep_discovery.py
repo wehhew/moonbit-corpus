@@ -224,6 +224,10 @@ def test_deep_discovery_multichannel_dedup_exclusions_and_unverified_license(tmp
                     _make_repo("bench/mbpp-runner", spdx="MIT", topics=["mbpp"]),
                 ],
             }
+        if endpoint.startswith("search/code?q=filename:moon.mod&") or endpoint.startswith("search/code?q=filename:moon.mod+"):
+            return {"total_count": 0, "items": []}
+        if endpoint.startswith("search/code?q=filename:moon.pkg&") or endpoint.startswith("search/code?q=filename:moon.pkg+"):
+            return {"total_count": 0, "items": []}
         if endpoint.startswith("search/code?q=filename:moon.mod.json"):
             return {
                 "total_count": 3,
@@ -238,6 +242,8 @@ def test_deep_discovery_multichannel_dedup_exclusions_and_unverified_license(tmp
             return {"total_count": 0, "items": []}
         if endpoint == "repos/moonbitlang/awesome-moonbit/readme":
             return {"name": "README.md", "encoding": "base64", "content": awesome_b64}
+        if endpoint.startswith("repos/") and endpoint.endswith("/contents/moon.mod"):
+            return GhApiResponse(status_code=404, headers={}, payload={"message": "Not Found"})
         if endpoint.startswith("repos/") and endpoint.endswith("/contents/moon.mod.json"):
             if "contest/no-license-with-mod" in endpoint:
                 return {"name": "moon.mod.json", "type": "file"}
@@ -337,4 +343,103 @@ def test_deep_discovery_rate_limit_retry_and_proactive_pause() -> None:
     # 1st sleep: reset 1020 - 1000 + 2 = 22s; 2nd sleep: Retry-After 7 + 1 = 8s;
     # 3rd sleep: proactive pause because remaining==1 -> 1015 - 1000 + 2 = 17s.
     assert sleeps == [22.0, 8.0, 17.0]
+    assert result.errors == []
+
+
+def test_deep_discovery_moon_mod_size_bucketing_and_v1_manifest_unverified_rescue() -> None:
+    """P0 regression test:
+    1. `filename:moon.mod` exceeding 1,000 results automatically buckets by `size:` and
+       recursively bisects dense buckets so >1,000 MoonBit 1.0 repos are captured without truncation.
+    2. `filename:moon.pkg` captures multi-language MoonBit 1.0 packages.
+    3. Active non-fork `NOASSERTION`/`null`-license repos containing ONLY `moon.mod` (404 on
+       `moon.mod.json`) are admitted into `needs_physical_license_check` instead of dropped.
+    """
+    seen_endpoints: list[str] = []
+    repo_details: dict[str, dict[str, Any]] = {
+        "mbt10/small-mod": _make_repo("mbt10/small-mod", spdx="Apache-2.0"),
+        "mbt10/mid-mod-a": _make_repo("mbt10/mid-mod-a", spdx="MIT"),
+        "mbt10/mid-mod-b": _make_repo("mbt10/mid-mod-b", spdx="NOASSERTION"),
+        "mbt10/pkg-only-repo": _make_repo("mbt10/pkg-only-repo", spdx="BSD-3-Clause"),
+    }
+
+    def _runner(endpoint: str, _paginate: bool) -> Any:
+        seen_endpoints.append(endpoint)
+        if endpoint.startswith("search/repositories?q=language:MoonBit"):
+            return {
+                "total_count": 2,
+                "items": [
+                    _make_repo("v1only/unverified-moon-mod", spdx="NOASSERTION"),
+                    _make_repo("v1only/unverified-no-manifest", spdx=None),
+                ],
+            }
+        # Unbucketed `filename:moon.mod` returns 5,640 (> threshold=900) -> triggers size buckets
+        if endpoint == "search/code?q=filename:moon.mod&per_page=100&page=1":
+            return {"total_count": 5640, "items": [{"path": "moon.mod", "repository": {"full_name": "ignored/top-level"}}]}
+        if endpoint.startswith("search/code?q=filename:moon.mod+size:0..120&"):
+            return {
+                "total_count": 1,
+                "items": [{"path": "moon.mod", "repository": {"full_name": "mbt10/small-mod", "fork": False, "private": False}}],
+            }
+        # Dense bucket 121..220 hits >= 900 -> recursively bisects into 121..170 and 171..220!
+        if endpoint.startswith("search/code?q=filename:moon.mod+size:121..220&"):
+            return {"total_count": 950, "items": []}
+        if endpoint.startswith("search/code?q=filename:moon.mod+size:121..170&"):
+            return {
+                "total_count": 1,
+                "items": [{"path": "moon.mod", "repository": {"full_name": "mbt10/mid-mod-a", "fork": False, "private": False}}],
+            }
+        if endpoint.startswith("search/code?q=filename:moon.mod+size:171..220&"):
+            return {
+                "total_count": 1,
+                "items": [{"path": "moon.mod", "repository": {"full_name": "mbt10/mid-mod-b", "fork": False, "private": False}}],
+            }
+        if endpoint.startswith("search/code?q=filename:moon.pkg&"):
+            return {
+                "total_count": 1,
+                "items": [{"path": "src/moon.pkg", "repository": {"full_name": "mbt10/pkg-only-repo", "fork": False, "private": False}}],
+            }
+        if endpoint.startswith("search/code?"):
+            return {"total_count": 0, "items": []}
+        if endpoint == "repos/v1only/unverified-moon-mod/contents/moon.mod":
+            return {"name": "moon.mod", "type": "file"}
+        if endpoint.startswith("repos/") and "/contents/" in endpoint:
+            return GhApiResponse(status_code=404, headers={}, payload={"message": "Not Found"})
+        if endpoint.startswith("repos/"):
+            slug = endpoint[len("repos/") :]
+            if slug in repo_details:
+                return repo_details[slug]
+            return GhApiResponse(status_code=404, headers={}, payload={"message": "Not Found"})
+        raise AssertionError(f"Unexpected endpoint: {endpoint}")
+
+    result = discover_community_github_repos_deep(
+        start_date=date(2026, 1, 1),
+        end_date=date(2026, 3, 31),
+        window_months=3,
+        subdivide_threshold=900,
+        orgs=(),
+        include_language_search=True,
+        include_topic_and_keyword_search=False,
+        include_code_search=True,
+        code_search_size_buckets=((0, 120), (121, 220)),
+        include_awesome_repos=False,
+        include_unverified_license=True,
+        verify_moon_mod_for_unverified=True,
+        gh_runner=_runner,
+    )
+
+    assert [r.repo for r in result.permissive_repos] == [
+        "mbt10/small-mod",
+        "mbt10/mid-mod-a",
+        "mbt10/pkg-only-repo",
+    ]
+    # Both `v1only/unverified-moon-mod` (via /contents/moon.mod) AND `mbt10/mid-mod-b`
+    # (via `filename:moon.mod` Code Search) land in `needs_physical_license_check`!
+    assert [r.repo for r in result.needs_physical_license_check] == [
+        "v1only/unverified-moon-mod",
+        "mbt10/mid-mod-b",
+    ]
+    assert result.subdivided_windows == 2  # initial bucket expansion + dense 121..220 bisect
+    assert result.skipped_counts.get("unverified_license_no_moon_mod") == 1
+    assert any("size:121..170" in ep for ep in seen_endpoints)
+    assert any("size:171..220" in ep for ep in seen_endpoints)
     assert result.errors == []

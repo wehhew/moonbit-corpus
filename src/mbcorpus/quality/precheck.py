@@ -30,6 +30,12 @@ import yaml
 from mbcorpus._resources import get_config_path
 from mbcorpus.ingest.github_repos import normalize_github_url
 from mbcorpus.io_utils import iter_project_files, read_jsonl, read_text_bom_safe, sha256_bytes
+from mbcorpus.quality.decontaminate import (
+    CandidateFileInput,
+    CandidatePackageInput,
+    HoldoutDecontamIndex,
+    load_decontam_policy,
+)
 from mbcorpus.quality.dedup import DedupConfig, compute_document_minhash, load_dedup_config
 
 DEFAULT_SOURCES_YAML = get_config_path("sources.yaml")
@@ -175,6 +181,8 @@ class PrecheckIndex:
     holdout_block_patterns: list[str] = field(default_factory=list)
     file_sha256: dict[str, str] = field(default_factory=dict)
     minhash_signatures: list[dict[str, Any]] = field(default_factory=list)
+    module_clusters: dict[str, dict[str, str]] = field(default_factory=dict)
+    repo_clusters: dict[str, dict[str, str]] = field(default_factory=dict)
     stats: dict[str, int] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
@@ -210,6 +218,16 @@ class PrecheckIndex:
             holdout_block_patterns=list(raw.get("holdout_block_patterns") or []),
             file_sha256=dict(raw.get("file_sha256") or {}),
             minhash_signatures=list(raw.get("minhash_signatures") or []),
+            module_clusters={
+                str(k): dict(v)
+                for k, v in (raw.get("module_clusters") or {}).items()
+                if isinstance(v, Mapping)
+            },
+            repo_clusters={
+                str(k): dict(v)
+                for k, v in (raw.get("repo_clusters") or {}).items()
+                if isinstance(v, Mapping)
+            },
             stats=dict(raw.get("stats") or {}),
         )
 
@@ -238,6 +256,35 @@ def build_precheck_index(
     file_sha256: dict[str, str] = {}
     minhash_sigs: list[dict[str, Any]] = []
     seen_mh_keys: set[tuple[str, str]] = set()
+    module_clusters: dict[str, dict[str, str]] = {}
+    repo_clusters: dict[str, dict[str, str]] = {}
+
+    def _record_cluster_binding(
+        *,
+        mod: str,
+        url: str,
+        repo_cluster_id: str,
+        assigned_cluster: str,
+        rl_subsplit: str = "",
+    ) -> None:
+        cid = str(repo_cluster_id or "").strip()
+        assigned = str(assigned_cluster or "").strip()
+        if not assigned:
+            return
+        sub = str(rl_subsplit or "").strip() if assigned == "rl_exclusive_cluster" else ""
+        binding = {
+            "repo_cluster_id": cid,
+            "assigned_cluster": assigned,
+            "rl_subsplit": sub,
+        }
+        if mod:
+            prev = module_clusters.get(mod)
+            if prev is None or prev.get("assigned_cluster") != "rl_exclusive_cluster":
+                module_clusters[mod] = binding
+        if url:
+            prev_u = repo_clusters.get(url)
+            if prev_u is None or prev_u.get("assigned_cluster") != "rl_exclusive_cluster":
+                repo_clusters[url] = binding
 
     def _record_sha(sha: str, bucket: str) -> None:
         if not sha:
@@ -332,6 +379,32 @@ def build_precheck_index(
                 nurl = normalize_github_url(str(row.get("repository") or ""))
                 if nurl:
                     ingested_urls.add(nurl)
+        routing_pq = manifests_dir / "cluster_routing.parquet"
+        if routing_pq.is_file():
+            rdf = pl.read_parquet(routing_pq)
+            for row in rdf.iter_rows(named=True):
+                cid = str(row.get("repo_cluster_id") or "").strip()
+                assigned = str(row.get("assigned_cluster") or "").strip()
+                subsplit = str(row.get("rl_subsplit") or "").strip()
+                src_type = str(row.get("source_type") or "").strip().lower()
+                raw_mod = str(row.get("module_or_repo") or "").strip()
+                nmod = _normalize_module_name(raw_mod) if src_type == "mooncakes" else ""
+                nurl = normalize_github_url(str(row.get("normalized_repo_url") or ""))
+                if nmod:
+                    ingested_mods.add(nmod)
+                    if assigned == "rl_exclusive_cluster":
+                        rl_mods.add(nmod)
+                if nurl:
+                    ingested_urls.add(nurl)
+                    if assigned == "rl_exclusive_cluster":
+                        rl_urls.add(nurl)
+                _record_cluster_binding(
+                    mod=nmod,
+                    url=nurl,
+                    repo_cluster_id=cid,
+                    assigned_cluster=assigned,
+                    rl_subsplit=subsplit,
+                )
 
     # 4. Scan existing Parquet shards (CPT, SFT, RLVR, Docs)
     if parquet_dir is not None and parquet_dir.is_dir():
@@ -355,6 +428,19 @@ def build_precheck_index(
                         ingested_mods.add(nmod)
                         if bucket == "rl_exclusive":
                             rl_mods.add(nmod)
+                    row_cid = str(row.get("repo_cluster_id") or "").strip()
+                    row_assigned = (
+                        "rl_exclusive_cluster" if bucket == "rl_exclusive" else "cpt_cluster"
+                    )
+                    row_sub = str(row.get("rl_subsplit") or "").strip()
+                    if row_cid and (nmod or nurl):
+                        _record_cluster_binding(
+                            mod=nmod,
+                            url=nurl,
+                            repo_cluster_id=row_cid,
+                            assigned_cluster=row_assigned,
+                            rl_subsplit=row_sub,
+                        )
 
                     row_sha = str(row.get("sha256") or "").strip().lower()
                     if row_sha:
@@ -448,6 +534,8 @@ def build_precheck_index(
         holdout_block_patterns=holdout_patterns,
         file_sha256=file_sha256,
         minhash_signatures=minhash_sigs,
+        module_clusters=dict(sorted(module_clusters.items())),
+        repo_clusters=dict(sorted(repo_clusters.items())),
         stats=stats,
     )
 
@@ -509,14 +597,116 @@ def _check_holdout_patterns(text_candidates: Sequence[str], patterns: Sequence[s
     return None
 
 
+def _discover_local_upgrade_targets(repo_dir: Path) -> tuple[str, str, str]:
+    """Read optional `(target_stage, target_cluster_id, target_rl_subsplit)` from `source_manifest.json`."""
+    manifest_p = repo_dir / "source_manifest.json"
+    if not manifest_p.is_file():
+        return "", "", ""
+    try:
+        meta = json.loads(read_text_bom_safe(manifest_p))
+    except (OSError, json.JSONDecodeError):
+        return "", "", ""
+    if not isinstance(meta, Mapping):
+        return "", "", ""
+    t_stage = str(meta.get("target_stage") or meta.get("assigned_cluster") or "").strip()
+    t_cluster = str(meta.get("target_cluster_id") or meta.get("repo_cluster_id") or "").strip()
+    t_sub = str(meta.get("target_rl_subsplit") or meta.get("rl_subsplit") or "").strip()
+    return t_stage, t_cluster, t_sub
+
+
+def _load_cluster_bindings(
+    index: PrecheckIndex,
+    cluster_routing_path: Path | None = None,
+) -> tuple[dict[str, dict[str, str]], dict[str, dict[str, str]]]:
+    """Merge module/repo cluster bindings from `index` and an optional `cluster_routing` file."""
+    mod_bindings: dict[str, dict[str, str]] = {
+        _normalize_module_name(k): dict(v)
+        for k, v in (index.module_clusters or {}).items()
+        if _normalize_module_name(k) and isinstance(v, Mapping)
+    }
+    url_bindings: dict[str, dict[str, str]] = {
+        normalize_github_url(k): dict(v)
+        for k, v in (index.repo_clusters or {}).items()
+        if normalize_github_url(k) and isinstance(v, Mapping)
+    }
+
+    if cluster_routing_path is not None:
+        src = Path(cluster_routing_path)
+        if not src.is_file():
+            raise FileNotFoundError(f"cluster_routing manifest not found: {src}")
+        rows: list[Mapping[str, Any]]
+        if src.suffix.lower() == ".parquet":
+            rows = pl.read_parquet(src).to_dicts()
+        else:
+            raw = json.loads(read_text_bom_safe(src))
+            rows = list(raw) if isinstance(raw, list) else list(raw.get("rows") or raw.get("clusters") or [])
+        for row in rows:
+            if not isinstance(row, Mapping):
+                continue
+            cid = str(row.get("repo_cluster_id") or "").strip()
+            assigned = str(row.get("assigned_cluster") or "").strip()
+            if assigned not in ("cpt_cluster", "rl_exclusive_cluster"):
+                continue
+            sub = str(row.get("rl_subsplit") or "").strip() if assigned == "rl_exclusive_cluster" else ""
+            binding = {"repo_cluster_id": cid, "assigned_cluster": assigned, "rl_subsplit": sub}
+            raw_mod = str(row.get("module_or_repo") or row.get("module_name") or "").strip()
+            src_type = str(row.get("source_type") or "").strip().lower()
+            nmod = _normalize_module_name(raw_mod) if (not src_type or src_type == "mooncakes") else ""
+            nurl = normalize_github_url(str(row.get("normalized_repo_url") or row.get("repo_url") or ""))
+            if nmod:
+                prev = mod_bindings.get(nmod)
+                if prev is None or prev.get("assigned_cluster") != "rl_exclusive_cluster":
+                    mod_bindings[nmod] = binding
+            if nurl:
+                prev_u = url_bindings.get(nurl)
+                if prev_u is None or prev_u.get("assigned_cluster") != "rl_exclusive_cluster":
+                    url_bindings[nurl] = binding
+
+    rl_mods = set(index.rl_mooncakes_modules)
+    rl_urls = set(index.rl_repo_urls)
+    for mod in index.ingested_mooncakes_modules:
+        nmod = _normalize_module_name(mod)
+        if nmod and nmod not in mod_bindings:
+            mod_bindings[nmod] = {
+                "repo_cluster_id": "",
+                "assigned_cluster": "rl_exclusive_cluster" if nmod in rl_mods else "cpt_cluster",
+                "rl_subsplit": "",
+            }
+    for mod in rl_mods:
+        nmod = _normalize_module_name(mod)
+        if nmod and nmod not in mod_bindings:
+            mod_bindings[nmod] = {
+                "repo_cluster_id": "",
+                "assigned_cluster": "rl_exclusive_cluster",
+                "rl_subsplit": "",
+            }
+    for u in index.ingested_repo_urls:
+        nu = normalize_github_url(u)
+        if nu and nu not in url_bindings:
+            url_bindings[nu] = {
+                "repo_cluster_id": "",
+                "assigned_cluster": "rl_exclusive_cluster" if nu in rl_urls else "cpt_cluster",
+                "rl_subsplit": "",
+            }
+    for u in rl_urls:
+        nu = normalize_github_url(u)
+        if nu and nu not in url_bindings:
+            url_bindings[nu] = {
+                "repo_cluster_id": "",
+                "assigned_cluster": "rl_exclusive_cluster",
+                "rl_subsplit": "",
+            }
+    return mod_bindings, url_bindings
+
+
 @dataclass
 class RepoPrecheckResult:
     """Per-candidate verdict from the 4-layer pre-ingestion gate."""
 
     name: str
-    status: str  # "accept" | "accept_partial" | "reject"
+    status: str  # "accept" | "accept_partial" | "accept_upgrade" | "reject"
     reason: str
-    layer: str  # "layer0_manifest" | "layer1_exact_sha256" | "layer2_minhash_lsh" | "layer3_rl_isolation" | "passed"
+    layer: str  # "layer0_manifest" | "layer0_holdout_decontam" | "layer1_exact_sha256" | "layer2_minhash_lsh" | "layer3_rl_isolation" | "passed"
     normalized_url: str = ""
     module_name: str = ""
     total_mbt_files: int = 0
@@ -525,6 +715,10 @@ class RepoPrecheckResult:
     rl_conflict_files: int = 0
     accepted_files: list[str] = field(default_factory=list)
     skipped_files: list[dict[str, str]] = field(default_factory=list)
+    upgrade_repo_cluster_id: str = ""
+    upgrade_assigned_cluster: str = ""
+    upgrade_rl_subsplit: str = ""
+    decontam_rechecked: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -535,6 +729,9 @@ def precheck_sources_yaml(
     index: PrecheckIndex,
     *,
     licenses_yaml: Path | None = None,
+    allow_version_upgrade: bool = False,
+    cluster_routing_path: Path | None = None,
+    target_stage: str = "cpt_cluster",
 ) -> list[RepoPrecheckResult]:
     """Run Layer-0 + Layer-3 manifest validation on a community sources YAML file."""
     raw = yaml.safe_load(read_text_bom_safe(sources_yaml_path)) or {}
@@ -549,6 +746,11 @@ def precheck_sources_yaml(
     ingested_mods = set(index.ingested_mooncakes_modules)
     rl_urls = set(index.rl_repo_urls)
     rl_mods = set(index.rl_mooncakes_modules)
+    mod_bindings, url_bindings = (
+        _load_cluster_bindings(index, cluster_routing_path)
+        if allow_version_upgrade
+        else ({}, {})
+    )
 
     seen_in_submission: set[str] = set()
     results: list[RepoPrecheckResult] = []
@@ -641,6 +843,32 @@ def precheck_sources_yaml(
             continue
 
         if (nurl and nurl in rl_urls) or (nmod and nmod in rl_mods):
+            if allow_version_upgrade and nmod and nmod in mod_bindings:
+                binding = mod_bindings[nmod]
+                orig_stage = binding.get("assigned_cluster", "rl_exclusive_cluster")
+                orig_cid = binding.get("repo_cluster_id", "")
+                orig_sub = binding.get("rl_subsplit", "")
+                req_stage = str(entry.get("target_stage") or target_stage or "cpt_cluster").strip()
+                if req_stage == "auto":
+                    req_stage = orig_stage
+                if req_stage == orig_stage:
+                    results.append(
+                        RepoPrecheckResult(
+                            name=label,
+                            status="accept_upgrade",
+                            reason=(
+                                f"In-place mooncakes version upgrade allowed within {orig_stage} "
+                                f"(cluster={orig_cid or 'pinned'}); 3-layer holdout decontam required on source bundle"
+                            ),
+                            layer="passed",
+                            normalized_url=nurl,
+                            module_name=nmod,
+                            upgrade_repo_cluster_id=orig_cid,
+                            upgrade_assigned_cluster=orig_stage,
+                            upgrade_rl_subsplit=orig_sub,
+                        )
+                    )
+                    continue
             results.append(
                 RepoPrecheckResult(
                     name=label,
@@ -654,6 +882,59 @@ def precheck_sources_yaml(
             continue
 
         if (nurl and nurl in ingested_urls) or (nmod and nmod in ingested_mods):
+            if allow_version_upgrade and nmod and nmod in mod_bindings:
+                binding = mod_bindings[nmod]
+                orig_stage = binding.get("assigned_cluster", "cpt_cluster")
+                orig_cid = binding.get("repo_cluster_id", "")
+                orig_sub = binding.get("rl_subsplit", "")
+                url_b = url_bindings.get(nurl) if nurl else None
+                req_stage = str(entry.get("target_stage") or target_stage or "cpt_cluster").strip()
+                if req_stage == "auto":
+                    req_stage = orig_stage
+                if url_b and url_b.get("assigned_cluster") and url_b.get("assigned_cluster") != orig_stage:
+                    results.append(
+                        RepoPrecheckResult(
+                            name=label,
+                            status="reject",
+                            reason="Conflicting stage binding between module and repository URL; cross-stage upgrade forbidden",
+                            layer="layer3_rl_isolation",
+                            normalized_url=nurl,
+                            module_name=nmod,
+                        )
+                    )
+                    continue
+                if req_stage != orig_stage:
+                    results.append(
+                        RepoPrecheckResult(
+                            name=label,
+                            status="reject",
+                            reason=(
+                                f"Cross-stage version upgrade forbidden: module '{nmod}' is locked to "
+                                f"{orig_stage}, cannot migrate to {req_stage}"
+                            ),
+                            layer="layer3_rl_isolation",
+                            normalized_url=nurl,
+                            module_name=nmod,
+                        )
+                    )
+                    continue
+                results.append(
+                    RepoPrecheckResult(
+                        name=label,
+                        status="accept_upgrade",
+                        reason=(
+                            f"In-place mooncakes version upgrade allowed within {orig_stage} "
+                            f"(cluster={orig_cid or 'pinned'}); 3-layer holdout decontam required on source bundle"
+                        ),
+                        layer="passed",
+                        normalized_url=nurl,
+                        module_name=nmod,
+                        upgrade_repo_cluster_id=orig_cid,
+                        upgrade_assigned_cluster=orig_stage,
+                        upgrade_rl_subsplit=orig_sub,
+                    )
+                )
+                continue
             results.append(
                 RepoPrecheckResult(
                     name=label,
@@ -686,8 +967,19 @@ def precheck_incoming_bundle(
     *,
     fork_ratio_threshold: float = 0.80,
     min_minhash_chars: int = 80,
+    allow_version_upgrade: bool = False,
+    cluster_routing_path: Path | None = None,
+    target_stage: str = "auto",
+    decontam_index: HoldoutDecontamIndex | None = None,
+    holdout_yaml: Path | None = None,
 ) -> list[RepoPrecheckResult]:
-    """Run all 4 pre-ingestion layers on a local drop-in bundle directory of `<owner>__<repo>/` folders."""
+    """Run all 4 pre-ingestion layers on a local drop-in bundle directory of `<owner>__<repo>/` folders.
+
+    When `allow_version_upgrade=True`, already-ingested `mooncakes` modules are permitted to
+    upgrade strictly IN-PLACE within their original `(repo_cluster_id, assigned_cluster, rl_subsplit)`
+    — cross-stage or cross-cluster migration is rejected, and a mandatory 3-layer holdout
+    decontamination re-check is executed on the upgraded module files before admission.
+    """
     dcfg_raw = index.dedup_config or {}
     num_perm = int(dcfg_raw.get("num_perm", 128))
     jaccard_threshold = float(dcfg_raw.get("jaccard_threshold", 0.85))
@@ -699,6 +991,17 @@ def precheck_incoming_bundle(
     ingested_mods = set(index.ingested_mooncakes_modules)
     rl_urls = set(index.rl_repo_urls)
     rl_mods = set(index.rl_mooncakes_modules)
+    mod_bindings, url_bindings = (
+        _load_cluster_bindings(index, cluster_routing_path)
+        if allow_version_upgrade
+        else ({}, {})
+    )
+    active_decontam: HoldoutDecontamIndex | None = decontam_index
+    if allow_version_upgrade and active_decontam is None:
+        active_decontam = HoldoutDecontamIndex.build(
+            policy=load_decontam_policy(holdout_yaml or DEFAULT_HOLDOUT_YAML),
+            run_moon_fmt=False,
+        )
 
     # Build fast in-memory MinHashLSH from stored uint32 signatures (zero re-shingling)
     lsh = MinHashLSH(threshold=jaccard_threshold, num_perm=num_perm)
@@ -749,6 +1052,257 @@ def precheck_incoming_bundle(
                     layer="layer0_manifest",
                     normalized_url=nurl,
                     module_name=nmod,
+                )
+            )
+            continue
+
+        # Optional same-cluster, same-stage in-place mooncakes version upgrade path
+        is_known_mc_upgrade = bool(
+            allow_version_upgrade
+            and nmod
+            and (nmod in mod_bindings or nmod in ingested_mods or nmod in rl_mods)
+        )
+        if is_known_mc_upgrade:
+            binding = mod_bindings.get(nmod) or {
+                "repo_cluster_id": "",
+                "assigned_cluster": "rl_exclusive_cluster" if nmod in rl_mods else "cpt_cluster",
+                "rl_subsplit": "",
+            }
+            orig_cid = str(binding.get("repo_cluster_id") or "").strip()
+            orig_stage = str(binding.get("assigned_cluster") or "").strip()
+            orig_sub = str(binding.get("rl_subsplit") or "").strip()
+
+            # Cross-check URL binding if known so an upgrade cannot conflate CPT & RL URLs
+            url_b = url_bindings.get(nurl) if nurl else None
+            if url_b is not None:
+                u_stage = str(url_b.get("assigned_cluster") or "").strip()
+                u_cid = str(url_b.get("repo_cluster_id") or "").strip()
+                if u_stage and u_stage != orig_stage:
+                    results.append(
+                        RepoPrecheckResult(
+                            name=repo_name,
+                            status="reject",
+                            reason=(
+                                f"Cross-stage conflict between module '{nmod}' ({orig_stage}) and "
+                                f"URL '{nurl}' ({u_stage}); upgrade forbidden"
+                            ),
+                            layer="layer3_rl_isolation",
+                            normalized_url=nurl,
+                            module_name=nmod,
+                        )
+                    )
+                    continue
+                if u_cid and orig_cid and u_cid != orig_cid:
+                    results.append(
+                        RepoPrecheckResult(
+                            name=repo_name,
+                            status="reject",
+                            reason=(
+                                f"Cross-cluster conflict between module '{nmod}' ({orig_cid}) and "
+                                f"URL '{nurl}' ({u_cid}); upgrade forbidden"
+                            ),
+                            layer="layer3_rl_isolation",
+                            normalized_url=nurl,
+                            module_name=nmod,
+                        )
+                    )
+                    continue
+
+            cand_t_stage, cand_t_cid, cand_t_sub = _discover_local_upgrade_targets(repo_dir)
+            effective_target_stage = cand_t_stage or ("" if target_stage == "auto" else target_stage)
+            if effective_target_stage and effective_target_stage != orig_stage:
+                results.append(
+                    RepoPrecheckResult(
+                        name=repo_name,
+                        status="reject",
+                        reason=(
+                            f"Cross-stage version upgrade forbidden: module '{nmod}' is locked to "
+                            f"{orig_stage} (cluster={orig_cid or 'pinned'}), cannot migrate to {effective_target_stage}"
+                        ),
+                        layer="layer3_rl_isolation",
+                        normalized_url=nurl,
+                        module_name=nmod,
+                    )
+                )
+                continue
+            if cand_t_cid and orig_cid and cand_t_cid != orig_cid:
+                results.append(
+                    RepoPrecheckResult(
+                        name=repo_name,
+                        status="reject",
+                        reason=(
+                            f"Cross-cluster version upgrade forbidden: module '{nmod}' is locked to "
+                            f"cluster {orig_cid}, cannot move to {cand_t_cid}"
+                        ),
+                        layer="layer3_rl_isolation",
+                        normalized_url=nurl,
+                        module_name=nmod,
+                    )
+                )
+                continue
+            if cand_t_sub and orig_sub and cand_t_sub != orig_sub:
+                results.append(
+                    RepoPrecheckResult(
+                        name=repo_name,
+                        status="reject",
+                        reason=(
+                            f"Cross-subsplit version upgrade forbidden: module '{nmod}' is locked to "
+                            f"{orig_sub}, cannot move to {cand_t_sub}"
+                        ),
+                        layer="layer3_rl_isolation",
+                        normalized_url=nurl,
+                        module_name=nmod,
+                    )
+                )
+                continue
+
+            # Collect source files for mandatory 3-layer holdout decontamination & cross-stage scan
+            mbt_files = [p for p in iter_project_files(repo_dir) if p.suffix.lower() == ".mbt"]
+            if not mbt_files:
+                results.append(
+                    RepoPrecheckResult(
+                        name=repo_name,
+                        status="reject",
+                        reason="No .mbt source files found in upgraded mooncakes candidate",
+                        layer="layer1_exact_sha256",
+                        normalized_url=nurl,
+                        module_name=nmod,
+                    )
+                )
+                continue
+
+            decontam_files: list[CandidateFileInput] = []
+            for fp in iter_project_files(repo_dir, suffixes=(".mbt", ".mbti", ".md")):
+                rel_p = fp.relative_to(repo_dir).as_posix()
+                decontam_files.append(
+                    CandidateFileInput(rel_path=rel_p, content=_normalize_lf(read_text_bom_safe(fp)))
+                )
+            assert active_decontam is not None
+            dres = active_decontam.audit_candidate(
+                CandidatePackageInput(
+                    candidate_id=f"upgrade:{nmod}",
+                    module_name=nmod,
+                    repo_url=nurl,
+                    files=tuple(decontam_files),
+                ),
+                quarantine_whole_package_on_file_hit=True,
+            )
+            if dres.contaminated:
+                hit_summary = "; ".join(dres.reasons[:3]) if dres.reasons else "holdout_decontam_hit"
+                results.append(
+                    RepoPrecheckResult(
+                        name=repo_name,
+                        status="reject",
+                        reason=f"Upgraded module failed 3-layer holdout decontamination: {hit_summary}",
+                        layer="layer0_holdout_decontam",
+                        normalized_url=nurl,
+                        module_name=nmod,
+                        total_mbt_files=len(mbt_files),
+                        decontam_rechecked=True,
+                    )
+                )
+                continue
+
+            # Enforce zero cross-stage leakage against the OPPOSITE stage's SHA-256 / MinHash signatures
+            forbidden_bucket = "rl_exclusive" if orig_stage == "cpt_cluster" else "cpt_sft"
+            cross_hits = 0
+            cross_detail = ""
+            non_empty_mbt_rels: list[str] = []
+            upgrade_skipped: list[dict[str, str]] = []
+            for mbt in mbt_files:
+                rel = mbt.relative_to(repo_dir).as_posix()
+                text = _normalize_lf(read_text_bom_safe(mbt))
+                if not text.strip():
+                    upgrade_skipped.append({"file": rel, "reason": "empty_file"})
+                    continue
+                sha = _sha256_text(text)
+                hit_b = index.file_sha256.get(sha)
+                if hit_b == forbidden_bucket:
+                    cross_hits += 1
+                    cross_detail = f"Exact SHA-256 cross-stage collision with {forbidden_bucket} ({rel})"
+                    upgrade_skipped.append({"file": rel, "reason": f"cross_stage_exact:{forbidden_bucket}"})
+                    continue
+                if len(text.strip()) >= min_minhash_chars and stored_mhs:
+                    mh = compute_document_minhash(
+                        _strip_comments_for_minhash(text[:32768] if len(text) > 32768 else text),
+                        num_perm=num_perm,
+                        shingle_tokens=shingle_tokens,
+                        seed=seed,
+                    )
+                    if mh is not None:
+                        hit_near_cross = False
+                        for cand_key in lsh.query(mh):
+                            ref_mh, ref_bucket, ref_src = stored_mhs[cand_key]
+                            if ref_bucket != forbidden_bucket:
+                                continue
+                            j_sim = float(mh.jaccard(ref_mh))
+                            if j_sim >= jaccard_threshold:
+                                cross_hits += 1
+                                cross_detail = (
+                                    f"Near-duplicate cross-stage collision with {forbidden_bucket} "
+                                    f"({rel}, Jaccard={j_sim:.2f}, ref={ref_src})"
+                                )
+                                upgrade_skipped.append(
+                                    {"file": rel, "reason": f"cross_stage_near:{forbidden_bucket}:{j_sim:.2f}"}
+                                )
+                                hit_near_cross = True
+                                break
+                        if hit_near_cross:
+                            continue
+                non_empty_mbt_rels.append(rel)
+
+            if cross_hits > 0:
+                results.append(
+                    RepoPrecheckResult(
+                        name=repo_name,
+                        status="reject",
+                        reason=cross_detail or f"Cross-stage overlap with {forbidden_bucket} during upgrade",
+                        layer="layer3_rl_isolation",
+                        normalized_url=nurl,
+                        module_name=nmod,
+                        total_mbt_files=len(mbt_files),
+                        rl_conflict_files=cross_hits,
+                        skipped_files=upgrade_skipped,
+                        decontam_rechecked=True,
+                    )
+                )
+                continue
+
+            if not non_empty_mbt_rels:
+                results.append(
+                    RepoPrecheckResult(
+                        name=repo_name,
+                        status="reject",
+                        reason="All .mbt source files are empty in upgraded mooncakes candidate",
+                        layer="layer1_exact_sha256",
+                        normalized_url=nurl,
+                        module_name=nmod,
+                        total_mbt_files=len(mbt_files),
+                        skipped_files=upgrade_skipped,
+                        decontam_rechecked=True,
+                    )
+                )
+                continue
+
+            results.append(
+                RepoPrecheckResult(
+                    name=repo_name,
+                    status="accept_upgrade",
+                    reason=(
+                        f"In-place mooncakes upgrade accepted within {orig_stage} "
+                        f"(cluster={orig_cid or 'pinned'}, subsplit={orig_sub or 'none'}, "
+                        f"3-layer holdout decontam passed)"
+                    ),
+                    layer="passed",
+                    normalized_url=nurl,
+                    module_name=nmod,
+                    total_mbt_files=len(mbt_files),
+                    accepted_files=non_empty_mbt_rels,
+                    skipped_files=upgrade_skipped,
+                    upgrade_repo_cluster_id=orig_cid,
+                    upgrade_assigned_cluster=orig_stage,
+                    upgrade_rl_subsplit=orig_sub,
+                    decontam_rechecked=True,
                 )
             )
             continue
@@ -945,7 +1499,7 @@ def render_precheck_markdown(
     index_stats: Mapping[str, Any],
 ) -> str:
     """Render a concise Markdown audit table for pre-ingestion dedup results."""
-    accepted = sum(1 for r in results if r.status in ("accept", "accept_partial"))
+    accepted = sum(1 for r in results if r.status in ("accept", "accept_partial", "accept_upgrade"))
     rejected = sum(1 for r in results if r.status == "reject")
     lines = [
         "# Pre-Ingestion 4-Layer Dedup Report",
