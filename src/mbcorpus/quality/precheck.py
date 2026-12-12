@@ -846,8 +846,23 @@ def precheck_sources_yaml(
             if allow_version_upgrade and nmod and nmod in mod_bindings:
                 binding = mod_bindings[nmod]
                 orig_stage = binding.get("assigned_cluster", "rl_exclusive_cluster")
-                orig_cid = binding.get("repo_cluster_id", "")
+                orig_cid = str(binding.get("repo_cluster_id") or "").strip()
                 orig_sub = binding.get("rl_subsplit", "")
+                if not orig_cid:
+                    results.append(
+                        RepoPrecheckResult(
+                            name=label,
+                            status="reject",
+                            reason=(
+                                f"Cannot verify same-cluster in-place upgrade for '{nmod}': missing "
+                                f"repo_cluster_id binding (pass --cluster-routing or rebuild dedup index with cluster_routing)"
+                            ),
+                            layer="layer3_rl_isolation",
+                            normalized_url=nurl,
+                            module_name=nmod,
+                        )
+                    )
+                    continue
                 req_stage = str(entry.get("target_stage") or target_stage or "cpt_cluster").strip()
                 if req_stage == "auto":
                     req_stage = orig_stage
@@ -858,7 +873,7 @@ def precheck_sources_yaml(
                             status="accept_upgrade",
                             reason=(
                                 f"In-place mooncakes version upgrade allowed within {orig_stage} "
-                                f"(cluster={orig_cid or 'pinned'}); 3-layer holdout decontam required on source bundle"
+                                f"(cluster={orig_cid}); 3-layer holdout decontam required on source bundle"
                             ),
                             layer="passed",
                             normalized_url=nurl,
@@ -885,8 +900,23 @@ def precheck_sources_yaml(
             if allow_version_upgrade and nmod and nmod in mod_bindings:
                 binding = mod_bindings[nmod]
                 orig_stage = binding.get("assigned_cluster", "cpt_cluster")
-                orig_cid = binding.get("repo_cluster_id", "")
+                orig_cid = str(binding.get("repo_cluster_id") or "").strip()
                 orig_sub = binding.get("rl_subsplit", "")
+                if not orig_cid:
+                    results.append(
+                        RepoPrecheckResult(
+                            name=label,
+                            status="reject",
+                            reason=(
+                                f"Cannot verify same-cluster in-place upgrade for '{nmod}': missing "
+                                f"repo_cluster_id binding (pass --cluster-routing or rebuild dedup index with cluster_routing)"
+                            ),
+                            layer="layer3_rl_isolation",
+                            normalized_url=nurl,
+                            module_name=nmod,
+                        )
+                    )
+                    continue
                 url_b = url_bindings.get(nurl) if nurl else None
                 req_stage = str(entry.get("target_stage") or target_stage or "cpt_cluster").strip()
                 if req_stage == "auto":
@@ -1071,6 +1101,22 @@ def precheck_incoming_bundle(
             orig_cid = str(binding.get("repo_cluster_id") or "").strip()
             orig_stage = str(binding.get("assigned_cluster") or "").strip()
             orig_sub = str(binding.get("rl_subsplit") or "").strip()
+
+            if not orig_cid:
+                results.append(
+                    RepoPrecheckResult(
+                        name=repo_name,
+                        status="reject",
+                        reason=(
+                            f"Cannot verify same-cluster in-place upgrade for '{nmod}': missing "
+                            f"repo_cluster_id binding (pass --cluster-routing or rebuild dedup index with cluster_routing)"
+                        ),
+                        layer="layer3_rl_isolation",
+                        normalized_url=nurl,
+                        module_name=nmod,
+                    )
+                )
+                continue
 
             # Cross-check URL binding if known so an upgrade cannot conflate CPT & RL URLs
             url_b = url_bindings.get(nurl) if nurl else None

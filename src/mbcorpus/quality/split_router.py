@@ -1129,6 +1129,12 @@ def route_candidates(
                 or (slug_to_pin_cid.get(slug_c) if slug_c else None)
                 or (prefix_to_pin_cid.get(r_prefix) if r_prefix else None)
             )
+            if matched_pin is None:
+                # Also match ID-only pins (e.g. `frozen_rl_val_cluster_ids`) by singleton anchor hash
+                single_basis = n_url if n_url else f"{author}:{slug_c or cand.candidate_id}"
+                single_cid = f"cluster_{hashlib.sha256(single_basis.encode('utf-8')).hexdigest()[:12]}"
+                if single_cid in pinned_map:
+                    matched_pin = single_cid
         direct_pin_cids.append(matched_pin)
 
     # Union Signal 3: Datasketch MinHash LSH near-duplicate / fork clustering across code files
@@ -1227,79 +1233,124 @@ def route_candidates(
             if mh.jaccard(minhashes[other_idx]) >= cfg.minhash_jaccard_threshold:
                 minhash_edges.append((idx, other_idx))
 
+    def _collect_safe_heuristic_edges(active_indices: set[int]) -> list[tuple[int, int]]:
+        """Build undirected URL, root-prefix, and MinHash edges over `active_indices` while
+        STRICTLY forbidding direct pin<->pin cross-edges between two distinct pinned clusters.
+        """
+        edges: list[tuple[int, int]] = []
+
+        def _add_group_edges(groups: Mapping[str, list[int]]) -> None:
+            for grp in groups.values():
+                if len(grp) < 2:
+                    continue
+                unpinned = [i for i in grp if direct_pin_cids[i] is None]
+                for u in unpinned[1:]:
+                    edges.append((unpinned[0], u))
+                if unpinned:
+                    seen_pins: set[str] = set()
+                    for i in grp:
+                        pc = direct_pin_cids[i]
+                        if pc is not None and pc not in seen_pins:
+                            seen_pins.add(pc)
+                            edges.append((i, unpinned[0]))
+
+        url_groups: dict[str, list[int]] = defaultdict(list)
+        prefix_groups: dict[str, list[int]] = defaultdict(list)
+        for i in sorted(active_indices):
+            if norm_urls[i]:
+                url_groups[norm_urls[i]].append(i)
+            if root_prefixes[i]:
+                prefix_groups[root_prefixes[i]].append(i)
+        _add_group_edges(url_groups)
+        _add_group_edges(prefix_groups)
+
+        for a, b in minhash_edges:
+            if a not in active_indices or b not in active_indices:
+                continue
+            pa = direct_pin_cids[a]
+            pb = direct_pin_cids[b]
+            # Never emit a direct edge gluing two distinct pinned clusters together.
+            if pa is not None and pb is not None and pa != pb:
+                continue
+            edges.append((a, b))
+        return edges
+
     def _build_components(active_indices: set[int]) -> dict[int, list[int]]:
         uf_local = _UnionFind(n)
         pin_first: dict[str, int] = {}
-        url_first: dict[str, int] = {}
-        prefix_first: dict[str, int] = {}
         for i in sorted(active_indices):
             p_cid = direct_pin_cids[i]
-            if p_cid:
+            if p_cid is not None:
                 prev_pin = pin_first.get(p_cid)
                 if prev_pin is not None:
                     uf_local.union(prev_pin, i)
                 else:
                     pin_first[p_cid] = i
-            nu = norm_urls[i]
-            if nu:
-                prev_u = url_first.get(nu)
-                if prev_u is not None:
-                    uf_local.union(prev_u, i)
-                else:
-                    url_first[nu] = i
-            rp = root_prefixes[i]
-            if rp:
-                prev_p = prefix_first.get(rp)
-                if prev_p is not None:
-                    uf_local.union(prev_p, i)
-                else:
-                    prefix_first[rp] = i
-        for a, b in minhash_edges:
-            if a in active_indices and b in active_indices:
-                uf_local.union(a, b)
+        for a, b in _collect_safe_heuristic_edges(active_indices):
+            uf_local.union(a, b)
         comps: dict[int, list[int]] = defaultdict(list)
         for i in sorted(active_indices):
             comps[uf_local.find(i)].append(i)
         return comps
 
     active_set: set[int] = set(range(n))
-    comp_members = _build_components(active_set)
 
-    # Guard pinned cluster boundaries: if an unpinned new candidate merges into a pinned
-    # `rl_exclusive_cluster` while carrying an incompatible CPT-only/non-permissive lock, or
-    # bridges two pinned clusters with conflicting `(assigned_cluster, rl_subsplit)`, reject the
-    # conflicting unpinned candidate so it can never leak into CPT/SFT or split-brain a pin.
+    # Guard pinned cluster boundaries:
+    # 1. Direct pin<->pin heuristic edges across distinct pinned clusters are never added.
+    # 2. On the unpinned subgraph, any unpinned component bridging >=2 distinct pinned clusters
+    #    (or attaching an incompatible CPT-only/non-permissive candidate to a pinned
+    #    `rl_exclusive_cluster`) is deterministically excluded, and components are rebuilt.
+    # 3. Post-rebuild hard invariant assertion verifies no surviving component merges >=2 distinct
+    #    pinned clusters (never silently swallowing a frozen pin via `touched_pins[0]`).
     if has_pinning:
-        conflicting_unpinned: dict[int, str] = {}
-        for member_indices in comp_members.values():
-            touched_pins = sorted(
-                {direct_pin_cids[i] for i in member_indices if direct_pin_cids[i] is not None}
-            )
-            if not touched_pins:
-                continue
-            pin_states = {
-                (pinned_map[pc].assigned_cluster, pinned_map[pc].rl_subsplit)
-                for pc in touched_pins
-                if pc in pinned_map
-            }
-            has_rl_pin = any(st[0] == "rl_exclusive_cluster" for st in pin_states)
-            if len(pin_states) > 1:
-                for i in member_indices:
-                    if direct_pin_cids[i] is None:
-                        conflicting_unpinned[i] = (
-                            "rl_exclusive_pin_conflict"
-                            if has_rl_pin
-                            else "pinned_cluster_boundary_conflict"
-                        )
-            elif has_rl_pin:
-                for i in member_indices:
-                    if direct_pin_cids[i] is None and (
-                        stage_locks[i] in ("cpt_only", "cpt_or_sft", "docs_cc_by_sa")
-                        or clean_cands[i].license_status != "permissive"
-                    ):
-                        conflicting_unpinned[i] = "rl_exclusive_pin_conflict"
+        while True:
+            safe_edges = _collect_safe_heuristic_edges(active_set)
+            uf_unpinned = _UnionFind(n)
+            for a, b in safe_edges:
+                if direct_pin_cids[a] is None and direct_pin_cids[b] is None:
+                    uf_unpinned.union(a, b)
 
-        if conflicting_unpinned:
+            unpinned_comps: dict[int, list[int]] = defaultdict(list)
+            for i in sorted(active_set):
+                if direct_pin_cids[i] is None:
+                    unpinned_comps[uf_unpinned.find(i)].append(i)
+
+            adj_pins_by_root: dict[int, set[str]] = defaultdict(set)
+            for a, b in safe_edges:
+                pa = direct_pin_cids[a]
+                pb = direct_pin_cids[b]
+                if pa is not None and pb is None:
+                    adj_pins_by_root[uf_unpinned.find(b)].add(pa)
+                elif pb is not None and pa is None:
+                    adj_pins_by_root[uf_unpinned.find(a)].add(pb)
+
+            conflicting_unpinned: dict[int, str] = {}
+            for root_u, u_members in unpinned_comps.items():
+                touched_pins = sorted(adj_pins_by_root.get(root_u, ()))
+                if not touched_pins:
+                    continue
+                has_rl_pin = any(
+                    pc in pinned_map and pinned_map[pc].assigned_cluster == "rl_exclusive_cluster"
+                    for pc in touched_pins
+                )
+                if len(touched_pins) > 1:
+                    reason_str = (
+                        "rl_exclusive_pin_conflict"
+                        if has_rl_pin
+                        else "pinned_cluster_boundary_conflict"
+                    )
+                    for i in u_members:
+                        conflicting_unpinned[i] = reason_str
+                elif has_rl_pin:
+                    for i in u_members:
+                        if (
+                            stage_locks[i] in ("cpt_only", "cpt_or_sft", "docs_cc_by_sa")
+                            or clean_cands[i].license_status != "permissive"
+                        ):
+                            conflicting_unpinned[i] = "rl_exclusive_pin_conflict"
+
+            if not conflicting_unpinned:
+                break
             for c_idx in sorted(conflicting_unpinned.keys()):
                 active_set.discard(c_idx)
                 excluded.append(
@@ -1309,7 +1360,27 @@ def route_candidates(
                         reason=conflicting_unpinned[c_idx],
                     )
                 )
-            comp_members = _build_components(active_set)
+
+    comp_members = _build_components(active_set)
+
+    # Mandatory post-rebuild invariant check: zero surviving component may merge >=2 distinct pins.
+    if has_pinning:
+        for member_indices in comp_members.values():
+            touched_pins = sorted(
+                {direct_pin_cids[i] for i in member_indices if direct_pin_cids[i] is not None}
+            )
+            if len(touched_pins) > 1:
+                pin_states = sorted(
+                    {
+                        (pinned_map[pc].assigned_cluster, pinned_map[pc].rl_subsplit)
+                        for pc in touched_pins
+                        if pc in pinned_map
+                    }
+                )
+                raise ValueError(
+                    f"Pinned cluster boundary invariant violated: surviving component merges "
+                    f"multiple pinned clusters {touched_pins!r} with states {pin_states!r}"
+                )
 
     # Group connected components and compute collision-free deterministic `repo_cluster_id`s,
     # preserving pinned `repo_cluster_id`s whenever a component matches a pinned cluster.

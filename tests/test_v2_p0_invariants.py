@@ -36,6 +36,7 @@ from mbcorpus.quality.heuristics import (
     audit_source_file,
 )
 from mbcorpus.quality.precheck import (
+    PrecheckIndex,
     build_precheck_index,
     precheck_incoming_bundle,
     precheck_sources_yaml,
@@ -270,6 +271,191 @@ def test_split_router_minhash_merge_inherits_frozen_rl_and_rejects_conflicts(tmp
     assert by_id["gh:forker/rl_clone@sha1"].rl_subsplit == "rl_val"
 
 
+def test_split_router_conflicting_dual_pins_with_identical_code_never_merge_or_evaporate_rl_val(
+    tmp_path: Path,
+) -> None:
+    """Regression: two already-pinned clusters with conflicting `(assigned_cluster, rl_subsplit)`
+    that share identical source (Jaccard=1.0) MUST NOT merge via MinHash, and the frozen `rl_val`
+    pin MUST NEVER be silently swallowed into `cpt_cluster`.
+    """
+    shared_files = _distinct_mbt_files(610, num_tests=5)
+    pin_rl = RoutableCandidate(
+        candidate_id="mc:a/rl@1",
+        module_or_repo="a/rl",
+        repo_url="https://github.com/a/rl",
+        files=shared_files,
+    )
+    pin_cpt = RoutableCandidate(
+        candidate_id="mc:b/cpt@1",
+        module_or_repo="b/cpt",
+        repo_url="https://github.com/b/cpt",
+        files=shared_files,
+    )
+
+    lock_path = tmp_path / "dual_pin_lock.json"
+    lock_path.write_text(
+        json.dumps(
+            {
+                "pinned_clusters": {
+                    "cluster_rl": {
+                        "assigned_cluster": "rl_exclusive_cluster",
+                        "rl_subsplit": "rl_val",
+                        "candidate_ids": ["mc:a/rl@1"],
+                        "normalized_repo_urls": ["https://github.com/a/rl"],
+                        "module_slugs": ["a/rl"],
+                    },
+                    "cluster_cpt": {
+                        "assigned_cluster": "cpt_cluster",
+                        "rl_subsplit": "",
+                        "candidate_ids": ["mc:b/cpt@1"],
+                        "normalized_repo_urls": ["https://github.com/b/cpt"],
+                        "module_slugs": ["b/cpt"],
+                    },
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    res = route_candidates(
+        [pin_rl, pin_cpt],
+        config=SplitRouterConfig(pinned_clusters_manifest=lock_path),
+    )
+    verify_cluster_isolation(res)
+
+    by_id = {r.candidate_id: r for r in res.records}
+    assert by_id["mc:a/rl@1"].repo_cluster_id == "cluster_rl"
+    assert by_id["mc:a/rl@1"].assigned_cluster == "rl_exclusive_cluster"
+    assert by_id["mc:a/rl@1"].rl_subsplit == "rl_val"
+
+    assert by_id["mc:b/cpt@1"].repo_cluster_id == "cluster_cpt"
+    assert by_id["mc:b/cpt@1"].assigned_cluster == "cpt_cluster"
+    assert by_id["mc:b/cpt@1"].rl_subsplit == ""
+
+    assert res.rl_val_cluster_ids == frozenset({"cluster_rl"})
+    assert res.cpt_cluster_ids == frozenset({"cluster_cpt"})
+
+
+def test_split_router_conflicting_dual_pins_plus_unpinned_bridge_excludes_bridge_and_preserves_both_pins(
+    tmp_path: Path,
+) -> None:
+    """Regression: when an unpinned bridge connects two conflicting pins (both with identical
+    pin<->pin MinHash and via cross-signal URL+MinHash bridging), the bridge MUST be excluded
+    and BOTH frozen pin boundaries MUST survive intact after component rebuild.
+    """
+    shared_files = _distinct_mbt_files(620, num_tests=5)
+    pin_rl = RoutableCandidate(
+        candidate_id="mc:a/rl@1",
+        module_or_repo="a/rl",
+        repo_url="https://github.com/a/rl",
+        files=shared_files,
+    )
+    pin_cpt = RoutableCandidate(
+        candidate_id="mc:b/cpt@1",
+        module_or_repo="b/cpt",
+        repo_url="https://github.com/b/cpt",
+        files=shared_files,
+    )
+    bridge = RoutableCandidate(
+        candidate_id="gh:unpinned/bridge@sha1",
+        source_type="custom",
+        module_or_repo="unpinned/bridge",
+        repo_url="https://github.com/unpinned/bridge",
+        files=shared_files,
+    )
+
+    lock_path = tmp_path / "dual_pin_bridge_lock.json"
+    lock_path.write_text(
+        json.dumps(
+            {
+                "pinned_clusters": {
+                    "cluster_rl": {
+                        "assigned_cluster": "rl_exclusive_cluster",
+                        "rl_subsplit": "rl_val",
+                        "candidate_ids": ["mc:a/rl@1"],
+                        "normalized_repo_urls": ["https://github.com/a/rl"],
+                        "module_slugs": ["a/rl"],
+                    },
+                    "cluster_cpt": {
+                        "assigned_cluster": "cpt_cluster",
+                        "rl_subsplit": "",
+                        "candidate_ids": ["mc:b/cpt@1"],
+                        "normalized_repo_urls": ["https://github.com/b/cpt"],
+                        "module_slugs": ["b/cpt"],
+                    },
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # Case A: identical-source dual pins + identical-source unpinned bridge
+    res_a = route_candidates(
+        [pin_rl, pin_cpt, bridge],
+        config=SplitRouterConfig(pinned_clusters_manifest=lock_path),
+    )
+    verify_cluster_isolation(res_a)
+    by_id_a = {r.candidate_id: r for r in res_a.records}
+    excl_a = {e.candidate_id: e.reason for e in res_a.excluded}
+    assert excl_a == {"gh:unpinned/bridge@sha1": "rl_exclusive_pin_conflict"}
+    assert by_id_a["mc:a/rl@1"].repo_cluster_id == "cluster_rl"
+    assert by_id_a["mc:a/rl@1"].assigned_cluster == "rl_exclusive_cluster"
+    assert by_id_a["mc:a/rl@1"].rl_subsplit == "rl_val"
+    assert by_id_a["mc:b/cpt@1"].repo_cluster_id == "cluster_cpt"
+    assert by_id_a["mc:b/cpt@1"].assigned_cluster == "cpt_cluster"
+    assert res_a.rl_val_cluster_ids == frozenset({"cluster_rl"})
+    assert res_a.cpt_cluster_ids == frozenset({"cluster_cpt"})
+
+    # Case B: distinct-source dual pins + multi-hop unpinned bridge (hop_rl <-> hop_cpt)
+    # -> bridge hops MUST be excluded while both frozen pins survive intact.
+    rl_only_files = _distinct_mbt_files(631, num_tests=5)
+    cpt_only_files = _distinct_mbt_files(632, num_tests=5)
+    pin_rl_b = RoutableCandidate(
+        candidate_id="mc:a/rl@1",
+        module_or_repo="a/rl",
+        repo_url="https://github.com/a/rl",
+        files=rl_only_files,
+    )
+    pin_cpt_b = RoutableCandidate(
+        candidate_id="mc:b/cpt@1",
+        module_or_repo="b/cpt",
+        repo_url="https://github.com/b/cpt",
+        files=cpt_only_files,
+    )
+    hop_rl = RoutableCandidate(
+        candidate_id="gh:unpinned/hop_rl@sha3",
+        source_type="custom",
+        module_or_repo="unpinned/hop_rl",
+        repo_url="https://github.com/unpinned/shared-bridge-repo",
+        files=rl_only_files,
+    )
+    hop_cpt = RoutableCandidate(
+        candidate_id="gh:unpinned/hop_cpt@sha4",
+        source_type="custom",
+        module_or_repo="unpinned/hop_cpt",
+        repo_url="https://github.com/unpinned/shared-bridge-repo",
+        files=cpt_only_files,
+    )
+
+    res_b = route_candidates(
+        [pin_rl_b, pin_cpt_b, hop_rl, hop_cpt],
+        config=SplitRouterConfig(pinned_clusters_manifest=lock_path),
+    )
+    verify_cluster_isolation(res_b)
+    by_id_b = {r.candidate_id: r for r in res_b.records}
+    excl_b = {e.candidate_id: e.reason for e in res_b.excluded}
+    assert excl_b == {
+        "gh:unpinned/hop_rl@sha3": "rl_exclusive_pin_conflict",
+        "gh:unpinned/hop_cpt@sha4": "rl_exclusive_pin_conflict",
+    }
+    assert by_id_b["mc:a/rl@1"].repo_cluster_id == "cluster_rl"
+    assert by_id_b["mc:a/rl@1"].rl_subsplit == "rl_val"
+    assert by_id_b["mc:b/cpt@1"].repo_cluster_id == "cluster_cpt"
+    assert by_id_b["mc:b/cpt@1"].assigned_cluster == "cpt_cluster"
+    assert res_b.rl_val_cluster_ids == frozenset({"cluster_rl"})
+    assert res_b.cpt_cluster_ids == frozenset({"cluster_cpt"})
+
+
 def test_split_router_accepts_wasm_gc_supported_targets_in_both_manifest_formats() -> None:
     """Fix for `split_router.py:501, 527`: `supported_targets = "wasm-gc"` and `+wasm-gc+js`
     must be treated as Wasm-capable RL-eligible targets, while `native+js` or `+js-wasm` are rejected.
@@ -491,6 +677,26 @@ def test_precheck_allow_version_upgrade_in_place_blocks_cross_stage_and_runs_dec
 
     assert res_up["05_alice_copies_rl"].status == "reject"
     assert res_up["05_alice_copies_rl"].layer == "layer3_rl_isolation"
+
+    # Case 6: Legacy index missing `module_clusters` AND no `--cluster-routing` -> MUST REJECT
+    # rather than silently soft-binding to an empty `repo_cluster_id`.
+    legacy_idx = PrecheckIndex(
+        ingested_mooncakes_modules=["alice/upgradable_cpt"],
+        holdout_block_patterns=idx.holdout_block_patterns,
+        file_sha256=dict(idx.file_sha256),
+    )
+    res_no_cid = {
+        r.name: r
+        for r in precheck_incoming_bundle(
+            incoming,
+            legacy_idx,
+            allow_version_upgrade=True,
+            decontam_index=decontam_idx,
+        )
+    }
+    assert res_no_cid["01_alice_cpt_v2"].status == "reject"
+    assert res_no_cid["01_alice_cpt_v2"].layer == "layer3_rl_isolation"
+    assert "missing repo_cluster_id binding" in res_no_cid["01_alice_cpt_v2"].reason
 
     # Verify CLI `--allow-version-upgrade` flag works end-to-end
     idx_gz = idx.save(tmp_path / "idx.json.gz")
