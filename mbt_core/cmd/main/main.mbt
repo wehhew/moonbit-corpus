@@ -37,6 +37,31 @@ fn get_int_field(
 }
 
 ///|
+fn sanitize_jsonl_line(raw_json : String) -> String {
+  // Ensure every emitted JSONL record is strictly single-line RFC 8259 JSON,
+  // escaping Unicode line separators (\u0085, \u2028, \u2029) and any raw
+  // line breaks that could split a JSONL record across lines in downstream parsers.
+  let buf = StringBuilder(capacity=raw_json.length())
+  for ch in raw_json {
+    let code = ch.to_int()
+    if code == 0x0A {
+      buf.write_string("\\n")
+    } else if code == 0x0D {
+      buf.write_string("\\r")
+    } else if code == 0x85 {
+      buf.write_string("\\u0085")
+    } else if code == 0x2028 {
+      buf.write_string("\\u2028")
+    } else if code == 0x2029 {
+      buf.write_string("\\u2029")
+    } else {
+      buf.write_char(ch)
+    }
+  }
+  buf.to_string()
+}
+
+///|
 fn handle_request_line(line : String) -> String {
   let parsed : Result[Json, @json.ParseError] = Ok(@json.parse(line)) catch {
     err => Err(err)
@@ -46,7 +71,7 @@ fn handle_request_line(line : String) -> String {
       let resp : Map[String, Json] = Map([])
       resp["ok"] = Json::boolean(false)
       resp["error"] = Json::string("json_parse_error: \{err}")
-      Json::object(resp).stringify()
+      sanitize_jsonl_line(Json::object(resp).stringify())
     }
     Ok(Object(obj)) => {
       let req_id = get_str_field(obj, "id", "")
@@ -81,20 +106,20 @@ fn handle_request_line(line : String) -> String {
           err_resp["id"] = Json::string(req_id)
           err_resp["ok"] = Json::boolean(false)
           err_resp["error"] = Json::string("unknown_op: \{op}")
-          return Json::object(err_resp).stringify()
+          return sanitize_jsonl_line(Json::object(err_resp).stringify())
         }
       }
       let ok_resp : Map[String, Json] = Map([])
       ok_resp["id"] = Json::string(req_id)
       ok_resp["ok"] = Json::boolean(true)
       ok_resp["result"] = payload
-      Json::object(ok_resp).stringify()
+      sanitize_jsonl_line(Json::object(ok_resp).stringify())
     }
     Ok(_) => {
       let resp : Map[String, Json] = Map([])
       resp["ok"] = Json::boolean(false)
       resp["error"] = Json::string("request must be a JSON object")
-      Json::object(resp).stringify()
+      sanitize_jsonl_line(Json::object(resp).stringify())
     }
   }
 }

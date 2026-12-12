@@ -104,7 +104,14 @@ def write_jsonl(path: Path, rows: Iterable[dict[str, Any]]) -> int:
     path.parent.mkdir(parents=True, exist_ok=True)
     lines: list[str] = []
     for row in rows:
-        lines.append(json.dumps(row, ensure_ascii=False, separators=(",", ":")))
+        encoded = json.dumps(row, ensure_ascii=False, separators=(",", ":"))
+        # Escape Unicode line separators that could split a JSONL record in downstream readers
+        encoded = (
+            encoded.replace("\u2028", "\\u2028")
+            .replace("\u2029", "\\u2029")
+            .replace("\u0085", "\\u0085")
+        )
+        lines.append(encoded)
     payload = ("\n".join(lines) + "\n") if lines else ""
     write_text_lf_nobom(path, payload)
     return len(lines)
@@ -113,7 +120,10 @@ def write_jsonl(path: Path, rows: Iterable[dict[str, Any]]) -> int:
 def read_jsonl(path: Path) -> list[dict[str, Any]]:
     text = read_text_bom_safe(path)
     out: list[dict[str, Any]] = []
-    for line in text.splitlines():
+    # Split strictly on LF (`\n`), NOT `str.splitlines()`, so valid JSON strings
+    # containing Unicode line/paragraph separators (\u0085, \u2028, \u2029, \f, \v)
+    # are never severed across lines.
+    for line in text.split("\n"):
         s = line.strip()
         if s:
             out.append(json.loads(s))

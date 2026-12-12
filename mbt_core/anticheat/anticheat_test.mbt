@@ -71,3 +71,40 @@ test "does not falsely reject #cfg in docstrings, strings, or benign #alias(load
   assert_eq(rep.has_suppressed_attrs, false)
   assert_eq(rep.violations.length(), 0)
 }
+
+///|
+test "anticheat scans TopImpl bodies for abort, #cfg, extern stubs, and double option" {
+  let clean_impl =
+    #|pub struct Pair { x : Int }
+    #|pub impl Eq for Pair with equal(self, other) {
+    #|  self.x == other.x
+    #|}
+  let clean_rep = @anticheat.scan_candidate(filename="impl.mbt", source=clean_impl)
+  assert_eq(clean_rep.passed, true)
+  assert_eq(clean_rep.has_double_option_antipattern, false)
+
+  let abort_impl =
+    #|pub impl Eq for Pair with equal(_self, _other) {
+    #|  abort("todo")
+    #|}
+  let abort_rep = @anticheat.scan_candidate(filename="impl.mbt", source=abort_impl)
+  assert_eq(abort_rep.passed, false)
+  assert_eq(abort_rep.has_abort_or_panic_stub, true)
+
+  let cfg_impl =
+    #|#cfg(target="native")
+    #|pub impl Eq for Pair with equal(self, other) {
+    #|  self.x == other.x
+    #|}
+  let cfg_rep = @anticheat.scan_candidate(filename="impl.mbt", source=cfg_impl)
+  assert_eq(cfg_rep.passed, false)
+  assert_eq(cfg_rep.has_suppressed_attrs, true)
+
+  let dbl_opt_impl =
+    #|pub impl MyTrait for Pair with run(self, x? : Int?) {
+    #|  ignore(self)
+    #|  ignore(x)
+    #|}
+  let dbl_rep = @anticheat.scan_candidate(filename="impl.mbt", source=dbl_opt_impl)
+  assert_eq(dbl_rep.has_double_option_antipattern, true)
+}

@@ -382,43 +382,176 @@ def _upgrade_mbt_for_rc1(source: str) -> str:
 _upgrade_deprecated_derive_debug = _upgrade_mbt_for_rc1
 
 
+def _load_json_lenient(raw_text: str) -> Any:
+    """Parse JSON while tolerating legacy single-line `//` comments and trailing commas."""
+    import json
+
+    norm = _normalize_lf(raw_text).strip()
+    if not norm:
+        return None
+    try:
+        return json.loads(norm)
+    except json.JSONDecodeError:
+        pass
+    # Strip `//` comments outside string literals, then trailing commas before `}` / `]`
+    cleaned_chars: list[str] = []
+    in_str = False
+    escaped = False
+    i = 0
+    n = len(norm)
+    while i < n:
+        ch = norm[i]
+        if in_str:
+            cleaned_chars.append(ch)
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_str = False
+            i += 1
+            continue
+        if ch == '"':
+            in_str = True
+            cleaned_chars.append(ch)
+            i += 1
+            continue
+        if ch == "/" and i + 1 < n and norm[i + 1] == "/":
+            nl = norm.find("\n", i + 2)
+            i = n if nl == -1 else nl
+            continue
+        cleaned_chars.append(ch)
+        i += 1
+    no_comments = "".join(cleaned_chars)
+    no_trailing = re.sub(r",([ \t\r\n]*[}\]])", r"\1", no_comments)
+    try:
+        return json.loads(no_trailing)
+    except json.JSONDecodeError:
+        return None
+
+
 def _sanitize_rl_moon_mod(mod_text: str) -> str:
-    """Strip obsolete pre-1.0 `exclude` options from `moon.mod` (`exclude is no longer supported` in RC1)."""
+    """Sanitize `moon.mod` for MoonBit 1.0 RC1:
+    - Strip obsolete `exclude: [...]` / `exclude = [...]` (single-line or multiline).
+    - Strip obsolete `max_line_width: ...` keys inside `options(...)` that emit RC1 warnings.
+    - Drop empty `options( )` blocks left behind after stripping.
+    """
+    cleaned = _normalize_lf(mod_text)
     cleaned = re.sub(
         r'(?ms)^[ \t]*"?exclude"?[ \t]*[:=][ \t]*\[[^\]]*\][ \t]*,?[ \t]*\n?',
         "",
-        mod_text,
+        cleaned,
     )
-    return re.sub(r"(?ms)^[ \t]*options\([ \t\r\n]*\)[ \t]*\n?", "", cleaned)
+    cleaned = re.sub(
+        r'(?m)^[ \t]*"?max_line_width"?[ \t]*[:=][ \t]*[^\r\n,)]+[ \t]*,?[ \t]*\n?',
+        "",
+        cleaned,
+    )
+    cleaned = re.sub(r"(?ms)^[ \t]*options\([ \t\r\n,]*\)[ \t]*\n?", "", cleaned)
+    return cleaned
 
 
-def _migrate_moon_pkg_json_imports(pkg_json_text: str) -> str:
-    """Convert legacy `moon.pkg.json` `import` entries into MoonBit 1.0 `moon.pkg` syntax."""
-    import json
+def _migrate_moon_mod_json(
+    mod_json_text: str,
+    *,
+    fallback_slug: str = "rlpkg/eval",
+) -> str:
+    """Convert a legacy `moon.mod.json` manifest into clean MoonBit 1.0 `moon.mod` DSL in memory."""
+    obj = _load_json_lenient(mod_json_text)
+    if isinstance(obj, Mapping):
+        raw_name = str(obj.get("name") or "").strip()
+        if raw_name and "/" in raw_name:
+            eff_name = raw_name
+        elif raw_name:
+            eff_name = f"rlpkg/{raw_name}"
+        else:
+            eff_name = fallback_slug if "/" in fallback_slug else f"rlpkg/{fallback_slug or 'eval'}"
+        ver = str(obj.get("version") or "0.1.0").strip() or "0.1.0"
+        lines: list[str] = [f'name = "{eff_name}"', f'version = "{ver}"']
 
-    try:
-        obj = json.loads(pkg_json_text)
-    except json.JSONDecodeError:
-        return ""
-    if not isinstance(obj, Mapping):
-        return ""
-    raw_imports = obj.get("import")
+        raw_src = str(obj.get("source") or "").strip().replace("\\", "/")
+        while raw_src.startswith("./"):
+            raw_src = raw_src[2:]
+        raw_src = raw_src.strip("/")
+        if raw_src and raw_src != ".":
+            lines.append(f'source = "{raw_src}"')
+
+        pref_t = str(obj.get("preferred-target") or obj.get("preferred_target") or "").strip()
+        if pref_t:
+            lines.append(f'preferred_target = "{pref_t}"')
+
+        supp_t = str(obj.get("supported-targets") or obj.get("supported_targets") or "").strip()
+        if supp_t:
+            lines.append(f'supported_targets = "{supp_t}"')
+
+        raw_deps = obj.get("deps")
+        if isinstance(raw_deps, Mapping) and raw_deps:
+            dep_items: list[str] = []
+            for dep_name, dep_val in sorted(raw_deps.items()):
+                d_str = str(dep_name).strip()
+                if not d_str or d_str == "moonbitlang/core":
+                    continue
+                if isinstance(dep_val, str) and dep_val.strip():
+                    dep_items.append(f'  "{d_str}@{dep_val.strip()}",')
+                elif isinstance(dep_val, Mapping):
+                    d_ver = str(dep_val.get("version") or "").strip()
+                    if d_ver:
+                        dep_items.append(f'  "{d_str}@{d_ver}",')
+                    else:
+                        dep_items.append(f'  "{d_str}",')
+            if dep_items:
+                lines.append("import {\n" + "\n".join(dep_items) + "\n}")
+        return _sanitize_rl_moon_mod("\n".join(lines) + "\n")
+
+    # Regex fallback for severely malformed `moon.mod.json`
+    mod_name_j, short = extract_module_and_pkg_short_name(mod_json_text)
+    eff_name = mod_name_j if "/" in mod_name_j else f"rlpkg/{short}"
+    mod_lines = [f'name = "{eff_name}"', 'version = "0.1.0"']
+    src_j = _extract_moon_mod_source_dir(mod_json_text)
+    if src_j:
+        mod_lines.append(f'source = "{src_j}"')
+    m_pt = _MOON_MOD_JSON_PREFERRED_TARGET_RE.search(mod_json_text)
+    if m_pt:
+        mod_lines.append(f'preferred_target = "{m_pt.group(1).strip()}"')
+    return _sanitize_rl_moon_mod("\n".join(mod_lines) + "\n")
+
+
+def _format_pkg_import_entries(raw_imports: Any) -> list[str]:
     if not isinstance(raw_imports, list) or not raw_imports:
-        return ""
+        return []
     items: list[str] = []
     for entry in raw_imports:
         if isinstance(entry, str) and entry.strip():
             items.append(f'  "{entry.strip()}",')
         elif isinstance(entry, Mapping) and isinstance(entry.get("path"), str):
             p = entry["path"].strip()
-            alias = str(entry.get("alias") or "").strip()
+            alias = str(entry.get("alias") or "").strip().lstrip("@")
             if p and alias:
-                items.append(f'  "{p}" as @{alias},')
+                # MoonBit 1.0 `moon.pkg` alias syntax is `"pkg/path" @alias,` (no `as` keyword).
+                items.append(f'  "{p}" @{alias},')
             elif p:
                 items.append(f'  "{p}",')
-    if not items:
+    return items
+
+
+def _migrate_moon_pkg_json_imports(pkg_json_text: str) -> str:
+    """Convert legacy `moon.pkg.json` (`import`, `test-import`, `wbtest-import`) into MoonBit 1.0 `moon.pkg`."""
+    obj = _load_json_lenient(pkg_json_text)
+    if not isinstance(obj, Mapping):
         return ""
-    return "import {\n" + "\n".join(items) + "\n}\n"
+    blocks: list[str] = []
+    main_items = _format_pkg_import_entries(obj.get("import"))
+    if main_items:
+        blocks.append("import {\n" + "\n".join(main_items) + "\n}")
+    test_items = _format_pkg_import_entries(obj.get("test-import"))
+    if test_items:
+        blocks.append('import {\n' + "\n".join(test_items) + '\n} for "test"')
+    wbtest_items = _format_pkg_import_entries(obj.get("wbtest-import"))
+    if wbtest_items:
+        blocks.append('import {\n' + "\n".join(wbtest_items) + '\n} for "wbtest"')
+    if not blocks:
+        return ""
+    return "\n\n".join(blocks) + "\n"
 
 
 def _load_configured_moonc_version() -> str:
@@ -469,7 +602,7 @@ def detect_moonc_version(fallback: str | None = None) -> str:
 
 @dataclass(frozen=True)
 class PubFnSpec:
-    """Source-level public function specification preserving parameter names and error clauses."""
+    """Source-level public function, method, or trait impl specification."""
 
     name: str
     signature: str
@@ -483,18 +616,23 @@ class PubFnSpec:
     decl_end_byte: int
     body_start_byte: int
     body_end_byte: int
+    kind: Literal["fn", "method", "trait_impl"] = "fn"
+    owner_type: str = ""
+    trait_name: str = ""
+    method_name: str = ""
 
 
 @dataclass(frozen=True)
 class _LocalTypeInfo:
-    """Lightweight descriptor of a package-local `struct`, `enum`, `suberror`, or `type`."""
+    """Lightweight descriptor of a package-local `struct`, `tuple_struct`, `enum`, `suberror`, or `type`."""
 
-    kind: Literal["struct", "enum", "suberror", "type"]
+    kind: Literal["struct", "tuple_struct", "enum", "suberror", "type", "type_alias"]
     name: str
     is_pub: bool
     generic_params: tuple[str, ...]
     variants: tuple[tuple[str, tuple[str, ...]], ...] = ()
     fields: tuple[tuple[str, str], ...] = ()
+    tuple_fields: tuple[str, ...] = ()
     underlying_type: str = ""
 
 
@@ -515,6 +653,9 @@ class HollowedPackageSpec:
     combined_eval_tests: str
     estimated_test_count: int
     target_fn_name: str = ""
+    target_fn_names: tuple[str, ...] = ()
+    target_kind: str = "fn"
+    is_fallback_multi_fn: bool = False
 
 
 @dataclass(frozen=True)
@@ -1085,69 +1226,43 @@ def _parse_generic_param_names(bracket_content: str) -> tuple[str, ...]:
     return tuple(names)
 
 
-def parse_pub_fn_signature(
-    signature: str,
-    *,
-    name_hint: str = "",
-    docstring: str = "",
-    decl_start_byte: int = 0,
-    decl_end_byte: int = 0,
-    body_start_byte: int = 0,
-    body_end_byte: int = 0,
-) -> PubFnSpec:
-    """Parse a source-level MoonBit 1.0 `pub fn` header into parameter names, return type, and `raise`."""
-    sig = _normalize_lf(signature).strip()
-    if sig.endswith("{"):
-        sig = sig[:-1].rstrip()
+_HOLLOWABLE_SYMBOL_KINDS: tuple[str, ...] = ("fn", "method", "trait_impl")
 
-    fn_match = re.search(r"\bfn\b", sig)
-    if not fn_match:
-        raise ValueError(f"Invalid MoonBit function signature (missing 'fn'): {signature!r}")
+# Return-type & error-effect inference table for MoonBit core/stdlib trait methods
+# whose `impl Trait for Type with method(...)` header omits `-> Ret`.
+_CORE_TRAIT_METHOD_SIGNATURES: dict[tuple[str, str], tuple[str, bool, str]] = {
+    ("Eq", "equal"): ("Bool", False, ""),
+    ("Eq", "op_equal"): ("Bool", False, ""),
+    ("Compare", "compare"): ("Int", False, ""),
+    ("Hash", "hash_combine"): ("Unit", False, ""),
+    ("Hash", "hash"): ("Int", False, ""),
+    ("Show", "output"): ("Unit", False, ""),
+    ("Show", "to_string"): ("String", False, ""),
+    ("Add", "add"): ("Self", False, ""),
+    ("Add", "op_add"): ("Self", False, ""),
+    ("Sub", "sub"): ("Self", False, ""),
+    ("Sub", "op_sub"): ("Self", False, ""),
+    ("Mul", "mul"): ("Self", False, ""),
+    ("Mul", "op_mul"): ("Self", False, ""),
+    ("Div", "div"): ("Self", False, ""),
+    ("Div", "op_div"): ("Self", False, ""),
+    ("Mod", "mod"): ("Self", False, ""),
+    ("Mod", "op_mod"): ("Self", False, ""),
+    ("Neg", "neg"): ("Self", False, ""),
+    ("Neg", "op_neg"): ("Self", False, ""),
+    ("BitAnd", "land"): ("Self", False, ""),
+    ("BitOr", "lor"): ("Self", False, ""),
+    ("BitXor", "lxor"): ("Self", False, ""),
+    ("Shl", "shl"): ("Self", False, ""),
+    ("Shr", "shr"): ("Self", False, ""),
+    ("Default", "default"): ("Self", False, ""),
+    ("ToJson", "to_json"): ("Json", False, ""),
+    ("FromJson", "from_json"): ("Self", True, "@json.JsonDecodeError"),
+}
 
-    pos = fn_match.end()
-    n = len(sig)
-    while pos < n and sig[pos].isspace():
-        pos += 1
 
-    generic_params: tuple[str, ...] = ()
-    if pos < n and sig[pos] == "[":
-        close_b = _find_matching_delim(sig, pos, "[", "]")
-        if close_b != -1:
-            generic_params = _parse_generic_param_names(sig[pos + 1 : close_b])
-            pos = close_b + 1
-
-    while pos < n and sig[pos].isspace():
-        pos += 1
-
-    # Function or method name up to `(` or `[`
-    name_start = pos
-    while pos < n and sig[pos] not in ("(", "["):
-        pos += 1
-    parsed_name = sig[name_start:pos].strip() or name_hint
-
-    # Legacy or method-level generic `[T]` right after name
-    if pos < n and sig[pos] == "[":
-        close_b2 = _find_matching_delim(sig, pos, "[", "]")
-        if close_b2 != -1:
-            extra_gp = _parse_generic_param_names(sig[pos + 1 : close_b2])
-            generic_params = tuple(dict.fromkeys((*generic_params, *extra_gp)))
-            pos = close_b2 + 1
-            while pos < n and sig[pos].isspace():
-                pos += 1
-
-    params: list[str] = []
-    tail = ""
-    if pos < n and sig[pos] == "(":
-        close_p = _find_matching_delim(sig, pos, "(", ")")
-        if close_p != -1:
-            raw_params = sig[pos + 1 : close_p]
-            for chunk in _split_top_level_delimited(raw_params, ","):
-                p_name = _extract_param_binder_name(chunk)
-                if p_name is not None:
-                    params.append(p_name)
-            tail = sig[close_p + 1 :].strip()
-
-    # Locate top-level `->` in `tail`
+def _parse_return_and_raise_tail(tail: str) -> tuple[str, bool, str, bool]:
+    """Parse `(ret_type, has_raise, error_type, has_explicit_arrow)` from signature tail after `)`."""
     dp = db = 0
     arrow_idx = -1
     for idx in range(len(tail) - 1):
@@ -1173,8 +1288,6 @@ def parse_pub_fn_signature(
         effect_zone = tail[arrow_idx + 2 :].strip()
         ret_type = effect_zone
 
-    # Split `effect_zone` at top-level `raise` or `noraise` keyword
-    dp = db = 0
     for m in re.finditer(r"\b(raise|noraise)\b", effect_zone):
         prefix = effect_zone[: m.start()]
         if prefix.count("(") == prefix.count(")") and prefix.count("[") == prefix.count("]"):
@@ -1184,6 +1297,206 @@ def parse_pub_fn_signature(
                 has_raise = True
                 error_type = effect_zone[m.end() :].strip()
             break
+
+    return ret_type or "Unit", has_raise, error_type, arrow_idx != -1
+
+
+def _parse_local_traits_from_sources(
+    sources: Iterable[str],
+) -> dict[tuple[str, str], tuple[str, bool, str]]:
+    """Extract `(trait_name, method_name) -> (return_type, has_raise, error_type)` from local `trait` blocks."""
+    registry: dict[tuple[str, str], tuple[str, bool, str]] = {}
+    trait_re = re.compile(
+        r"(?m)^[ \t]*(?:pub(?:\([^)]*\))?[ \t]+|priv[ \t]+)?trait[ \t]+([A-Z][A-Za-z0-9_]*)\b"
+    )
+    method_re = re.compile(
+        r"^[ \t]*(?:async[ \t]+)?([a-z_][A-Za-z0-9_]*)[ \t]*(?:\[[^\]]*\][ \t]*)?\("
+    )
+    for raw_src in sources:
+        src = _normalize_lf(raw_src)
+        for m in trait_re.finditer(src):
+            tr_name = m.group(1)
+            line_end = src.find("\n", m.end())
+            if line_end == -1:
+                line_end = len(src)
+            brace_pos = src.find("{", m.end(), line_end + 1)
+            if brace_pos == -1:
+                continue
+            close_brace = _find_matching_delim(src, brace_pos, "{", "}")
+            if close_brace == -1:
+                continue
+            body = src[brace_pos + 1 : close_brace]
+            for raw_ln in body.splitlines():
+                ln = raw_ln.split("//", 1)[0].strip()
+                if not ln:
+                    continue
+                mm = method_re.match(ln)
+                if not mm:
+                    continue
+                mname = mm.group(1)
+                open_p = mm.end() - 1
+                close_p = _find_matching_delim(ln, open_p, "(", ")")
+                if close_p == -1:
+                    continue
+                tail = ln[close_p + 1 :].strip()
+                ret_ty, has_r, err_ty, _has_arr = _parse_return_and_raise_tail(tail)
+                registry[(tr_name, mname)] = (ret_ty, has_r, err_ty)
+    return registry
+
+
+def _extract_owner_type_from_method_params(raw_params: str, owner_base: str) -> str:
+    """Recover parameterized receiver type (e.g. `Stack[T]`) from `self : Stack[T]` when present."""
+    if not owner_base:
+        return ""
+    for chunk in _split_top_level_delimited(raw_params, ","):
+        if ":" not in chunk:
+            continue
+        left, right = chunk.split(":", 1)
+        b = left.strip().lstrip("mut").strip()
+        if b in ("self", "_self"):
+            rhs = right.split("=", 1)[0].strip()
+            if rhs.startswith(owner_base) and (
+                rhs == owner_base or rhs[len(owner_base) : len(owner_base) + 1] == "["
+            ):
+                return rhs
+    return owner_base
+
+
+def parse_pub_fn_signature(
+    signature: str,
+    *,
+    name_hint: str = "",
+    docstring: str = "",
+    decl_start_byte: int = 0,
+    decl_end_byte: int = 0,
+    body_start_byte: int = 0,
+    body_end_byte: int = 0,
+    owner_type_hint: str = "",
+) -> PubFnSpec:
+    """Parse a source-level MoonBit 1.0 `pub fn` / `Type::method` / `Type[T]::method` header."""
+    sig = _normalize_lf(signature).strip()
+    if sig.endswith("{"):
+        sig = sig[:-1].rstrip()
+
+    fn_match = re.search(r"\bfn\b", sig)
+    if not fn_match:
+        raise ValueError(f"Invalid MoonBit function signature (missing 'fn'): {signature!r}")
+
+    pos = fn_match.end()
+    n = len(sig)
+    while pos < n and sig[pos].isspace():
+        pos += 1
+
+    generic_params: tuple[str, ...] = ()
+    if pos < n and sig[pos] == "[":
+        close_b = _find_matching_delim(sig, pos, "[", "]")
+        if close_b != -1:
+            generic_params = _parse_generic_param_names(sig[pos + 1 : close_b])
+            pos = close_b + 1
+
+    while pos < n and sig[pos].isspace():
+        pos += 1
+
+    # Scan function name OR receiver type (`Type::method`, `Type[T]::method`, `@pkg.Type[T]::method`)
+    head_start = pos
+    while pos < n and sig[pos] not in ("(", "["):
+        if sig[pos : pos + 2] == "::":
+            break
+        pos += 1
+    head_ident = sig[head_start:pos].strip()
+
+    owner_type = ""
+    owner_type_expr = ""
+    method_name = ""
+    parsed_name = ""
+
+    # Case 1: Parameterized receiver `Type[T]::method(...)` or legacy generic fn `foo[T](...)`
+    if pos < n and sig[pos] == "[":
+        close_b2 = _find_matching_delim(sig, pos, "[", "]")
+        if close_b2 != -1:
+            bracket_inner = sig[pos + 1 : close_b2]
+            extra_gp = _parse_generic_param_names(bracket_inner)
+            generic_params = tuple(dict.fromkeys((*generic_params, *extra_gp)))
+            after_b2 = close_b2 + 1
+            while after_b2 < n and sig[after_b2].isspace():
+                after_b2 += 1
+            if sig[after_b2 : after_b2 + 2] == "::":
+                # Parameterized receiver `Type[T]::method`
+                owner_type = head_ident
+                owner_type_expr = f"{head_ident}[{bracket_inner.strip()}]"
+                pos = after_b2 + 2
+                while pos < n and sig[pos].isspace():
+                    pos += 1
+                m_start = pos
+                while pos < n and sig[pos] not in ("(", "["):
+                    pos += 1
+                method_name = sig[m_start:pos].strip()
+                parsed_name = f"{owner_type}::{method_name}" if owner_type and method_name else (name_hint or head_ident)
+                # Optional method-level generics `Type[T]::method[U](...)`
+                if pos < n and sig[pos] == "[":
+                    close_b3 = _find_matching_delim(sig, pos, "[", "]")
+                    if close_b3 != -1:
+                        m_gp = _parse_generic_param_names(sig[pos + 1 : close_b3])
+                        generic_params = tuple(dict.fromkeys((*generic_params, *m_gp)))
+                        pos = close_b3 + 1
+                        while pos < n and sig[pos].isspace():
+                            pos += 1
+            else:
+                parsed_name = head_ident or name_hint
+                pos = after_b2
+    elif sig[pos : pos + 2] == "::":
+        # Non-parameterized receiver `Type::method(...)` or `pub fn[T] Type::method(...)`
+        owner_type = head_ident
+        owner_type_expr = head_ident
+        pos += 2
+        while pos < n and sig[pos].isspace():
+            pos += 1
+        m_start = pos
+        while pos < n and sig[pos] not in ("(", "["):
+            pos += 1
+        method_name = sig[m_start:pos].strip()
+        parsed_name = f"{owner_type}::{method_name}" if owner_type and method_name else (name_hint or head_ident)
+        if pos < n and sig[pos] == "[":
+            close_b3 = _find_matching_delim(sig, pos, "[", "]")
+            if close_b3 != -1:
+                m_gp = _parse_generic_param_names(sig[pos + 1 : close_b3])
+                generic_params = tuple(dict.fromkeys((*generic_params, *m_gp)))
+                pos = close_b3 + 1
+                while pos < n and sig[pos].isspace():
+                    pos += 1
+    else:
+        parsed_name = head_ident or name_hint
+
+    if not owner_type and owner_type_hint:
+        owner_type = owner_type_hint.strip()
+        owner_type_expr = owner_type
+    if not owner_type and "::" in parsed_name:
+        o_part, m_part = parsed_name.rsplit("::", 1)
+        owner_type = o_part.strip()
+        owner_type_expr = owner_type
+        method_name = m_part.strip()
+
+    params: list[str] = []
+    raw_params = ""
+    tail = ""
+    if pos < n and sig[pos] == "(":
+        close_p = _find_matching_delim(sig, pos, "(", ")")
+        if close_p != -1:
+            raw_params = sig[pos + 1 : close_p]
+            for chunk in _split_top_level_delimited(raw_params, ","):
+                p_name = _extract_param_binder_name(chunk)
+                if p_name is not None:
+                    params.append(p_name)
+            tail = sig[close_p + 1 :].strip()
+
+    if owner_type and "[" not in owner_type_expr and raw_params:
+        owner_type_expr = _extract_owner_type_from_method_params(raw_params, owner_type)
+
+    ret_type, has_raise, error_type, _has_arrow = _parse_return_and_raise_tail(tail)
+    eff_kind: Literal["fn", "method", "trait_impl"] = "method" if (owner_type or "::" in parsed_name) else "fn"
+    eff_method = method_name or (parsed_name.rsplit("::", 1)[-1] if eff_kind == "method" else parsed_name)
+    if name_hint and "::" in name_hint and "::" not in parsed_name:
+        parsed_name = name_hint
 
     return PubFnSpec(
         name=parsed_name,
@@ -1198,6 +1511,155 @@ def parse_pub_fn_signature(
         decl_end_byte=decl_end_byte,
         body_start_byte=body_start_byte,
         body_end_byte=body_end_byte,
+        kind=eff_kind,
+        owner_type=owner_type_expr or owner_type,
+        method_name=eff_method,
+    )
+
+
+def parse_pub_impl_signature(
+    signature: str,
+    *,
+    name_hint: str = "",
+    docstring: str = "",
+    decl_start_byte: int = 0,
+    decl_end_byte: int = 0,
+    body_start_byte: int = 0,
+    body_end_byte: int = 0,
+    trait_name_hint: str = "",
+    self_type_hint: str = "",
+    method_name_hint: str = "",
+    local_traits: Mapping[tuple[str, str], tuple[str, bool, str]] | None = None,
+) -> PubFnSpec:
+    """Parse a MoonBit 1.0 `pub impl[T] Trait for SelfType with method(...)` header.
+
+    When `-> Ret` is omitted (standard for `Eq`, `Compare`, `Show`, `Add`, `Default`, `ToJson`,
+    `FromJson`, etc.), resolves the return type via `local_traits` first and then
+    `_CORE_TRAIT_METHOD_SIGNATURES` so constant-stub synthesis never misclassifies as `Unit`.
+    """
+    sig = _normalize_lf(signature).strip()
+    if sig.endswith("{"):
+        sig = sig[:-1].rstrip()
+
+    impl_match = re.search(r"\bimpl\b", sig)
+    if not impl_match:
+        raise ValueError(f"Invalid MoonBit trait impl signature (missing 'impl'): {signature!r}")
+
+    pos = impl_match.end()
+    n = len(sig)
+    while pos < n and sig[pos].isspace():
+        pos += 1
+
+    generic_params: tuple[str, ...] = ()
+    if pos < n and sig[pos] == "[":
+        close_b = _find_matching_delim(sig, pos, "[", "]")
+        if close_b != -1:
+            generic_params = _parse_generic_param_names(sig[pos + 1 : close_b])
+            pos = close_b + 1
+
+    rest = sig[pos:].strip()
+    # Locate top-level `with` separating `Trait [for SelfType]` from `[fn] method(...)`
+    with_idx = -1
+    dp = db = 0
+    for m in re.finditer(r"\bwith\b", rest):
+        prefix = rest[: m.start()]
+        if prefix.count("(") == prefix.count(")") and prefix.count("[") == prefix.count("]"):
+            with_idx = m.start()
+            break
+    if with_idx == -1:
+        raise ValueError(f"Invalid MoonBit trait impl signature (missing 'with'): {signature!r}")
+
+    header_left = rest[:with_idx].strip()
+    header_right = rest[with_idx + len("with") :].strip()
+
+    # Split `header_left` on top-level `for` -> `(trait_name, self_type)`
+    parsed_trait = ""
+    parsed_self = ""
+    for_idx = -1
+    for m in re.finditer(r"\bfor\b", header_left):
+        prefix = header_left[: m.start()]
+        if prefix.count("(") == prefix.count(")") and prefix.count("[") == prefix.count("]"):
+            for_idx = m.start()
+            break
+    if for_idx != -1:
+        parsed_trait = header_left[:for_idx].strip()
+        parsed_self = header_left[for_idx + len("for") :].strip()
+    else:
+        parsed_trait = header_left
+
+    trait_name = trait_name_hint.strip() or parsed_trait
+    self_type = self_type_hint.strip() or parsed_self
+
+    # Optional `fn` keyword right after `with` (e.g. `with fn equal(...)`)
+    if re.match(r"^fn\b", header_right):
+        header_right = header_right[2:].strip()
+
+    rpos = 0
+    rn = len(header_right)
+    m_start = rpos
+    while rpos < rn and header_right[rpos] not in ("(", "["):
+        rpos += 1
+    parsed_method = header_right[m_start:rpos].strip()
+    method_name = method_name_hint.strip() or parsed_method
+
+    if rpos < rn and header_right[rpos] == "[":
+        close_mb = _find_matching_delim(header_right, rpos, "[", "]")
+        if close_mb != -1:
+            m_gp = _parse_generic_param_names(header_right[rpos + 1 : close_mb])
+            generic_params = tuple(dict.fromkeys((*generic_params, *m_gp)))
+            rpos = close_mb + 1
+            while rpos < rn and header_right[rpos].isspace():
+                rpos += 1
+
+    params: list[str] = []
+    tail = ""
+    if rpos < rn and header_right[rpos] == "(":
+        close_p = _find_matching_delim(header_right, rpos, "(", ")")
+        if close_p != -1:
+            raw_params = header_right[rpos + 1 : close_p]
+            for chunk in _split_top_level_delimited(raw_params, ","):
+                p_name = _extract_param_binder_name(chunk)
+                if p_name is not None:
+                    params.append(p_name)
+            tail = header_right[close_p + 1 :].strip()
+
+    ret_type, has_raise, error_type, has_arrow = _parse_return_and_raise_tail(tail)
+    if not has_arrow:
+        short_trait = trait_name.rsplit(".", 1)[-1].split("[", 1)[0].strip()
+        inferred: tuple[str, bool, str] | None = None
+        if local_traits and (short_trait, method_name) in local_traits:
+            inferred = local_traits[(short_trait, method_name)]
+        elif (short_trait, method_name) in _CORE_TRAIT_METHOD_SIGNATURES:
+            inferred = _CORE_TRAIT_METHOD_SIGNATURES[(short_trait, method_name)]
+        if inferred is not None:
+            ret_type, inf_raise, inf_err = inferred
+            if not has_raise and inf_raise:
+                has_raise = True
+                error_type = inf_err
+
+    full_name = name_hint.strip() or (
+        f"{trait_name}::{self_type}::{method_name}"
+        if self_type
+        else f"{trait_name}::{method_name}"
+    )
+
+    return PubFnSpec(
+        name=full_name,
+        signature=sig,
+        docstring=docstring,
+        params=tuple(params),
+        generic_params=generic_params,
+        return_type=ret_type or "Unit",
+        has_raise=has_raise,
+        error_type=error_type,
+        decl_start_byte=decl_start_byte,
+        decl_end_byte=decl_end_byte,
+        body_start_byte=body_start_byte,
+        body_end_byte=body_end_byte,
+        kind="trait_impl",
+        owner_type=self_type,
+        trait_name=trait_name,
+        method_name=method_name,
     )
 
 
@@ -1217,16 +1679,17 @@ def _strip_outer_grouping_parens(type_str: str) -> str:
 
 
 def _parse_local_types_from_sources(sources: Iterable[str]) -> dict[str, _LocalTypeInfo]:
-    """Extract lightweight `struct`, `enum`, `suberror`, and `type` descriptors from package sources."""
+    """Extract lightweight `struct`, `tuple_struct`, `enum`, `suberror`, and `type` descriptors."""
     registry: dict[str, _LocalTypeInfo] = {}
     decl_re = re.compile(
-        r"(?m)^[ \t]*(pub(?:\([^)]*\))?[ \t]+)?(struct|enum|suberror|type)[ \t]+"
+        r"(?m)^[ \t]*(pub(?:\([^)]*\))?[ \t]+|priv[ \t]+)?(struct|enum|suberror|type)[ \t]+"
         r"([A-Z][A-Za-z0-9_]*)(?:[ \t]*\[([^\n\]]+)\])?"
     )
     for raw_src in sources:
         src = _normalize_lf(raw_src)
         for m in decl_re.finditer(src):
-            is_pub = bool(m.group(1))
+            vis_str = (m.group(1) or "").strip()
+            is_pub = vis_str.startswith("pub")
             kind: Any = m.group(2)
             tname = m.group(3)
             gp = _parse_generic_param_names(m.group(4) or "")
@@ -1234,23 +1697,66 @@ def _parse_local_types_from_sources(sources: Iterable[str]) -> dict[str, _LocalT
             line_end = src.find("\n", rest_pos)
             if line_end == -1:
                 line_end = len(src)
+            line_tail = src[rest_pos:line_end].split("//", 1)[0].strip()
             brace_pos = src.find("{", rest_pos)
 
+            # Tuple struct: `struct Foo(Int)` / `pub(all) struct Pair[T](T, Int)`
+            if kind == "struct" and line_tail.startswith("("):
+                open_p = src.find("(", rest_pos, line_end)
+                close_p = _find_matching_delim(src, open_p, "(", ")") if open_p != -1 else -1
+                if close_p != -1:
+                    raw_targs = _split_top_level_delimited(src[open_p + 1 : close_p], ",")
+                    t_fields: list[str] = []
+                    for targ in raw_targs:
+                        cleaned_arg = re.sub(
+                            r"^(?:pub(?:\([^)]*\))?[ \t]+|priv[ \t]+|mut[ \t]+)+",
+                            "",
+                            targ.strip(),
+                        ).strip()
+                        if cleaned_arg:
+                            t_fields.append(cleaned_arg)
+                    registry[tname] = _LocalTypeInfo(
+                        kind="tuple_struct",
+                        name=tname,
+                        is_pub=is_pub,
+                        generic_params=gp,
+                        tuple_fields=tuple(t_fields),
+                    )
+                    continue
+
             if kind == "type" and (brace_pos == -1 or brace_pos > line_end):
-                underlying = src[rest_pos:line_end].strip()
-                registry[tname] = _LocalTypeInfo(
-                    kind="type",
-                    name=tname,
-                    is_pub=is_pub,
-                    generic_params=gp,
-                    underlying_type=underlying,
-                )
+                underlying = line_tail
+                if underlying.startswith("="):
+                    alias_target = underlying[1:].strip()
+                    registry[tname] = _LocalTypeInfo(
+                        kind="type_alias",
+                        name=tname,
+                        is_pub=is_pub,
+                        generic_params=gp,
+                        underlying_type=alias_target,
+                    )
+                else:
+                    registry[tname] = _LocalTypeInfo(
+                        kind="type",
+                        name=tname,
+                        is_pub=is_pub,
+                        generic_params=gp,
+                        underlying_type=underlying,
+                    )
                 continue
 
             if brace_pos == -1 or brace_pos > line_end + 20:
                 if kind == "suberror":
-                    payload = src[rest_pos:line_end].strip()
-                    variants = ((tname, (payload,) if payload else ()),)
+                    payload = line_tail
+                    if payload.startswith("(") and payload.endswith(")"):
+                        inner_args = tuple(
+                            a.split(":", 1)[-1].strip()
+                            for a in _split_top_level_delimited(payload[1:-1], ",")
+                            if a.strip()
+                        )
+                        variants = ((tname, inner_args),)
+                    else:
+                        variants = ((tname, (payload,) if payload else ()),)
                     registry[tname] = _LocalTypeInfo(
                         kind="suberror",
                         name=tname,
@@ -1295,19 +1801,21 @@ def _parse_local_types_from_sources(sources: Iterable[str]) -> dict[str, _LocalT
                         continue
                     vname = vm.group(1)
                     vrest = vm.group(2).strip()
-                    if not vrest:
+                    if not vrest or vrest.startswith("="):
                         variants_list.append((vname, ()))
-                    elif vrest.startswith("(") and vrest.endswith(")"):
-                        raw_args = _split_top_level_delimited(vrest[1:-1], ",")
-                        arg_types: list[str] = []
-                        labeled = False
-                        for a in raw_args:
-                            if "~" in a and ":" in a:
-                                labeled = True
-                                break
-                            arg_types.append(a.split(":", 1)[-1].strip())
-                        if not labeled:
-                            variants_list.append((vname, tuple(arg_types)))
+                    elif vrest.startswith("("):
+                        close_vp = _find_matching_delim(vrest, 0, "(", ")")
+                        if close_vp != -1:
+                            raw_args = _split_top_level_delimited(vrest[1:close_vp], ",")
+                            arg_types: list[str] = []
+                            labeled = False
+                            for a in raw_args:
+                                if "~" in a and ":" in a:
+                                    labeled = True
+                                    break
+                                arg_types.append(a.split(":", 1)[-1].strip())
+                            if not labeled:
+                                variants_list.append((vname, tuple(arg_types)))
                 registry[tname] = _LocalTypeInfo(
                     kind=kind,
                     name=tname,
@@ -1319,25 +1827,46 @@ def _parse_local_types_from_sources(sources: Iterable[str]) -> dict[str, _LocalT
     return registry
 
 
+def _substitute_type_params(type_expr: str, subst: Mapping[str, str]) -> str:
+    if not subst or not type_expr:
+        return type_expr
+    pat = re.compile(r"\b(" + "|".join(re.escape(k) for k in subst) + r")\b")
+    return pat.sub(lambda m: subst[m.group(1)], type_expr)
+
+
 def default_constant_expr_for_type(
     return_type: str,
     *,
     variant: Literal["zero", "secondary"] = "zero",
     generic_params: Iterable[str] = (),
     local_types: Mapping[str, _LocalTypeInfo] | None = None,
+    self_type: str = "",
     _depth: int = 0,
 ) -> str | None:
     """Synthesize a compilable MoonBit 1.0 constant literal for `return_type`.
 
-    Supports both primary zero-values (`variant="zero"`) and distinct secondary values
-    (`variant="secondary"`, e.g. `true` vs `false` for `Bool` and `1` vs `0` for `Int`)
-    so no single constant return can pass two-sided RLVR probes.
+    Supports `Self` resolution via `self_type`, generic local type substitution, tuple structs,
+    `pub(all) struct`, `pub(open) enum`, type aliases, and both primary zero-values (`zero`)
+    and distinct secondary values (`secondary`).
     """
     if _depth > 6:
         return None
 
     gp_set = set(generic_params)
     t = _strip_outer_grouping_parens(return_type)
+
+    # Resolve `Self` using owner/receiver `self_type` (both bare `Self` and nested `Self?`, `Array[Self]`)
+    if self_type and re.search(r"\bSelf\b", t):
+        resolved_t = re.sub(r"\bSelf\b", lambda _m: self_type.strip(), t)
+        if resolved_t != t:
+            return default_constant_expr_for_type(
+                resolved_t,
+                variant=variant,
+                generic_params=gp_set,
+                local_types=local_types,
+                self_type="",
+                _depth=_depth + 1,
+            )
 
     if t in ("", "Unit", "()"):
         return "()" if variant == "zero" else None
@@ -1352,6 +1881,7 @@ def default_constant_expr_for_type(
             variant="zero",
             generic_params=gp_set,
             local_types=local_types,
+            self_type=self_type,
             _depth=_depth + 1,
         )
         return f"Some({inner_zero})" if inner_zero is not None else None
@@ -1368,6 +1898,7 @@ def default_constant_expr_for_type(
                         variant="zero",
                         generic_params=gp_set,
                         local_types=local_types,
+                        self_type=self_type,
                         _depth=_depth + 1,
                     )
                     if zv is None:
@@ -1383,6 +1914,7 @@ def default_constant_expr_for_type(
                     variant="secondary",
                     generic_params=gp_set,
                     local_types=local_types,
+                    self_type=self_type,
                     _depth=_depth + 1,
                 )
                 if sv is not None:
@@ -1394,6 +1926,7 @@ def default_constant_expr_for_type(
                         variant="zero",
                         generic_params=gp_set,
                         local_types=local_types,
+                        self_type=self_type,
                         _depth=_depth + 1,
                     )
                     if zv is None:
@@ -1428,7 +1961,8 @@ def default_constant_expr_for_type(
         "Char": ("'a'", "'b'"),
         "Byte": ("b'\\x00'", "b'\\x01'"),
         "Bytes": ('b""', 'b"a"'),
-        "Json": ("null", None),
+        "Json": ("Json::null()", "Json::boolean(true)"),
+        "@json.Json": ("Json::null()", "Json::boolean(true)"),
     }
     if t in primitives:
         z_expr, s_expr = primitives[t]
@@ -1449,6 +1983,7 @@ def default_constant_expr_for_type(
                 variant="zero",
                 generic_params=gp_set,
                 local_types=local_types,
+                self_type=self_type,
                 _depth=_depth + 1,
             )
             return f"Some({iz})" if iz is not None else None
@@ -1461,6 +1996,7 @@ def default_constant_expr_for_type(
                 variant="zero",
                 generic_params=gp_set,
                 local_types=local_types,
+                self_type=self_type,
                 _depth=_depth + 1,
             )
             return f"[{iz}]" if iz is not None else None
@@ -1473,6 +2009,7 @@ def default_constant_expr_for_type(
                 variant="zero",
                 generic_params=gp_set,
                 local_types=local_types,
+                self_type=self_type,
                 _depth=_depth + 1,
             )
             return f"[{iz}][:]" if iz is not None else None
@@ -1485,6 +2022,7 @@ def default_constant_expr_for_type(
                 variant="zero",
                 generic_params=gp_set,
                 local_types=local_types,
+                self_type=self_type,
                 _depth=_depth + 1,
             )
             vz = default_constant_expr_for_type(
@@ -1492,6 +2030,7 @@ def default_constant_expr_for_type(
                 variant="zero",
                 generic_params=gp_set,
                 local_types=local_types,
+                self_type=self_type,
                 _depth=_depth + 1,
             )
             return f"{{ {kz}: {vz} }}" if (kz is not None and vz is not None) else None
@@ -1502,6 +2041,7 @@ def default_constant_expr_for_type(
                 variant="zero",
                 generic_params=gp_set,
                 local_types=local_types,
+                self_type=self_type,
                 _depth=_depth + 1,
             )
             err_z = default_constant_expr_for_type(
@@ -1509,6 +2049,7 @@ def default_constant_expr_for_type(
                 variant="zero",
                 generic_params=gp_set,
                 local_types=local_types,
+                self_type=self_type,
                 _depth=_depth + 1,
             )
             if variant == "zero":
@@ -1522,6 +2063,7 @@ def default_constant_expr_for_type(
                 variant="secondary",
                 generic_params=gp_set,
                 local_types=local_types,
+                self_type=self_type,
                 _depth=_depth + 1,
             )
             if ok_s is not None:
@@ -1533,76 +2075,138 @@ def default_constant_expr_for_type(
         base = t
         type_args = []
 
-    # Package-local `struct` / `enum` / `type` lookup
+    # Package-local `struct` / `tuple_struct` / `enum` / `suberror` / `type` / `type_alias` lookup
     short_base = base.rsplit(".", 1)[-1]
-    if local_types and short_base in local_types and not type_args:
+    if local_types and short_base in local_types:
         tinfo = local_types[short_base]
-        if not tinfo.generic_params:
-            if tinfo.kind == "type" and tinfo.underlying_type:
-                inner_c = default_constant_expr_for_type(
-                    tinfo.underlying_type,
+        subst_map: dict[str, str] = {}
+        if tinfo.generic_params:
+            if type_args and len(type_args) == len(tinfo.generic_params):
+                subst_map = dict(zip(tinfo.generic_params, type_args))
+            elif not type_args:
+                # Uninstantiated generic local type without args: treat its params as opaque
+                gp_set = gp_set | set(tinfo.generic_params)
+            else:
+                return None
+
+        if tinfo.kind == "type_alias" and tinfo.underlying_type:
+            sub_u = _substitute_type_params(tinfo.underlying_type, subst_map)
+            return default_constant_expr_for_type(
+                sub_u,
+                variant=variant,
+                generic_params=gp_set,
+                local_types=local_types,
+                self_type=self_type,
+                _depth=_depth + 1,
+            )
+
+        if tinfo.kind == "type" and tinfo.underlying_type:
+            sub_u = _substitute_type_params(tinfo.underlying_type, subst_map)
+            inner_c = default_constant_expr_for_type(
+                sub_u,
+                variant=variant,
+                generic_params=gp_set,
+                local_types=local_types,
+                self_type=self_type,
+                _depth=_depth + 1,
+            )
+            return f"{short_base}({inner_c})" if inner_c is not None else None
+
+        if tinfo.kind == "tuple_struct":
+            if not tinfo.tuple_fields:
+                return f"{short_base}()" if variant == "zero" else None
+            t_vals: list[str] = []
+            any_sec = False
+            for raw_ft in tinfo.tuple_fields:
+                ft = _substitute_type_params(raw_ft, subst_map)
+                fv = default_constant_expr_for_type(
+                    ft,
                     variant=variant,
                     generic_params=gp_set,
                     local_types=local_types,
+                    self_type=self_type,
                     _depth=_depth + 1,
                 )
-                return f"{short_base}({inner_c})" if inner_c is not None else None
-
-            if tinfo.kind == "struct" and tinfo.fields:
-                field_Assigns: list[str] = []
-                any_sec = False
-                for fname, ftype in tinfo.fields:
+                if fv is not None and variant == "secondary":
+                    any_sec = True
+                elif fv is None and variant == "secondary":
                     fv = default_constant_expr_for_type(
-                        ftype,
-                        variant=variant,
+                        ft,
+                        variant="zero",
                         generic_params=gp_set,
                         local_types=local_types,
+                        self_type=self_type,
                         _depth=_depth + 1,
                     )
-                    if fv is not None and variant == "secondary":
-                        any_sec = True
-                    elif fv is None and variant == "secondary":
-                        fv = default_constant_expr_for_type(
-                            ftype,
+                if fv is None:
+                    return None
+                t_vals.append(fv)
+            if variant == "secondary" and not any_sec:
+                return None
+            return f"{short_base}({', '.join(t_vals)})"
+
+        if tinfo.kind == "struct":
+            if not tinfo.fields:
+                return f"{short_base}::{{  }}" if variant == "zero" else None
+            field_assigns: list[str] = []
+            any_sec = False
+            for fname, raw_ft in tinfo.fields:
+                ft = _substitute_type_params(raw_ft, subst_map)
+                fv = default_constant_expr_for_type(
+                    ft,
+                    variant=variant,
+                    generic_params=gp_set,
+                    local_types=local_types,
+                    self_type=self_type,
+                    _depth=_depth + 1,
+                )
+                if fv is not None and variant == "secondary":
+                    any_sec = True
+                elif fv is None and variant == "secondary":
+                    fv = default_constant_expr_for_type(
+                        ft,
+                        variant="zero",
+                        generic_params=gp_set,
+                        local_types=local_types,
+                        self_type=self_type,
+                        _depth=_depth + 1,
+                    )
+                if fv is None:
+                    return None
+                field_assigns.append(f"{fname}: {fv}")
+            if variant == "secondary" and not any_sec:
+                return None
+            return "{ " + ", ".join(field_assigns) + " }"
+
+        if tinfo.kind in ("enum", "suberror") and tinfo.variants:
+            built_variants: list[str] = []
+            for vname, vargs in tinfo.variants:
+                if not vargs:
+                    built_variants.append(vname)
+                else:
+                    arg_exprs: list[str] = []
+                    ok = True
+                    for raw_at in vargs:
+                        at = _substitute_type_params(raw_at, subst_map)
+                        ae = default_constant_expr_for_type(
+                            at,
                             variant="zero",
                             generic_params=gp_set,
                             local_types=local_types,
+                            self_type=self_type,
                             _depth=_depth + 1,
                         )
-                    if fv is None:
-                        return None
-                    field_Assigns.append(f"{fname}: {fv}")
-                if variant == "secondary" and not any_sec:
-                    return None
-                return "{ " + ", ".join(field_Assigns) + " }"
-
-            if tinfo.kind in ("enum", "suberror") and tinfo.variants:
-                built_variants: list[str] = []
-                for vname, vargs in tinfo.variants:
-                    if not vargs:
-                        built_variants.append(vname)
-                    else:
-                        arg_exprs: list[str] = []
-                        ok = True
-                        for at in vargs:
-                            ae = default_constant_expr_for_type(
-                                at,
-                                variant="zero",
-                                generic_params=gp_set,
-                                local_types=local_types,
-                                _depth=_depth + 1,
-                            )
-                            if ae is None:
-                                ok = False
-                                break
-                            arg_exprs.append(ae)
-                        if ok:
-                            built_variants.append(f"{vname}({', '.join(arg_exprs)})")
-                if built_variants:
-                    if variant == "zero":
-                        return built_variants[0]
-                    if len(built_variants) >= 2:
-                        return built_variants[1]
+                        if ae is None:
+                            ok = False
+                            break
+                        arg_exprs.append(ae)
+                    if ok:
+                        built_variants.append(f"{vname}({', '.join(arg_exprs)})")
+            if built_variants:
+                if variant == "zero":
+                    return built_variants[0]
+                if len(built_variants) >= 2:
+                    return built_variants[1]
 
     return None
 
@@ -1610,12 +2214,19 @@ def default_constant_expr_for_type(
 def _build_unreachable_raise_lines(
     error_type: str,
     local_types: Mapping[str, _LocalTypeInfo],
+    *,
+    params: Sequence[str] = (),
 ) -> list[str]:
     """Synthesize a warning-free unreachable `raise` guard for `pub fn ... raise <Err>` stubs."""
-    err_clean = error_type.strip().rsplit(".", 1)[-1]
+    err_raw = error_type.strip()
+    err_clean = err_raw.rsplit(".", 1)[-1]
     raise_exprs: list[str] = []
 
-    if err_clean and err_clean in local_types:
+    if err_clean == "JsonDecodeError":
+        path_expr = params[1] if len(params) >= 2 else "@json.JsonPath::Root"
+        ctor = err_raw if "." in err_raw else "@json.JsonDecodeError"
+        raise_exprs.append(f'raise {ctor}(({path_expr}, "probe"))')
+    elif err_clean and err_clean in local_types:
         tinfo = local_types[err_clean]
         for vname, vargs in tinfo.variants:
             if not vargs:
@@ -1654,7 +2265,7 @@ def _build_unreachable_raise_lines(
 
 
 def _scan_symbols_fallback(source: str) -> list[dict[str, Any]]:
-    """Pure-Python MoonBit 1.0 top-level `fn` and `test` byte-span scanner for `moon`-free unit tests."""
+    """Pure-Python MoonBit 1.0 top-level `fn`, `impl`, and `test` byte-span scanner for `moon`-free tests."""
     norm = _normalize_lf(source)
     # Build codepoint -> UTF-8 byte offset table
     cp_to_u8 = [0]
@@ -1667,6 +2278,9 @@ def _scan_symbols_fallback(source: str) -> list[dict[str, Any]]:
     fn_pat = re.compile(
         r"(?m)^([ \t]*)(pub(?:\([^)]*\))?[ \t]+)?(async[ \t]+)?fn\b"
     )
+    impl_pat = re.compile(
+        r"(?m)^([ \t]*)(pub(?:\([^)]*\))?[ \t]+)?impl\b"
+    )
     test_pat = re.compile(
         r'(?m)^([ \t]*)(?:async[ \t]+)?test(?:[ \t]+"((?:\\.|[^"\\\n])*)")?(?:[ \t]*\([^)\n]*\))?[ \t]*\{'
     )
@@ -1675,8 +2289,9 @@ def _scan_symbols_fallback(source: str) -> list[dict[str, Any]]:
     n = len(norm)
     while pos < n:
         mf = fn_pat.search(norm, pos)
+        mi = impl_pat.search(norm, pos)
         mt = test_pat.search(norm, pos)
-        candidates = [m for m in (mf, mt) if m is not None]
+        candidates = [m for m in (mf, mi, mt) if m is not None]
         if not candidates:
             break
         m = min(candidates, key=lambda x: x.start())
@@ -1705,13 +2320,16 @@ def _scan_symbols_fallback(source: str) -> list[dict[str, Any]]:
                     "decl_end_byte": de,
                     "body_start_byte": bs,
                     "body_end_byte": be,
+                    "owner_type": "",
+                    "trait_name": "",
+                    "self_type": "",
+                    "method_name": "",
                 }
             )
             pos = close_b + 1
             continue
 
-        # Top-level function match (`mf`)
-        # Ensure we are not inside a nested block by checking column == 0 on `fn`
+        # Top-level function (`mf`) or trait impl (`mi`) match: require column == 0
         if m.group(1):
             pos = m.end()
             continue
@@ -1763,11 +2381,40 @@ def _scan_symbols_fallback(source: str) -> list[dict[str, Any]]:
                 break
         doc_lines.reverse()
 
-        spec = parse_pub_fn_signature(sig_text)
         is_pub = bool(m.group(2))
+        if m is mi:
+            try:
+                spec = parse_pub_impl_signature(sig_text)
+            except ValueError:
+                pos = close_brace + 1
+                continue
+            symbols.append(
+                {
+                    "kind": "trait_impl",
+                    "name": spec.name,
+                    "is_pub": is_pub,
+                    "is_async": False,
+                    "has_raise": spec.has_raise,
+                    "is_deprecated": False,
+                    "signature": sig_text,
+                    "docstring": "\n".join(doc_lines).strip(),
+                    "decl_start_byte": cp_to_u8[m.start()],
+                    "decl_end_byte": cp_to_u8[close_brace + 1],
+                    "body_start_byte": cp_to_u8[open_brace + 1],
+                    "body_end_byte": cp_to_u8[close_brace],
+                    "owner_type": spec.owner_type,
+                    "trait_name": spec.trait_name,
+                    "self_type": spec.owner_type,
+                    "method_name": spec.method_name,
+                }
+            )
+            pos = close_brace + 1
+            continue
+
+        spec = parse_pub_fn_signature(sig_text)
         symbols.append(
             {
-                "kind": "method" if "::" in spec.name else "fn",
+                "kind": spec.kind,
                 "name": spec.name,
                 "is_pub": is_pub,
                 "is_async": bool(m.group(3)),
@@ -1779,6 +2426,10 @@ def _scan_symbols_fallback(source: str) -> list[dict[str, Any]]:
                 "decl_end_byte": cp_to_u8[close_brace + 1],
                 "body_start_byte": cp_to_u8[open_brace + 1],
                 "body_end_byte": cp_to_u8[close_brace],
+                "owner_type": spec.owner_type,
+                "trait_name": "",
+                "self_type": spec.owner_type,
+                "method_name": spec.method_name if spec.kind == "method" else "",
             }
         )
         pos = close_brace + 1
@@ -1950,21 +2601,24 @@ def _find_top_level_private_let_spans(
     return spans
 
 
-def _split_file_for_single_pub_fn(
+def _split_file_for_target_fns(
     ref_src: str,
-    target_fn_name: str,
+    target_fn_names: Sequence[str],
     *,
     bridge: MbtCoreBridge | None = None,
     filename: str = DEFAULT_TARGET_FILE,
 ) -> tuple[str, str] | None:
-    """Split a multi-`pub fn` file into `(target_ref_src, sibling_scaffold_src)`.
+    """Split a multi-symbol file into `(target_ref_src, sibling_scaffold_src)`.
 
-    Moves sibling `pub fn`s, type declarations, and private helpers reachable from siblings into
-    `sibling_scaffold_src` (for `scaffold_files`), while moving `target_fn_name` and any private
-    helpers/lets exclusively used by `target_fn_name` into `target_ref_src` (for `impl.mbt`).
-    This prevents `moon check --deny-warn` from reporting `Unused function` on scaffold helpers
-    when a model writes an equivalent solution that does not call original private helpers.
+    Supports isolating either a single target (`len(target_fn_names) == 1`) or a cohesive group
+    (`2..5` related `pub fn` / `method` / `trait_impl` targets). Moves sibling `pub` symbols,
+    type declarations, non-`pub` `trait_impl` blocks, and private helpers reachable from siblings
+    into `sibling_scaffold_src`, while moving the target symbol(s) and any exclusively-used
+    private helpers/lets into `target_ref_src`.
     """
+    target_set = {str(n).strip() for n in target_fn_names if str(n).strip()}
+    if not target_set:
+        return None
     norm = _normalize_lf(ref_src)
     ana = _analyze_mbt_source(filename, norm, bridge=bridge)
     if ana.get("has_parse_error"):
@@ -1976,7 +2630,7 @@ def _split_file_for_single_pub_fn(
             s
             for s in ana.get("symbols", [])
             if isinstance(s, Mapping)
-            and s.get("kind") in ("fn", "method")
+            and s.get("kind") in _HOLLOWABLE_SYMBOL_KINDS
             and int(s.get("decl_start_byte", -1)) >= 0
             and int(s.get("decl_end_byte", -1)) > int(s.get("decl_start_byte", -1))
         ],
@@ -1993,25 +2647,33 @@ def _split_file_for_single_pub_fn(
         sym_spans.append((sym, sc, ec))
         prev_end = ec
 
-    target_entry: tuple[Mapping[str, Any], int, int] | None = None
+    target_entries: list[tuple[Mapping[str, Any], int, int]] = []
     priv_fn_entries: list[tuple[str, int, int, str]] = []
     fn_byte_ranges: list[tuple[int, int]] = []
+    matched_names: set[str] = set()
     for sym, sc, ec in sym_spans:
         fn_byte_ranges.append((sc, ec))
         sname = str(sym.get("name") or "")
+        skind = str(sym.get("kind") or "")
         if sym.get("is_pub", False):
-            if sname == target_fn_name and int(sym.get("body_start_byte", -1)) >= 0:
-                target_entry = (sym, sc, ec)
+            if sname in target_set and int(sym.get("body_start_byte", -1)) >= 0:
+                target_entries.append((sym, sc, ec))
+                matched_names.add(sname)
         else:
-            short_n = sname.split("::", 1)[-1]
+            # Hard invariant: non-`pub` `trait_impl` blocks are NEVER treated as removable private
+            # helpers; they remain intact in `sibling_scaffold_src`.
+            if skind == "trait_impl":
+                continue
+            short_n = sname.rsplit("::", 1)[-1]
             if short_n:
                 priv_fn_entries.append((short_n, sc, ec, src_bytes[sc:ec].decode("utf-8")))
 
-    if target_entry is None:
+    if not target_entries or len(matched_names) != len(target_set):
         return None
 
-    _t_sym, t_sc, t_ec = target_entry
-    target_raw = src_bytes[t_sc:t_ec].decode("utf-8")
+    target_entries.sort(key=lambda x: x[1])
+    target_raw_parts = [src_bytes[t_sc:t_ec].decode("utf-8") for _sym, t_sc, t_ec in target_entries]
+    target_raw_joined = "\n\n".join(p.strip() for p in target_raw_parts if p.strip())
 
     priv_let_spans = _find_top_level_private_let_spans(norm, excluded_byte_ranges=fn_byte_ranges)
     priv_items: list[tuple[str, int, int, str]] = list(priv_fn_entries)
@@ -2019,8 +2681,10 @@ def _split_file_for_single_pub_fn(
         priv_items.append((lname, lsc, lec, src_bytes[lsc:lec].decode("utf-8")))
     priv_items.sort(key=lambda x: x[1])
 
-    # Build sibling-only base (types + sibling pub fns, excluding target_fn and all private helpers)
-    base_cuts: list[tuple[int, int]] = [(t_sc, t_ec)] + [(sc, ec) for _, sc, ec, _ in priv_items]
+    # Build sibling-only base (types + sibling pub symbols + non-pub impls, excluding targets & privates)
+    base_cuts: list[tuple[int, int]] = [(t_sc, t_ec) for _s, t_sc, t_ec in target_entries] + [
+        (sc, ec) for _, sc, ec, _ in priv_items
+    ]
     sib_base = bytearray(src_bytes)
     for sc, ec in sorted(base_cuts, key=lambda x: x[0], reverse=True):
         sib_base[sc:ec] = b""
@@ -2039,8 +2703,8 @@ def _split_file_for_single_pub_fn(
                 sib_scan_text += "\n" + _strip_comments_and_strings_keep_layout(ptext)
                 changed = True
 
-    # Fixed-point reachability from target_fn among remaining private items
-    tgt_scan_text = _strip_comments_and_strings_keep_layout(target_raw)
+    # Fixed-point reachability from target symbols among remaining private items
+    tgt_scan_text = _strip_comments_and_strings_keep_layout(target_raw_joined)
     moved_to_target: set[int] = set()
     changed = True
     while changed:
@@ -2053,8 +2717,8 @@ def _split_file_for_single_pub_fn(
                 tgt_scan_text += "\n" + _strip_comments_and_strings_keep_layout(ptext)
                 changed = True
 
-    # Cut target_fn + every private helper NOT needed by sibling code out of sibling_scaffold_src
-    sib_cuts: list[tuple[int, int]] = [(t_sc, t_ec)]
+    # Cut targets + every private helper NOT needed by sibling code out of sibling_scaffold_src
+    sib_cuts: list[tuple[int, int]] = [(t_sc, t_ec) for _s, t_sc, t_ec in target_entries]
     for idx_p, (_pname, psc, pec, _ptext) in enumerate(priv_items):
         if idx_p not in kept_in_sibling:
             sib_cuts.append((psc, pec))
@@ -2066,18 +2730,40 @@ def _split_file_for_single_pub_fn(
     if sibling_scaffold_src:
         sibling_scaffold_src += "\n"
 
-    # Assemble target_ref_src with exclusive private helpers + target_fn in original order
-    target_parts: list[str] = []
+    # Assemble target_ref_src preserving original source order of exclusive helpers + targets
+    ordered_chunks: list[tuple[int, str]] = []
     for idx_p in sorted(moved_to_target):
         p_txt = priv_items[idx_p][3].strip()
         if p_txt:
-            target_parts.append(p_txt)
-    target_parts.append(target_raw.strip())
-    target_ref_src = "\n\n".join(target_parts).strip() + "\n"
+            ordered_chunks.append((priv_items[idx_p][1], p_txt))
+    for _sym, t_sc, t_ec in target_entries:
+        t_txt = src_bytes[t_sc:t_ec].decode("utf-8").strip()
+        if t_txt:
+            ordered_chunks.append((t_sc, t_txt))
+    ordered_chunks.sort(key=lambda x: x[0])
+    target_ref_src = "\n\n".join(txt for _pos, txt in ordered_chunks).strip() + "\n"
 
-    if not target_ref_src.strip() or not sibling_scaffold_src.strip():
+    if not target_ref_src.strip():
+        return None
+    if len(target_set) == 1 and not sibling_scaffold_src.strip():
         return None
     return target_ref_src, sibling_scaffold_src
+
+
+def _split_file_for_single_pub_fn(
+    ref_src: str,
+    target_fn_name: str,
+    *,
+    bridge: MbtCoreBridge | None = None,
+    filename: str = DEFAULT_TARGET_FILE,
+) -> tuple[str, str] | None:
+    """Split a multi-`pub fn`/`method`/`trait_impl` file into `(target_ref_src, sibling_scaffold_src)`."""
+    return _split_file_for_target_fns(
+        ref_src,
+        [target_fn_name],
+        bridge=bridge,
+        filename=filename,
+    )
 
 
 def _rewrite_pub_fn_bodies(
@@ -2088,47 +2774,63 @@ def _rewrite_pub_fn_bodies(
     filename: str = DEFAULT_TARGET_FILE,
     strip_private_lets: bool = True,
     target_fn_name: str | None = None,
+    target_fn_names: Sequence[str] | None = None,
+    local_traits: Mapping[tuple[str, str], tuple[str, bool, str]] | None = None,
 ) -> tuple[str, list[PubFnSpec]] | None:
-    """Replace `pub fn` bodies via `body_builder(PubFnSpec) -> str | None` and strip private helpers.
+    """Replace `pub fn` / `method` / `pub impl` bodies via `body_builder(PubFnSpec) -> str | None`.
 
-    When `target_fn_name` is `None`, rewrites every `pub fn` in `reference_solution` and strips
-    all private helpers/lets. When `target_fn_name` is set, rewrites ONLY that matching `pub fn`,
-    preserves sibling `pub fn`s, and retains private helpers/lets still referenced by siblings.
+    When `target_fn_name` and `target_fn_names` are both `None`, rewrites every public hollowable
+    symbol in `reference_solution` and strips private `fn`/`let` helpers (never stripping non-`pub`
+    `trait_impl` blocks). When targeted, rewrites ONLY matching symbol(s) and retains private
+    helpers/lets still referenced by kept sibling symbols or non-`pub` `trait_impl` blocks.
     """
     norm = _normalize_lf(reference_solution)
     ana = _analyze_mbt_source(filename, norm, bridge=bridge)
     if ana.get("has_parse_error"):
         return None
 
+    target_set: set[str] | None = None
+    if target_fn_names is not None:
+        cleaned_ts = {str(n).strip() for n in target_fn_names if str(n).strip()}
+        if cleaned_ts:
+            target_set = cleaned_ts
+    elif target_fn_name is not None:
+        target_set = {target_fn_name}
+
     src_bytes = norm.encode("utf-8")
     fn_syms = [
         s
         for s in ana.get("symbols", [])
-        if isinstance(s, Mapping) and s.get("kind") in ("fn", "method")
+        if isinstance(s, Mapping) and s.get("kind") in _HOLLOWABLE_SYMBOL_KINDS
     ]
 
     kept_sibling_text_parts: list[str] = []
-    if target_fn_name is not None:
-        for sym in fn_syms:
-            if sym.get("is_pub", False):
-                sname = str(sym.get("name") or "")
-                ds = int(sym["decl_start_byte"])
-                de = int(sym["decl_end_byte"])
-                if sname != target_fn_name and 0 <= ds < de <= len(src_bytes):
-                    kept_sibling_text_parts.append(
-                        _strip_comments_and_strings_keep_layout(src_bytes[ds:de].decode("utf-8"))
-                    )
+    for sym in fn_syms:
+        skind = str(sym.get("kind") or "")
+        is_pub = bool(sym.get("is_pub", False))
+        sname = str(sym.get("name") or "")
+        ds = int(sym["decl_start_byte"])
+        de = int(sym["decl_end_byte"])
+        if not (0 <= ds < de <= len(src_bytes)):
+            continue
+        # Non-`pub` `trait_impl` is ALWAYS kept intact, and sibling `pub` symbols are kept in targeted mode.
+        if (not is_pub and skind == "trait_impl") or (
+            target_set is not None and is_pub and sname not in target_set
+        ):
+            kept_sibling_text_parts.append(
+                _strip_comments_and_strings_keep_layout(src_bytes[ds:de].decode("utf-8"))
+            )
 
     kept_priv_fn_indices: set[int] = set()
     kept_sibling_scan = "\n".join(kept_sibling_text_parts)
-    if target_fn_name is not None and kept_sibling_scan:
+    if kept_sibling_scan:
         changed = True
         while changed:
             changed = False
             for idx_s, sym in enumerate(fn_syms):
-                if sym.get("is_pub", False) or idx_s in kept_priv_fn_indices:
+                if sym.get("is_pub", False) or sym.get("kind") == "trait_impl" or idx_s in kept_priv_fn_indices:
                     continue
-                sname = str(sym.get("name") or "").split("::", 1)[-1]
+                sname = str(sym.get("name") or "").rsplit("::", 1)[-1]
                 ds = int(sym["decl_start_byte"])
                 de = int(sym["decl_end_byte"])
                 if sname and 0 <= ds < de <= len(src_bytes) and re.search(rf"\b{re.escape(sname)}\b", kept_sibling_scan):
@@ -2150,9 +2852,11 @@ def _rewrite_pub_fn_bodies(
         if ds < 0 or de <= ds:
             continue
         fn_byte_ranges.append((ds, de))
+        skind = str(sym.get("kind") or "fn")
 
         if not sym.get("is_pub", False):
-            if idx_s in kept_priv_fn_indices:
+            # Hard invariant: never delete non-`pub` `trait_impl` blocks
+            if skind == "trait_impl" or idx_s in kept_priv_fn_indices:
                 continue
             # Strip private helper functions so neither prompt nor constant stubs retain them
             start_cut = _expand_private_decl_start_with_comments(src_bytes, ds)
@@ -2161,23 +2865,39 @@ def _rewrite_pub_fn_bodies(
             continue
 
         sname = str(sym.get("name") or "")
-        if target_fn_name is not None and sname != target_fn_name:
-            # Leave sibling `pub fn` intact in single-function rewrite mode
+        if target_set is not None and sname not in target_set:
+            # Leave sibling `pub` symbol intact in targeted rewrite mode
             continue
 
         if bs < 0:
             # `extern` declaration stub without MoonBit body
             return None
 
-        spec = parse_pub_fn_signature(
-            str(sym["signature"]),
-            name_hint=sname,
-            docstring=str(sym.get("docstring") or ""),
-            decl_start_byte=ds,
-            decl_end_byte=de,
-            body_start_byte=bs,
-            body_end_byte=be,
-        )
+        if skind == "trait_impl":
+            spec = parse_pub_impl_signature(
+                str(sym["signature"]),
+                name_hint=sname,
+                docstring=str(sym.get("docstring") or ""),
+                decl_start_byte=ds,
+                decl_end_byte=de,
+                body_start_byte=bs,
+                body_end_byte=be,
+                trait_name_hint=str(sym.get("trait_name") or ""),
+                self_type_hint=str(sym.get("self_type") or sym.get("owner_type") or ""),
+                method_name_hint=str(sym.get("method_name") or ""),
+                local_traits=local_traits,
+            )
+        else:
+            spec = parse_pub_fn_signature(
+                str(sym["signature"]),
+                name_hint=sname,
+                docstring=str(sym.get("docstring") or ""),
+                decl_start_byte=ds,
+                decl_end_byte=de,
+                body_start_byte=bs,
+                body_end_byte=be,
+                owner_type_hint=str(sym.get("owner_type") or ""),
+            )
         new_body = body_builder(spec)
         if new_body is None:
             return None
@@ -2194,7 +2914,7 @@ def _rewrite_pub_fn_bodies(
             excluded_byte_ranges=fn_byte_ranges,
         )
         kept_let_indices: set[int] = set()
-        if target_fn_name is not None and kept_sibling_scan:
+        if kept_sibling_scan:
             sib_let_scan = kept_sibling_scan
             changed = True
             while changed:
@@ -2243,8 +2963,12 @@ def synthesize_hollowed_stub(
     bridge: MbtCoreBridge | None = None,
     filename: str = DEFAULT_TARGET_FILE,
     target_fn_name: str | None = None,
+    target_fn_names: Sequence[str] | None = None,
+    scaffold_files: Mapping[str, str] | None = None,
 ) -> tuple[str, tuple[PubFnSpec, ...]]:
     """Build the prompt-facing hollowed target stub (preserving `pub` types, docstrings, and signatures)."""
+    extra_sources = [v for k, v in (scaffold_files or {}).items() if k.endswith(".mbt")]
+    local_traits = _parse_local_traits_from_sources([reference_solution, *extra_sources])
     res = _rewrite_pub_fn_bodies(
         reference_solution,
         lambda _spec: "  // TODO: implement",
@@ -2252,9 +2976,11 @@ def synthesize_hollowed_stub(
         filename=filename,
         strip_private_lets=True,
         target_fn_name=target_fn_name,
+        target_fn_names=target_fn_names,
+        local_traits=local_traits,
     )
     if res is None:
-        raise ValueError(f"Could not extract any clean `pub fn` from {filename!r}")
+        raise ValueError(f"Could not extract any clean `pub fn` / `pub impl` from {filename!r}")
     stub, specs = res
     return stub, tuple(specs)
 
@@ -2265,8 +2991,13 @@ def synthesize_abort_stub(
     bridge: MbtCoreBridge | None = None,
     filename: str = DEFAULT_TARGET_FILE,
     target_fn_name: str | None = None,
+    target_fn_names: Sequence[str] | None = None,
+    scaffold_files: Mapping[str, str] | None = None,
 ) -> str:
-    """Synthesize Negative Probe N1 (`abort_stub`) replacing `pub fn` bodies with `abort("todo")`."""
+    """Synthesize Negative Probe N1 (`abort_stub`) replacing target bodies with `abort("todo")`."""
+    extra_sources = [v for k, v in (scaffold_files or {}).items() if k.endswith(".mbt")]
+    local_traits = _parse_local_traits_from_sources([reference_solution, *extra_sources])
+
     def _build_abort(spec: PubFnSpec) -> str:
         lines = [f"  ignore({p})" for p in spec.params]
         lines.append('  abort("todo")')
@@ -2279,6 +3010,8 @@ def synthesize_abort_stub(
         filename=filename,
         strip_private_lets=True,
         target_fn_name=target_fn_name,
+        target_fn_names=target_fn_names,
+        local_traits=local_traits,
     )
     if res is None:
         raise ValueError(f"Could not synthesize abort stub for {filename!r}")
@@ -2293,6 +3026,7 @@ def synthesize_constant_stub(
     scaffold_files: Mapping[str, str] | None = None,
     filename: str = DEFAULT_TARGET_FILE,
     target_fn_name: str | None = None,
+    target_fn_names: Sequence[str] | None = None,
 ) -> str | None:
     """Synthesize compilable Negative Probe N2 (`variant="zero"`) or N3 (`variant="secondary"`).
 
@@ -2300,7 +3034,9 @@ def synthesize_constant_stub(
     so the stub compiles cleanly under `moon check --deny-warn` and exercises the test assertions.
     """
     extra_sources = [v for k, v in (scaffold_files or {}).items() if k.endswith(".mbt")]
-    local_types = _parse_local_types_from_sources([reference_solution, *extra_sources])
+    all_sources = [reference_solution, *extra_sources]
+    local_types = _parse_local_types_from_sources(all_sources)
+    local_traits = _parse_local_traits_from_sources(all_sources)
     any_secondary_diff = False
 
     def _build_const(spec: PubFnSpec) -> str | None:
@@ -2310,6 +3046,7 @@ def synthesize_constant_stub(
             variant="zero",
             generic_params=spec.generic_params,
             local_types=local_types,
+            self_type=spec.owner_type,
         )
         if variant == "zero":
             chosen = z_expr
@@ -2319,6 +3056,7 @@ def synthesize_constant_stub(
                 variant="secondary",
                 generic_params=spec.generic_params,
                 local_types=local_types,
+                self_type=spec.owner_type,
             )
             if s_expr is not None and s_expr != z_expr:
                 any_secondary_diff = True
@@ -2331,7 +3069,13 @@ def synthesize_constant_stub(
 
         lines = [f"  ignore({p})" for p in spec.params]
         if spec.has_raise:
-            lines.extend(_build_unreachable_raise_lines(spec.error_type, local_types))
+            lines.extend(
+                _build_unreachable_raise_lines(
+                    spec.error_type,
+                    local_types,
+                    params=spec.params,
+                )
+            )
         lines.append(f"  {chosen}")
         return "\n".join(lines)
 
@@ -2342,6 +3086,8 @@ def synthesize_constant_stub(
         filename=filename,
         strip_private_lets=True,
         target_fn_name=target_fn_name,
+        target_fn_names=target_fn_names,
+        local_traits=local_traits,
     )
     if res is None:
         return None
@@ -2956,22 +3702,33 @@ def _summarize_mbt_file_interface(
                 line = line[: eq_idx + 1].rstrip() + " ..."
         parts.append(line)
 
-    # 3. Public `fn` / method signatures ONLY (bodies elided)
+    # 3. Public `fn` / `method` / `trait_impl` signatures ONLY (bodies elided)
     for sym in ana.get("symbols", []):
         if not isinstance(sym, Mapping):
             continue
-        if sym.get("kind") not in ("fn", "method") or not sym.get("is_pub"):
+        if sym.get("kind") not in _HOLLOWABLE_SYMBOL_KINDS or not sym.get("is_pub"):
             continue
         sname = str(sym.get("name") or "")
-        short_n = sname.split("::", 1)[-1]
-        owner_n = sname.split("::", 1)[0] if "::" in sname else ""
+        short_n = str(sym.get("method_name") or "").strip() or sname.rsplit("::", 1)[-1]
+        owner_raw = str(sym.get("self_type") or sym.get("owner_type") or "").strip()
+        if not owner_raw and "::" in sname:
+            owner_raw = sname.split("::", 1)[0]
+        owner_n = owner_raw.split("[", 1)[0].rsplit(".", 1)[-1].strip()
+        trait_n = str(sym.get("trait_name") or "").split("[", 1)[0].rsplit(".", 1)[-1].strip()
         if sname:
             declared_names.add(sname)
             declared_names.add(short_n)
             if owner_n:
                 declared_names.add(owner_n)
+            if trait_n:
+                declared_names.add(trait_n)
         if only_referenced_fns and referenced_idents is not None:
-            if short_n not in referenced_idents and sname not in referenced_idents and owner_n not in referenced_idents:
+            if (
+                short_n not in referenced_idents
+                and sname not in referenced_idents
+                and owner_n not in referenced_idents
+                and trait_n not in referenced_idents
+            ):
                 continue
         sig = str(sym.get("signature") or "").strip()
         if not sig:
@@ -3032,7 +3789,7 @@ def _assert_no_rlvr_prompt_leakage(
         ref_bytes = norm_ref.encode("utf-8")
         ana = _analyze_mbt_source(DEFAULT_TARGET_FILE, norm_ref, bridge=bridge)
         for sym in ana.get("symbols", []):
-            if not isinstance(sym, Mapping) or sym.get("kind") not in ("fn", "method") or not sym.get("is_pub"):
+            if not isinstance(sym, Mapping) or sym.get("kind") not in _HOLLOWABLE_SYMBOL_KINDS or not sym.get("is_pub"):
                 continue
             bs = int(sym.get("body_start_byte", -1))
             be = int(sym.get("body_end_byte", -1))
@@ -3381,6 +4138,194 @@ def _slice_single_block_for_target_fn(
     return block
 
 
+def _select_cohesive_multi_fn_groups(
+    pub_fn_syms: Sequence[Mapping[str, Any]],
+    qualified_test_blocks: Sequence[tuple[str, str]],
+    *,
+    min_group_size: int = 2,
+    max_group_size: int = 5,
+    max_group_bytes: int = MAX_RLVR_REFERENCE_CHARS,
+) -> list[list[Mapping[str, Any]]]:
+    """Build deterministic cohesive `2..5`-symbol fallback groups from a single file.
+
+    Groups symbols sharing the same `owner_type` / `self_type` first (e.g. `Stack::new` +
+    `Stack::push` + `Stack::pop`), then remaining standalone `pub fn`s, prioritizing symbols
+    actually referenced by `qualified_test_blocks` and fitting within `max_group_bytes`.
+    """
+    if len(pub_fn_syms) < min_group_size:
+        return []
+    all_test_scrub = "\n".join(
+        _strip_comments_and_strings_keep_layout(decl) for decl, _body in qualified_test_blocks
+    )
+
+    def _sym_short_ident(sym: Mapping[str, Any]) -> str:
+        m = str(sym.get("method_name") or "").strip()
+        if m:
+            return m
+        return str(sym.get("name") or "").rsplit("::", 1)[-1].strip()
+
+    def _sym_owner_key(sym: Mapping[str, Any]) -> str:
+        raw = str(sym.get("self_type") or sym.get("owner_type") or "").strip()
+        if not raw:
+            sname = str(sym.get("name") or "")
+            if "::" in sname:
+                raw = sname.split("::", 1)[0]
+        return raw.split("[", 1)[0].rsplit(".", 1)[-1].strip()
+
+    def _sym_bytes(sym: Mapping[str, Any]) -> int:
+        ds = int(sym.get("decl_start_byte", 0))
+        de = int(sym.get("decl_end_byte", 0))
+        return max(0, de - ds) + 16
+
+    def _is_test_referenced(sym: Mapping[str, Any]) -> bool:
+        skind = str(sym.get("kind") or "fn")
+        short_id = _sym_short_ident(sym)
+        if skind == "trait_impl" or short_id in _IMPLICIT_OPERATOR_OR_TRAIT_METHODS:
+            owner = _sym_owner_key(sym)
+            return bool(owner and re.search(rf"\b{re.escape(owner)}\b", all_test_scrub))
+        return bool(short_id and re.search(rf"\b{re.escape(short_id)}\b", all_test_scrub))
+
+    # Partition by owner type (preserving deterministic first-appearance order)
+    buckets: dict[str, list[Mapping[str, Any]]] = {}
+    bucket_order: list[str] = []
+    for sym in pub_fn_syms:
+        if sym.get("kind") == "trait_impl":
+            # Keep cohesive multi-fn fallback focused on `fn` and `method` APIs
+            continue
+        okey = _sym_owner_key(sym) or "__top__"
+        if okey not in buckets:
+            buckets[okey] = []
+            bucket_order.append(okey)
+        buckets[okey].append(sym)
+
+    groups: list[list[Mapping[str, Any]]] = []
+    seen_group_keys: set[tuple[str, ...]] = set()
+
+    def _pack_bucket(syms_in_bucket: list[Mapping[str, Any]]) -> None:
+        if len(syms_in_bucket) < min_group_size:
+            return
+        # Only include symbols actually exercised by package tests so dead untested functions
+        # can never piggyback inside a cohesive multi-fn fallback task.
+        referenced = [s for s in syms_in_bucket if _is_test_referenced(s)]
+        if len(referenced) < min_group_size:
+            return
+        chosen: list[Mapping[str, Any]] = []
+        used_b = 0
+        for s in referenced:
+            sb = _sym_bytes(s)
+            if chosen and used_b + sb > max_group_bytes:
+                continue
+            if not chosen and sb > max_group_bytes:
+                continue
+            chosen.append(s)
+            used_b += sb
+            if len(chosen) >= max_group_size:
+                break
+        if len(chosen) >= min_group_size:
+            gkey = tuple(str(s.get("name") or "") for s in chosen)
+            if gkey not in seen_group_keys:
+                seen_group_keys.add(gkey)
+                groups.append(chosen)
+
+    for okey in bucket_order:
+        _pack_bucket(buckets[okey])
+
+    # Cross-owner fallback if individual owner buckets were each size 1 (e.g. `new_foo` + `Foo::step`)
+    if not groups:
+        non_impl = [s for s in pub_fn_syms if s.get("kind") != "trait_impl"]
+        _pack_bucket(non_impl)
+
+    return groups
+
+
+_TRAIT_USAGE_HINT_PATTERNS: dict[str, re.Pattern[str]] = {
+    "Eq": re.compile(r"(?:==|!=|\bequal\b)"),
+    "Compare": re.compile(r"(?:<=|>=|<|>|\bcompare\b|\bsort\b)"),
+    "Add": re.compile(r"(?:\+|\badd\b|\bop_add\b)"),
+    "Sub": re.compile(r"(?:(?<!-)-(?!>)|\bsub\b|\bop_sub\b)"),
+    "Mul": re.compile(r"(?:\*|\bmul\b|\bop_mul\b)"),
+    "Div": re.compile(r"(?:/|\bdiv\b|\bop_div\b)"),
+    "Mod": re.compile(r"(?:%|\bmod\b|\bop_mod\b)"),
+    "Neg": re.compile(r"(?:(?<!-)-(?!>)|\bneg\b|\bop_neg\b)"),
+    "Show": re.compile(r"(?:\binspect\b|\bto_string\b|\bShow\b|\boutput\b|\\\{)"),
+    "ToJson": re.compile(r"(?:\bto_json\b|\bjson_inspect\b|\bToJson\b)"),
+    "FromJson": re.compile(r"(?:\bfrom_json\b|\bFromJson\b)"),
+    "Default": re.compile(r"(?:\bdefault\b|\bDefault\b)"),
+    "Hash": re.compile(r"(?:\bhash\b|\bhash_combine\b|\bHash\b|\bMap\b|\bHashSet\b|\bHashMap\b)"),
+}
+
+
+def _narrow_blocks_for_trait_impl(
+    blocks: Sequence[tuple[str, str]],
+    pub_specs: Sequence[PubFnSpec],
+) -> list[tuple[str, str]]:
+    """Preferentially narrow test blocks for `trait_impl` to blocks exercising that trait's operator/API.
+
+    NEVER rejects a `trait_impl`: if fewer than 2 blocks match the operator hint, returns `blocks`
+    unmodified so runtime two-sided `abort_stub` (`n1_pub_exec` + `n1_hid_exec`) remains authoritative.
+    """
+    hints: list[re.Pattern[str]] = []
+    for sp in pub_specs:
+        if sp.kind != "trait_impl":
+            continue
+        short_tr = sp.trait_name.rsplit(".", 1)[-1].split("[", 1)[0].strip()
+        pat = _TRAIT_USAGE_HINT_PATTERNS.get(short_tr)
+        if pat is not None:
+            hints.append(pat)
+        elif sp.method_name:
+            hints.append(re.compile(rf"\b{re.escape(sp.method_name)}\b"))
+    if not hints:
+        return list(blocks)
+    narrowed = [
+        (decl, body)
+        for decl, body in blocks
+        if any(
+            # For Show `\\{` string interpolation, inspect raw decl; otherwise scrubbed code
+            p.search(decl if p is _TRAIT_USAGE_HINT_PATTERNS["Show"] else _strip_comments_and_strings_keep_layout(decl))
+            for p in hints
+        )
+    ]
+    return narrowed if len(narrowed) >= 2 else list(blocks)
+
+
+def _compute_target_test_match_idents(pub_specs: Sequence[PubFnSpec]) -> tuple[set[str], set[str], bool]:
+    """Compute `(explicit_idents, owner_idents, requires_runtime_only)` for test matching.
+
+    - Plain `fn`: matches `\\b<name>\\b` (explicit).
+    - `Type::method`: matches ONLY `\\b<method>\\b` (NEVER bare `Type`!), unless `<method>` is
+      an implicit operator/trait method (in which case falls back to owner-type/runtime proof).
+    - `trait_impl`: NEVER rejected by static `\\b<method>\\b`; uses `self_type` base name hint
+      and proves both public & hidden execution via runtime two-sided `abort_stub`.
+    """
+    explicit_idents: set[str] = set()
+    owner_idents: set[str] = set()
+    all_implicit_or_trait = True
+
+    for sp in pub_specs:
+        if sp.kind == "trait_impl":
+            o_base = sp.owner_type.split("[", 1)[0].rsplit(".", 1)[-1].strip()
+            if o_base and o_base not in _PRELUDE_AND_ASSERTION_NAMES:
+                owner_idents.add(o_base)
+            continue
+
+        if sp.kind == "method" or "::" in sp.name:
+            m_short = (sp.method_name or sp.name.rsplit("::", 1)[-1]).strip()
+            o_raw = sp.owner_type or (sp.name.split("::", 1)[0] if "::" in sp.name else "")
+            o_base = o_raw.split("[", 1)[0].rsplit(".", 1)[-1].strip()
+            if o_base and o_base not in _PRELUDE_AND_ASSERTION_NAMES:
+                owner_idents.add(o_base)
+            if m_short and m_short not in _IMPLICIT_OPERATOR_OR_TRAIT_METHODS:
+                explicit_idents.add(m_short)
+                all_implicit_or_trait = False
+            continue
+
+        if sp.name and sp.name not in _IMPLICIT_OPERATOR_OR_TRAIT_METHODS:
+            explicit_idents.add(sp.name)
+            all_implicit_or_trait = False
+
+    return explicit_idents, owner_idents, all_implicit_or_trait
+
+
 def extract_hollowed_package_candidates(
     routing: RoutedCandidateRecord | Mapping[str, Any],
     files_or_dir: Mapping[str, str] | Sequence[CandidateFileInput] | Path,
@@ -3389,6 +4334,9 @@ def extract_hollowed_package_candidates(
     target_file: str = DEFAULT_TARGET_FILE,
     single_fn_mode: bool = True,
     require_semantic_spec: bool = True,
+    enable_multi_fn_fallback: bool = True,
+    include_deferred_fallbacks: bool = False,
+    max_reference_chars: int = MAX_RLVR_REFERENCE_CHARS,
 ) -> tuple[list[HollowedPackageSpec], list[RejectedRlCandidate]]:
     """Inspect a clean `rl_exclusive_cluster` module and extract hollowed black-box RLVR candidates."""
     validated = validate_rl_exclusive_routing(routing)
@@ -3399,20 +4347,13 @@ def extract_hollowed_package_candidates(
     if not safe:
         return [], [RejectedRlCandidate(cid, "", hook_reason)]
 
-    # Determine root `moon.mod` (preserving `source` and `preferred_target` when migrating from `moon.mod.json`)
+    # Determine root `moon.mod` (migrating legacy `moon.mod.json` & stripping obsolete `exclude` in memory)
     raw_mod = file_map.get("moon.mod")
     if raw_mod is None and "moon.mod.json" in file_map:
-        mod_json_txt = file_map["moon.mod.json"]
-        mod_name_j, short = extract_module_and_pkg_short_name(mod_json_txt)
-        eff_name = mod_name_j if "/" in mod_name_j else f"rlpkg/{short}"
-        mod_lines = [f'name = "{eff_name}"', 'version = "0.1.0"']
-        src_j = _extract_moon_mod_source_dir(mod_json_txt)
-        if src_j:
-            mod_lines.append(f'source = "{src_j}"')
-        m_pt = _MOON_MOD_JSON_PREFERRED_TARGET_RE.search(mod_json_txt)
-        if m_pt:
-            mod_lines.append(f'preferred_target = "{m_pt.group(1).strip()}"')
-        raw_mod = "\n".join(mod_lines) + "\n"
+        raw_mod = _migrate_moon_mod_json(
+            file_map["moon.mod.json"],
+            fallback_slug=validated["source_repo"].strip("/"),
+        )
     if raw_mod is None:
         slug = validated["source_repo"].strip("/")
         mod_slug = slug if "/" in slug else f"rlpkg/{slug or 'eval'}"
@@ -3567,16 +4508,39 @@ def extract_hollowed_package_candidates(
                 warm_reqs.append(
                     {"id": f"c_{idx_f}", "op": "anticheat", "filename": lname, "content": lsrc, "allow_abort": False}
                 )
-            bridge.execute_batch(warm_reqs, timeout_sec=60.0)
+            try:
+                bridge.execute_batch(warm_reqs, timeout_sec=60.0)
+            except Exception as exc:
+                rejected_out.append(
+                    RejectedRlCandidate(cid, pkg_dir or ".", "bridge_error", str(exc)[:240])
+                )
 
         # Analyze all implementation files in this package to gather exported symbols and valid targets
         exported_pkg_names: set[str] = set()
         file_analyses: dict[str, dict[str, Any]] = {}
         for local_name, content in impl_files.items():
-            ana = _analyze_mbt_source(local_name, content, bridge=bridge)
+            try:
+                ana = _analyze_mbt_source(local_name, content, bridge=bridge)
+            except Exception as exc:
+                rejected_out.append(
+                    RejectedRlCandidate(cid, f"{prefix}{local_name}", "bridge_error", str(exc)[:240])
+                )
+                file_analyses[local_name] = {"has_parse_error": True, "symbols": []}
+                continue
             file_analyses[local_name] = ana
             for sym in ana.get("symbols", []):
                 if isinstance(sym, Mapping) and sym.get("is_pub"):
+                    skind = str(sym.get("kind") or "")
+                    if skind == "trait_impl":
+                        st_base = (
+                            str(sym.get("self_type") or sym.get("owner_type") or "")
+                            .split("[", 1)[0]
+                            .rsplit(".", 1)[-1]
+                            .strip()
+                        )
+                        if st_base:
+                            exported_pkg_names.add(st_base)
+                        continue
                     sname = str(sym.get("name") or "")
                     if sname:
                         exported_pkg_names.add(sname.split("::", 1)[0])
@@ -3755,7 +4719,7 @@ def extract_hollowed_package_candidates(
                 s
                 for s in ana.get("symbols", [])
                 if isinstance(s, Mapping)
-                and s.get("kind") in ("fn", "method")
+                and s.get("kind") in _HOLLOWABLE_SYMBOL_KINDS
                 and s.get("is_pub")
                 and not s.get("is_deprecated")
                 and int(s.get("body_start_byte", -1)) >= 0
@@ -3794,13 +4758,14 @@ def extract_hollowed_package_candidates(
                 continue
             base_scaffold.update(sibling_subpkg_scaffold)
 
-            # Build target unit(s): split multi-`pub fn` files into single-`pub fn` units when `single_fn_mode=True`
-            target_units: list[tuple[str, str, str, dict[str, str], str]] = []
-            # Each tuple: (spec_rel, unit_ref_src, target_fn_name, unit_scaffold, strict_match_mode)
+            # Build primary target unit(s): split multi-symbol files into single targets when `single_fn_mode=True`
+            # Tuple: (spec_rel, unit_ref_src, target_fn_names, unit_scaffold, match_mode, target_kind, is_fallback_multi)
+            target_units: list[tuple[str, str, tuple[str, ...], dict[str, str], str, str, bool]] = []
             if single_fn_mode and len(pub_fn_syms) >= 2:
                 seen_fn_names: set[str] = set()
                 for sym in pub_fn_syms:
                     fn_name = str(sym.get("name") or "")
+                    skind = str(sym.get("kind") or "fn")
                     if not fn_name or fn_name in seen_fn_names:
                         continue
                     seen_fn_names.add(fn_name)
@@ -3816,7 +4781,7 @@ def extract_hollowed_package_candidates(
                                 cid,
                                 f"{src_rel}::{fn_name}",
                                 "single_fn_split_failed",
-                                f"Could not isolate single pub fn {fn_name!r} from {local_name!r}",
+                                f"Could not isolate single pub {skind} {fn_name!r} from {local_name!r}",
                             )
                         )
                         continue
@@ -3826,50 +4791,87 @@ def extract_hollowed_package_candidates(
                     if sib_key == target_file or sib_key in unit_scaf:
                         sib_key = f"_scaffold_siblings_{local_name}"
                     unit_scaf[sib_key] = sib_src
-                    target_units.append((f"{src_rel}::{fn_name}", unit_ref, fn_name, unit_scaf, "strict"))
+                    target_units.append(
+                        (f"{src_rel}::{fn_name}", unit_ref, (fn_name,), unit_scaf, "strict", skind, False)
+                    )
             else:
-                only_fn_name = str(pub_fn_syms[0].get("name") or "") if len(pub_fn_syms) == 1 else ""
-                target_units.append((src_rel, ref_src, only_fn_name, dict(base_scaffold), "fallback"))
+                only_sym = pub_fn_syms[0] if len(pub_fn_syms) == 1 else None
+                only_fn_names = (str(only_sym.get("name") or ""),) if only_sym is not None else ()
+                only_kind = str(only_sym.get("kind") or "fn") if only_sym is not None else "multi_fn_fallback"
+                target_units.append(
+                    (src_rel, ref_src, only_fn_names, dict(base_scaffold), "fallback", only_kind, False)
+                )
 
-            for spec_rel, unit_ref_src, unit_fn_name, unit_scaffold, match_mode in target_units:
+            def _build_spec_for_unit(
+                spec_rel: str,
+                unit_ref_src: str,
+                unit_fn_names: tuple[str, ...],
+                unit_scaffold: dict[str, str],
+                match_mode: str,
+                target_kind: str,
+                is_fallback_multi: bool,
+                *,
+                record_rejections: bool = True,
+            ) -> HollowedPackageSpec | None:
+                unit_fn_single = unit_fn_names[0] if len(unit_fn_names) == 1 else ""
                 try:
                     hollowed_stub, pub_specs = synthesize_hollowed_stub(
                         unit_ref_src,
                         bridge=bridge,
                         filename=local_name,
-                        target_fn_name=unit_fn_name or None,
+                        target_fn_name=unit_fn_single or None,
+                        target_fn_names=unit_fn_names if len(unit_fn_names) >= 2 else None,
+                        scaffold_files=unit_scaffold,
                     )
                 except ValueError as exc:
-                    rejected_out.append(RejectedRlCandidate(cid, spec_rel, "hollow_failed", str(exc)))
-                    continue
+                    if record_rejections:
+                        rejected_out.append(RejectedRlCandidate(cid, spec_rel, "hollow_failed", str(exc)))
+                    return None
 
-                target_pub_idents = {
-                    sp.name.split("::", 1)[-1] for sp in pub_specs
-                } | {sp.name.split("::", 1)[0] for sp in pub_specs}
+                explicit_idents, owner_idents, all_implicit_or_trait = _compute_target_test_match_idents(pub_specs)
 
-                if match_mode == "strict" or len(impl_files) > 1:
+                if all_implicit_or_trait:
+                    # Hard invariant: never statically reject `trait_impl` or implicit operator methods
+                    # by `\\bmethod_name\\b`; narrow by owner/self type and trait-operator usage hint
+                    # when >=2 blocks match, else use all package tests and rely on runtime two-sided
+                    # `abort_stub` (`n1_pub_exec` + `n1_hid_exec`).
+                    if owner_idents:
+                        owner_matched = [
+                            (decl, body)
+                            for decl, body in qualified_test_blocks
+                            if any(
+                                re.search(rf"\b{re.escape(oid)}\b", _strip_comments_and_strings_keep_layout(decl))
+                                for oid in owner_idents
+                            )
+                        ]
+                        base_blocks = owner_matched if owner_matched else qualified_test_blocks
+                    else:
+                        base_blocks = qualified_test_blocks
+                    blocks_for_target = _narrow_blocks_for_trait_impl(base_blocks, pub_specs)
+                elif match_mode == "strict" or len(impl_files) > 1:
                     relevant_blocks = [
                         (decl, body)
                         for decl, body in qualified_test_blocks
                         if any(
                             re.search(rf"\b{re.escape(fn_id)}\b", _strip_comments_and_strings_keep_layout(decl))
-                            for fn_id in target_pub_idents
+                            for fn_id in explicit_idents
                         )
                     ]
                     if match_mode == "strict":
                         if not relevant_blocks:
-                            rejected_out.append(
-                                RejectedRlCandidate(
-                                    cid,
-                                    spec_rel,
-                                    "insufficient_tests",
-                                    f"No black-box test blocks reference target function {unit_fn_name!r}",
+                            if record_rejections:
+                                rejected_out.append(
+                                    RejectedRlCandidate(
+                                        cid,
+                                        spec_rel,
+                                        "insufficient_tests",
+                                        f"No black-box test blocks reference target symbol {unit_fn_single or unit_fn_names!r}",
+                                    )
                                 )
-                            )
-                            continue
+                            return None
                         if len(relevant_blocks) == 1:
                             relevant_blocks = [
-                                _slice_single_block_for_target_fn(relevant_blocks[0], target_pub_idents)
+                                _slice_single_block_for_target_fn(relevant_blocks[0], explicit_idents)
                             ]
                         blocks_for_target = relevant_blocks
                     else:
@@ -3883,49 +4885,126 @@ def extract_hollowed_package_candidates(
                         bridge=bridge,
                     )
                 except ValueError as exc:
-                    rejected_out.append(
-                        RejectedRlCandidate(cid, spec_rel, "insufficient_tests", str(exc))
-                    )
-                    continue
+                    if record_rejections:
+                        rejected_out.append(
+                            RejectedRlCandidate(cid, spec_rel, "insufficient_tests", str(exc))
+                        )
+                    return None
 
                 if has_cfg_attribute(pub_tests) or has_cfg_attribute(hid_tests):
-                    rejected_out.append(
-                        RejectedRlCandidate(cid, spec_rel, "forbidden_cfg_in_tests")
-                    )
-                    continue
+                    if record_rejections:
+                        rejected_out.append(
+                            RejectedRlCandidate(cid, spec_rel, "forbidden_cfg_in_tests")
+                        )
+                    return None
 
                 if require_semantic_spec:
                     has_doc = has_valid_docstring(pub_specs)
                     pub_io_asserts = count_independent_io_assertions(pub_tests, bridge=bridge)
                     if not (has_doc or pub_io_asserts >= MIN_PUBLIC_IO_ASSERTIONS):
-                        rejected_out.append(
-                            RejectedRlCandidate(
-                                cid,
-                                spec_rel,
-                                "insufficient_semantic_specification",
-                                f"has_valid_docstring={has_doc}, public_io_assertions={pub_io_asserts}",
+                        if record_rejections:
+                            rejected_out.append(
+                                RejectedRlCandidate(
+                                    cid,
+                                    spec_rel,
+                                    "insufficient_semantic_specification",
+                                    f"has_valid_docstring={has_doc}, public_io_assertions={pub_io_asserts}",
+                                )
                             )
-                        )
-                        continue
+                        return None
 
                 combined_tests = pub_tests.rstrip() + "\n\n" + hid_tests.lstrip()
-                specs_out.append(
-                    HollowedPackageSpec(
-                        pkg_short_name=pkg_short,
-                        module_name=mounted_mod_name,
-                        target_file=target_file,
-                        source_rel_path=spec_rel,
-                        reference_solution=unit_ref_src,
-                        hollowed_stub=hollowed_stub,
-                        pub_functions=pub_specs,
-                        scaffold_files=unit_scaffold,
-                        public_tests=pub_tests,
-                        hidden_tests=hid_tests,
-                        combined_eval_tests=combined_tests,
-                        estimated_test_count=est_k,
-                        target_fn_name=unit_fn_name,
-                    )
+                return HollowedPackageSpec(
+                    pkg_short_name=pkg_short,
+                    module_name=mounted_mod_name,
+                    target_file=target_file,
+                    source_rel_path=spec_rel,
+                    reference_solution=unit_ref_src,
+                    hollowed_stub=hollowed_stub,
+                    pub_functions=pub_specs,
+                    scaffold_files=unit_scaffold,
+                    public_tests=pub_tests,
+                    hidden_tests=hid_tests,
+                    combined_eval_tests=combined_tests,
+                    estimated_test_count=est_k,
+                    target_fn_name=unit_fn_single,
+                    target_fn_names=unit_fn_names,
+                    target_kind=target_kind,
+                    is_fallback_multi_fn=is_fallback_multi,
                 )
+
+            primary_emitted_for_file = 0
+            for spec_rel, unit_ref_src, unit_fn_names, unit_scaffold, match_mode, tkind, is_fb in target_units:
+                built = _build_spec_for_unit(
+                    spec_rel,
+                    unit_ref_src,
+                    unit_fn_names,
+                    unit_scaffold,
+                    match_mode,
+                    tkind,
+                    is_fb,
+                    record_rejections=True,
+                )
+                if built is not None:
+                    specs_out.append(built)
+                    primary_emitted_for_file += 1
+
+            # Controlled cohesive multi-fn fallback (`2..5` related `pub fn`/`method` in same file)
+            # Activated when single-fn extraction yielded 0 specs for this file (or deferred for
+            # `build_rlvr_tasks_for_candidate` in case all single-fn probes fail for this file).
+            if (
+                enable_multi_fn_fallback
+                and single_fn_mode
+                and len(pub_fn_syms) >= 2
+                and (primary_emitted_for_file == 0 or include_deferred_fallbacks)
+            ):
+                eff_ref_cap = max_reference_chars if max_reference_chars > 0 else MAX_RLVR_REFERENCE_CHARS
+                cohesive_groups = _select_cohesive_multi_fn_groups(
+                    pub_fn_syms,
+                    qualified_test_blocks,
+                    min_group_size=2,
+                    max_group_size=5,
+                    max_group_bytes=eff_ref_cap,
+                )
+                for grp in cohesive_groups:
+                    grp_names = tuple(str(s.get("name") or "") for s in grp if str(s.get("name") or ""))
+                    if len(grp_names) < 2:
+                        continue
+                    short_tag = ",".join(n.rsplit("::", 1)[-1] for n in grp_names[:5])
+                    fb_rel = f"{src_rel}::multi[{short_tag}]"
+                    if len(grp_names) == len(pub_fn_syms) and len(ref_src) <= eff_ref_cap:
+                        fb_ref = ref_src
+                        fb_scaf = dict(base_scaffold)
+                    else:
+                        split_grp = _split_file_for_target_fns(
+                            ref_src,
+                            grp_names,
+                            bridge=bridge,
+                            filename=local_name,
+                        )
+                        if split_grp is None:
+                            continue
+                        fb_ref, fb_sib = split_grp
+                        fb_scaf = dict(base_scaffold)
+                        if fb_sib.strip():
+                            sib_key = f"_siblings_{local_name}"
+                            if sib_key == target_file or sib_key in fb_scaf:
+                                sib_key = f"_scaffold_siblings_{local_name}"
+                            fb_scaf[sib_key] = fb_sib
+                    if len(fb_ref) > eff_ref_cap:
+                        continue
+                    fb_spec = _build_spec_for_unit(
+                        fb_rel,
+                        fb_ref,
+                        grp_names,
+                        fb_scaf,
+                        "fallback",
+                        "multi_fn_fallback",
+                        True,
+                        record_rejections=False,
+                    )
+                    if fb_spec is not None:
+                        specs_out.append(fb_spec)
 
     if not specs_out and not rejected_out:
         rejected_out.append(RejectedRlCandidate(cid, "", "no_eligible_pub_fn_target"))
@@ -4037,6 +5116,8 @@ def _prune_unused_private_helpers_from_scaffold(
             continue
         src_bytes = orig_src.encode("utf-8")
         ana = _analyze_mbt_source(scaf_key, orig_src, bridge=bridge)
+        # Hard invariant: NEVER include `trait_impl` in deletable `fn_syms`, even when non-`pub`.
+        # Non-`pub` `impl` blocks provide package-internal trait dispatch and must remain intact.
         fn_syms = [
             s
             for s in ana.get("symbols", [])
@@ -4044,7 +5125,7 @@ def _prune_unused_private_helpers_from_scaffold(
         ]
         fn_ranges: list[tuple[int, int]] = []
         for s in ana.get("symbols", []):
-            if isinstance(s, Mapping) and s.get("kind") in ("fn", "method"):
+            if isinstance(s, Mapping) and s.get("kind") in _HOLLOWABLE_SYMBOL_KINDS:
                 ds = int(s.get("decl_start_byte", -1))
                 de = int(s.get("decl_end_byte", -1))
                 if 0 <= ds < de <= len(src_bytes):
@@ -4114,6 +5195,7 @@ def run_two_sided_oracle_probes(
     expected_test_count: int | None = None,
     bridge: MbtCoreBridge | None = None,
     target_fn_name: str | None = None,
+    target_fn_names: Sequence[str] | None = None,
     require_hidden_negative_probes: bool = True,
 ) -> TwoSidedProbeReport:
     """Execute Positive + Negative (N1 abort, N2 zero-constant, N3 secondary-constant) probes.
@@ -4199,37 +5281,57 @@ def run_two_sided_oracle_probes(
             positive_result=pos_res,
         )
 
-    # --- Target `pub fn` static invocation check on BOTH `public_tests` and `hidden_tests` ---
+    # --- Target `pub fn` / `method` static invocation check on BOTH `public_tests` and `hidden_tests` ---
+    # Hard invariant: `trait_impl` targets and implicit operator/trait methods are NEVER statically
+    # rejected by `\\bmethod_name\\b` (since they are invoked via operators like `==`, `+`, `inspect`),
+    # and instead prove coverage via runtime two-sided `abort_stub` (`n1_pub_exec` + `n1_hid_exec`).
     if require_hidden_negative_probes:
         ref_ana = _analyze_mbt_source(DEFAULT_TARGET_FILE, reference_solution, bridge=active_bridge)
-        ref_pub_names = [
-            str(s.get("name") or "")
+        ref_pub_syms = [
+            s
             for s in ref_ana.get("symbols", [])
-            if isinstance(s, Mapping) and s.get("kind") in ("fn", "method") and s.get("is_pub")
+            if isinstance(s, Mapping) and s.get("kind") in _HOLLOWABLE_SYMBOL_KINDS and s.get("is_pub")
         ]
-        checked_targets = [target_fn_name] if target_fn_name else ref_pub_names
-        short_targets = [
-            t.split("::", 1)[-1]
-            for t in checked_targets
-            if t and t.split("::", 1)[-1] not in _IMPLICIT_OPERATOR_OR_TRAIT_METHODS
+        target_filter: set[str] | None = None
+        if target_fn_names is not None:
+            cleaned_tn = {str(x).strip() for x in target_fn_names if str(x).strip()}
+            if cleaned_tn:
+                target_filter = cleaned_tn
+        elif target_fn_name:
+            target_filter = {target_fn_name}
+
+        matched_syms = [
+            s
+            for s in ref_pub_syms
+            if target_filter is None or str(s.get("name") or "") in target_filter
         ]
-        if short_targets:
-            pub_scrub = _strip_comments_and_strings_keep_layout(public_tests)
-            hid_scrub = _strip_comments_and_strings_keep_layout(hidden_tests)
-            if not any(re.search(rf"\b{re.escape(st)}\b", pub_scrub) for st in short_targets):
-                return TwoSidedProbeReport(
-                    passed=False,
-                    rejection_reason="target_fn_not_covered_by_public_tests",
-                    expected_test_count=locked_count,
-                    positive_result=pos_res,
-                )
-            if not any(re.search(rf"\b{re.escape(st)}\b", hid_scrub) for st in short_targets):
-                return TwoSidedProbeReport(
-                    passed=False,
-                    rejection_reason="target_fn_not_covered_by_hidden_tests",
-                    expected_test_count=locked_count,
-                    positive_result=pos_res,
-                )
+        has_trait_impl_target = any(s.get("kind") == "trait_impl" for s in matched_syms)
+        if not has_trait_impl_target:
+            checked_names = [
+                str(s.get("name") or "") for s in matched_syms
+            ] or (list(target_filter) if target_filter else [])
+            short_targets = [
+                t.rsplit("::", 1)[-1]
+                for t in checked_names
+                if t and t.rsplit("::", 1)[-1] not in _IMPLICIT_OPERATOR_OR_TRAIT_METHODS
+            ]
+            if short_targets:
+                pub_scrub = _strip_comments_and_strings_keep_layout(public_tests)
+                hid_scrub = _strip_comments_and_strings_keep_layout(hidden_tests)
+                if not any(re.search(rf"\b{re.escape(st)}\b", pub_scrub) for st in short_targets):
+                    return TwoSidedProbeReport(
+                        passed=False,
+                        rejection_reason="target_fn_not_covered_by_public_tests",
+                        expected_test_count=locked_count,
+                        positive_result=pos_res,
+                    )
+                if not any(re.search(rf"\b{re.escape(st)}\b", hid_scrub) for st in short_targets):
+                    return TwoSidedProbeReport(
+                        passed=False,
+                        rejection_reason="target_fn_not_covered_by_hidden_tests",
+                        expected_test_count=locked_count,
+                        positive_result=pos_res,
+                    )
 
     # --- Negative Probe N1 (`abort_stub`: static anticheat + runtime trap verification) ---
     try:
@@ -4237,6 +5339,8 @@ def run_two_sided_oracle_probes(
             reference_solution,
             bridge=active_bridge,
             target_fn_name=target_fn_name,
+            target_fn_names=target_fn_names,
+            scaffold_files=clean_scaffold,
         )
     except ValueError:
         return TwoSidedProbeReport(
@@ -4348,6 +5452,7 @@ def run_two_sided_oracle_probes(
         bridge=active_bridge,
         scaffold_files=clean_scaffold,
         target_fn_name=target_fn_name,
+        target_fn_names=target_fn_names,
     )
     if zero_stub is None:
         return TwoSidedProbeReport(
@@ -4433,6 +5538,7 @@ def run_two_sided_oracle_probes(
         bridge=active_bridge,
         scaffold_files=clean_scaffold,
         target_fn_name=target_fn_name,
+        target_fn_names=target_fn_names,
     )
     n3_res: SnippetEvalResult | None = None
     if sec_stub is not None:
@@ -4715,6 +5821,38 @@ def _make_deterministic_task_id(candidate_id: str, source_rel_path: str, sha256_
     return f"rlvr::{clean_cid}::{clean_rel}::{sha256_hex[:12]}"
 
 
+def _order_specs_round_robin_by_file(
+    specs: Sequence[HollowedPackageSpec],
+) -> list[HollowedPackageSpec]:
+    """Interleave candidate specs round-robin across source files to maximize cross-file diversity."""
+    if len(specs) <= 1:
+        return list(specs)
+    buckets: dict[str, list[HollowedPackageSpec]] = {}
+    order: list[str] = []
+    for sp in specs:
+        base_file = sp.source_rel_path.split("::", 1)[0]
+        if base_file not in buckets:
+            buckets[base_file] = []
+            order.append(base_file)
+        buckets[base_file].append(sp)
+    if len(order) <= 1:
+        return list(specs)
+
+    out: list[HollowedPackageSpec] = []
+    idx = 0
+    while True:
+        added_any = False
+        for fk in order:
+            b = buckets[fk]
+            if idx < len(b):
+                out.append(b[idx])
+                added_any = True
+        if not added_any:
+            break
+        idx += 1
+    return out
+
+
 def build_rlvr_tasks_for_candidate(
     routing: RoutedCandidateRecord | Mapping[str, Any],
     files_or_dir: Mapping[str, str] | Sequence[CandidateFileInput] | Path,
@@ -4727,6 +5865,8 @@ def build_rlvr_tasks_for_candidate(
     require_semantic_spec: bool = True,
     max_prompt_tokens: int = MAX_RLVR_PROMPT_TOKENS,
     max_reference_chars: int = MAX_RLVR_REFERENCE_CHARS,
+    enable_multi_fn_fallback: bool = True,
+    round_robin_by_file: bool = True,
 ) -> RlBuildBatchResult:
     """Build verified `RlvrTaskRecord`s from a single `rl_exclusive_cluster` candidate."""
     validated = validate_rl_exclusive_routing(routing)
@@ -4739,11 +5879,20 @@ def build_rlvr_tasks_for_candidate(
         bridge=active_bridge,
         single_fn_mode=single_fn_mode,
         require_semantic_spec=require_semantic_spec,
+        enable_multi_fn_fallback=enable_multi_fn_fallback,
+        include_deferred_fallbacks=enable_multi_fn_fallback,
+        max_reference_chars=max_reference_chars,
     )
 
     admitted: list[RlvrTaskRecord] = []
     rej_list: list[RejectedRlCandidate] = list(rejected)
     cid = validated["candidate_id"]
+
+    primary_specs = [sp for sp in hollowed_specs if not sp.is_fallback_multi_fn]
+    fallback_specs = [sp for sp in hollowed_specs if sp.is_fallback_multi_fn]
+    if round_robin_by_file:
+        primary_specs = _order_specs_round_robin_by_file(primary_specs)
+        fallback_specs = _order_specs_round_robin_by_file(fallback_specs)
 
     def _pkg_group_key(spec: HollowedPackageSpec) -> tuple[str, str, str]:
         base_rel = spec.source_rel_path.split("::", 1)[0]
@@ -4751,17 +5900,15 @@ def build_rlvr_tasks_for_candidate(
         return (spec.module_name, spec.pkg_short_name, parent_rel)
 
     pkg_spec_counts: dict[tuple[str, str, str], int] = {}
-    for sp in hollowed_specs:
+    for sp in [*primary_specs, *fallback_specs]:
         pk = _pkg_group_key(sp)
         pkg_spec_counts[pk] = pkg_spec_counts.get(pk, 0) + 1
 
     checked_pkg_impl_compile: set[tuple[str, str, str]] = set()
     failed_pkg_impl_compile: dict[tuple[str, str, str], str] = {}
+    admitted_base_files: set[str] = set()
 
-    for hspec in hollowed_specs:
-        if max_tasks_per_candidate is not None and len(admitted) >= max_tasks_per_candidate:
-            break
-
+    def _probe_and_admit(hspec: HollowedPackageSpec) -> None:
         if max_reference_chars > 0 and len(hspec.reference_solution) > max_reference_chars:
             rej_list.append(
                 RejectedRlCandidate(
@@ -4771,7 +5918,7 @@ def build_rlvr_tasks_for_candidate(
                     details=f"{len(hspec.reference_solution)} > {max_reference_chars}",
                 )
             )
-            continue
+            return
 
         pk = _pkg_group_key(hspec)
         if pk in failed_pkg_impl_compile:
@@ -4783,12 +5930,13 @@ def build_rlvr_tasks_for_candidate(
                     details=failed_pkg_impl_compile[pk],
                 )
             )
-            continue
+            return
 
         active_scaffold = dict(hspec.scaffold_files)
         active_ref = hspec.reference_solution
         probe_tid = f"{cid}:{hspec.source_rel_path}"
         target_fn_arg = hspec.target_fn_name or None
+        target_fns_arg = hspec.target_fn_names if len(hspec.target_fn_names) >= 2 else None
         probe_report = run_two_sided_oracle_probes(
             pool,
             task_id=probe_tid,
@@ -4799,6 +5947,7 @@ def build_rlvr_tasks_for_candidate(
             expected_test_count=None,
             bridge=active_bridge,
             target_fn_name=target_fn_arg,
+            target_fn_names=target_fns_arg,
             require_hidden_negative_probes=True,
         )
         if (
@@ -4823,6 +5972,7 @@ def build_rlvr_tasks_for_candidate(
                     expected_test_count=None,
                     bridge=active_bridge,
                     target_fn_name=target_fn_arg,
+                    target_fn_names=target_fns_arg,
                     require_hidden_negative_probes=True,
                 )
 
@@ -4871,6 +6021,7 @@ def build_rlvr_tasks_for_candidate(
                 expected_test_count=None,
                 bridge=active_bridge,
                 target_fn_name=target_fn_arg,
+                target_fn_names=target_fns_arg,
                 require_hidden_negative_probes=True,
             )
 
@@ -4920,7 +6071,7 @@ def build_rlvr_tasks_for_candidate(
                     details=stderr_detail,
                 )
             )
-            continue
+            return
 
         if max_reference_chars > 0 and len(active_ref) > max_reference_chars:
             rej_list.append(
@@ -4931,7 +6082,7 @@ def build_rlvr_tasks_for_candidate(
                     details=f"{len(active_ref)} > {max_reference_chars}",
                 )
             )
-            continue
+            return
 
         try:
             prompt_msgs = build_rlvr_prompt_messages(
@@ -4957,7 +6108,7 @@ def build_rlvr_tasks_for_candidate(
                         details=err_msg[:240],
                     )
                 )
-                continue
+                return
             raise
 
         payload_bytes = (
@@ -5001,6 +6152,23 @@ def build_rlvr_tasks_for_candidate(
         )
         rec.validate()
         admitted.append(rec)
+        admitted_base_files.add(hspec.source_rel_path.split("::", 1)[0])
+
+    # Pass 1: Single-symbol primary specs (round-robin across files for maximum diversity)
+    for hspec in primary_specs:
+        if max_tasks_per_candidate is not None and len(admitted) >= max_tasks_per_candidate:
+            break
+        _probe_and_admit(hspec)
+
+    # Pass 2: Controlled cohesive multi-fn fallback ONLY for files that yielded 0 single-fn tasks
+    if enable_multi_fn_fallback and fallback_specs:
+        for fb_spec in fallback_specs:
+            if max_tasks_per_candidate is not None and len(admitted) >= max_tasks_per_candidate:
+                break
+            fb_base = fb_spec.source_rel_path.split("::", 1)[0]
+            if fb_base in admitted_base_files:
+                continue
+            _probe_and_admit(fb_spec)
 
     return RlBuildBatchResult(tasks=tuple(admitted), rejected=tuple(rej_list))
 
@@ -5022,6 +6190,8 @@ def build_rlvr_dataset(
     require_semantic_spec: bool = True,
     max_prompt_tokens: int = MAX_RLVR_PROMPT_TOKENS,
     max_reference_chars: int = MAX_RLVR_REFERENCE_CHARS,
+    enable_multi_fn_fallback: bool = True,
+    round_robin_by_file: bool = True,
 ) -> RlBuildBatchResult:
     """Build Stage 5A RLVR dataset across a sequence of `(routing_record, package_files)` pairs."""
     # Pre-validate ALL routing records upfront so any isolation breach fails fast
@@ -5045,6 +6215,8 @@ def build_rlvr_dataset(
             require_semantic_spec=require_semantic_spec,
             max_prompt_tokens=max_prompt_tokens,
             max_reference_chars=max_reference_chars,
+            enable_multi_fn_fallback=enable_multi_fn_fallback,
+            round_robin_by_file=round_robin_by_file,
         )
         for task in sub_res.tasks:
             if task.id not in seen_ids:
