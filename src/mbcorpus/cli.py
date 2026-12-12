@@ -291,12 +291,28 @@ def _cmd_precheck_incoming(args: argparse.Namespace) -> int:
 
     index = PrecheckIndex.load(Path(args.index).resolve())
     results = []
+    allow_upgrade = bool(getattr(args, "allow_version_upgrade", False))
+    routing_path = (
+        Path(args.cluster_routing).resolve()
+        if getattr(args, "cluster_routing", "")
+        else None
+    )
+    target_stage = str(getattr(args, "target_stage", "auto") or "auto")
+    holdout_yaml = (
+        Path(args.holdout_yaml).resolve()
+        if getattr(args, "holdout_yaml", "")
+        else None
+    )
+
     if getattr(args, "sources_yaml", ""):
         results.extend(
             precheck_sources_yaml(
                 Path(args.sources_yaml).resolve(),
                 index,
                 licenses_yaml=Path(args.licenses_yaml).resolve() if getattr(args, "licenses_yaml", "") else None,
+                allow_version_upgrade=allow_upgrade,
+                cluster_routing_path=routing_path,
+                target_stage="cpt_cluster" if target_stage == "auto" else target_stage,
             )
         )
     if getattr(args, "incoming_dir", ""):
@@ -305,10 +321,14 @@ def _cmd_precheck_incoming(args: argparse.Namespace) -> int:
                 Path(args.incoming_dir).resolve(),
                 index,
                 fork_ratio_threshold=float(args.fork_threshold),
+                allow_version_upgrade=allow_upgrade,
+                cluster_routing_path=routing_path,
+                target_stage=target_stage,
+                holdout_yaml=holdout_yaml,
             )
         )
 
-    accepted = [r for r in results if r.status in ("accept", "accept_partial")]
+    accepted = [r for r in results if r.status in ("accept", "accept_partial", "accept_upgrade")]
     rejected = [r for r in results if r.status == "reject"]
     payload = {
         "total_candidates": len(results),
@@ -682,6 +702,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_pre.add_argument("--incoming-dir", default="", help="Local drop-in bundle directory containing <owner>__<repo>/ folders")
     p_pre.add_argument("--licenses-yaml", default="", help="Optional path to configs/licenses.yaml")
     p_pre.add_argument("--fork-threshold", type=float, default=0.80, help="Duplicate file ratio threshold to reject whole Fork repo (default: 0.80)")
+    p_pre.add_argument("--allow-version-upgrade", action="store_true", help="Allow already-ingested mooncakes modules to upgrade strictly in-place within their original repo_cluster_id and assigned_cluster (with mandatory 3-layer holdout decontamination)")
+    p_pre.add_argument("--cluster-routing", default="", help="Optional cluster_routing.parquet / JSON lock manifest providing exact (repo_cluster_id, assigned_cluster, rl_subsplit) bindings for --allow-version-upgrade")
+    p_pre.add_argument("--target-stage", choices=["auto", "cpt_cluster", "rl_exclusive_cluster"], default="auto", help="Requested destination stage for --allow-version-upgrade (rejects cross-stage migration)")
+    p_pre.add_argument("--holdout-yaml", default="", help="Optional path to configs/holdout_benchmarks.yaml for upgrade decontamination")
     p_pre.add_argument("--output-dir", default="", help="Optional directory to write precheck_report.json and precheck_summary.md")
     p_pre.add_argument("--fail-on-reject", action="store_true", help="Exit with code 1 if any candidate is rejected (for CI gates)")
     p_pre.set_defaults(func=_cmd_precheck_incoming)

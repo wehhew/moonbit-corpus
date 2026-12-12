@@ -32,6 +32,15 @@ DEFAULT_PIPELINE_CONFIG: Path = get_config_path("pipeline.yaml")
 
 _TEST_FILE_NAMES: frozenset[str] = frozenset({"test.mbt", "tests.mbt"})
 
+_ENCODED_DATA_URI_RE = re.compile(
+    r"data:[a-z0-9.+-]+/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=]{128,}",
+    re.IGNORECASE,
+)
+_ENCODED_LONG_HEX_RE = re.compile(r"(?:0x[0-9a-fA-F]{128,}|(?<![A-Za-z0-9_])[0-9a-fA-F]{256,}(?![A-Za-z0-9_]))")
+_ENCODED_BASE64_BLOB_RE = re.compile(r'"([A-Za-z0-9+/]{256,}={0,2})"')
+_ENCODED_HEX_ESCAPE_RUN_RE = re.compile(r"(?:\\x[0-9a-fA-F]{2}){64,}")
+_ENCODED_HEX_ESCAPE_UNIT_RE = re.compile(r"\\x[0-9a-fA-F]{2}")
+
 # Match ONLY top-level (unindented, brace-depth-0) `#deprecated` / `@alert deprecated` attributes
 # so indented variant/field attributes inside `enum` / `struct` / `trait` never delete the parent type!
 _DEPRECATED_ATTR_RE = re.compile(
@@ -183,6 +192,12 @@ class HeuristicFilterConfig:
     template_jaccard_threshold: float = 0.80
     minhash_num_perm: int = 128
     template_shingle_tokens: int = 3
+    max_duplicate_line_ratio: float = 0.70
+    min_lines_for_duplicate_line_check: int = 20
+    enable_encoded_data_filter: bool = True
+    giant_data_dump_min_bytes: int = 512_000
+    giant_data_dump_min_rejected_ratio: float = 0.50
+    giant_data_dump_max_bytes_per_fn: int = 32_768
 
 
 @dataclass(frozen=True)
@@ -198,6 +213,7 @@ class FileHeuristicAudit:
     avg_line_chars: float = 0.0
     gzip_ratio: float = 1.0
     numeric_literal_ratio: float = 0.0
+    duplicate_line_ratio: float = 0.0
     token_count: int = 0
     stripped_deprecated_blocks: int = 0
     dropped_oversized_snapshot_tests: int = 0
@@ -249,6 +265,12 @@ def load_heuristic_filter_config(
         template_jaccard_threshold=float(qf.get("template_jaccard_threshold", 0.80)),
         minhash_num_perm=int(qf.get("minhash_num_perm", 128)),
         template_shingle_tokens=int(qf.get("template_shingle_tokens", 3)),
+        max_duplicate_line_ratio=float(qf.get("max_duplicate_line_ratio", 0.70)),
+        min_lines_for_duplicate_line_check=int(qf.get("min_lines_for_duplicate_line_check", 20)),
+        enable_encoded_data_filter=bool(qf.get("enable_encoded_data_filter", True)),
+        giant_data_dump_min_bytes=int(qf.get("giant_data_dump_min_bytes", 512_000)),
+        giant_data_dump_min_rejected_ratio=float(qf.get("giant_data_dump_min_rejected_ratio", 0.50)),
+        giant_data_dump_max_bytes_per_fn=int(qf.get("giant_data_dump_max_bytes_per_fn", 32_768)),
     )
 
 
@@ -260,6 +282,50 @@ def is_test_mbt_file(rel_path: str) -> bool:
     """Return True if `rel_path` is a MoonBit blackbox or whitebox test source file."""
     fname = rel_path.replace("\\", "/").rsplit("/", 1)[-1].lower()
     return fname.endswith(("_test.mbt", "_wbtest.mbt")) or fname in _TEST_FILE_NAMES
+
+
+def is_mbti_file(rel_path: str) -> bool:
+    """Return True if `rel_path` is a MoonBit interface (`.mbti`, e.g. `pkg.generated.mbti`) file.
+
+    `.mbti` files are compiler-generated public interface summaries and are STRICTLY exempt
+    from `autogen`, `encoded_data`, and `dupe_lines` garbage filtering.
+    """
+    return rel_path.replace("\\", "/").lower().endswith(".mbti")
+
+
+def compute_duplicate_line_ratio(source: str) -> tuple[float, int]:
+    """Compute `(duplicate_line_ratio, non_empty_line_count)` over stripped non-empty lines."""
+    non_empty = [ln.strip() for ln in _normalize_lf(source).splitlines() if ln.strip()]
+    total = len(non_empty)
+    if total == 0:
+        return 0.0, 0
+    unique = len(set(non_empty))
+    return (total - unique) / total, total
+
+
+def has_encoded_data_blob(source: str) -> bool:
+    """OpenCoder-style detector for embedded base64/hex/byte-escape encoded payloads in source."""
+    text = _normalize_lf(source)
+    if not text:
+        return False
+    if _ENCODED_DATA_URI_RE.search(text):
+        return True
+    if _ENCODED_LONG_HEX_RE.search(text):
+        return True
+    if _ENCODED_HEX_ESCAPE_RUN_RE.search(text):
+        return True
+    for m_b64 in _ENCODED_BASE64_BLOB_RE.finditer(text):
+        blob = m_b64.group(1)
+        has_upper = any("A" <= c <= "Z" for c in blob)
+        has_lower = any("a" <= c <= "z" for c in blob)
+        has_digit = any("0" <= c <= "9" for c in blob)
+        if has_upper and has_lower and has_digit and len(set(blob)) >= 16:
+            return True
+    if len(text) >= 512:
+        esc_count = len(_ENCODED_HEX_ESCAPE_UNIT_RE.findall(text))
+        if (esc_count * 4) / len(text) >= 0.30:
+            return True
+    return False
 
 
 def is_deprecated_mbt_filename(rel_path: str) -> bool:
@@ -989,9 +1055,34 @@ def audit_source_file(
     content: str,
     config: HeuristicFilterConfig | None = None,
 ) -> FileHeuristicAudit:
-    """Run Gate 2 file-level heuristics on a single MoonBit `.mbt` file."""
+    """Run Gate 2 file-level heuristics on a single MoonBit `.mbt` file.
+
+    Red-line exemptions:
+      - `.mbti` interface files (including `pkg.generated.mbti`) are NEVER subjected to
+        `autogen`, `encoded_data`, or `dupe_lines` filtering.
+      - `*_test.mbt` / `*_wbtest.mbt` test files are NEVER downsampled or rejected for
+        high assertion density (`dupe_lines`) or numeric test vectors (`numeric_literal_ratio`).
+    """
     cfg = config or HeuristicFilterConfig()
     rel_posix = rel_path.replace("\\", "/").lstrip("/")
+    is_test_file = is_test_mbt_file(rel_posix)
+
+    if is_mbti_file(rel_posix):
+        normalized_mbti = _normalize_lf(content)
+        mbti_bytes = normalized_mbti.encode("utf-8")
+        if not normalized_mbti.strip():
+            return FileHeuristicAudit(
+                rel_path=rel_posix,
+                accepted=False,
+                reason="empty_file",
+            )
+        return FileHeuristicAudit(
+            rel_path=rel_posix,
+            accepted=True,
+            reason="",
+            cleaned_content=normalized_mbti,
+            raw_bytes_len=len(mbti_bytes),
+        )
 
     if is_deprecated_mbt_filename(rel_posix):
         return FileHeuristicAudit(
@@ -1066,7 +1157,8 @@ def audit_source_file(
 
     lit_ratio, tok_count = compute_numeric_byte_literal_ratio(cleaned)
     if (
-        tok_count >= cfg.min_tokens_for_literal_ratio
+        not is_test_file
+        and tok_count >= cfg.min_tokens_for_literal_ratio
         and lit_ratio > cfg.max_numeric_literal_ratio
     ):
         return FileHeuristicAudit(
@@ -1083,8 +1175,24 @@ def audit_source_file(
             dropped_oversized_snapshot_tests=dropped_snaps,
         )
 
+    if cfg.enable_encoded_data_filter and not is_test_file and has_encoded_data_blob(cleaned):
+        return FileHeuristicAudit(
+            rel_path=rel_posix,
+            accepted=False,
+            reason="encoded_data",
+            cleaned_content=cleaned,
+            raw_bytes_len=len(cleaned_bytes),
+            max_line_chars=max_line_chars,
+            avg_line_chars=avg_line_chars,
+            numeric_literal_ratio=lit_ratio,
+            token_count=tok_count,
+            stripped_deprecated_blocks=stripped_dep,
+            dropped_oversized_snapshot_tests=dropped_snaps,
+        )
+
     gz_ratio = compute_gzip_ratio(cleaned_bytes)
-    if len(cleaned_bytes) >= cfg.min_gzip_check_bytes and gz_ratio < cfg.min_gzip_ratio:
+    dupe_ratio, non_empty_lines = compute_duplicate_line_ratio(cleaned)
+    if not is_test_file and len(cleaned_bytes) >= cfg.min_gzip_check_bytes and gz_ratio < cfg.min_gzip_ratio:
         return FileHeuristicAudit(
             rel_path=rel_posix,
             accepted=False,
@@ -1095,6 +1203,28 @@ def audit_source_file(
             avg_line_chars=avg_line_chars,
             gzip_ratio=gz_ratio,
             numeric_literal_ratio=lit_ratio,
+            duplicate_line_ratio=dupe_ratio,
+            token_count=tok_count,
+            stripped_deprecated_blocks=stripped_dep,
+            dropped_oversized_snapshot_tests=dropped_snaps,
+        )
+
+    if (
+        not is_test_file
+        and non_empty_lines >= cfg.min_lines_for_duplicate_line_check
+        and dupe_ratio > cfg.max_duplicate_line_ratio
+    ):
+        return FileHeuristicAudit(
+            rel_path=rel_posix,
+            accepted=False,
+            reason="excessive_duplicate_lines",
+            cleaned_content=cleaned,
+            raw_bytes_len=len(cleaned_bytes),
+            max_line_chars=max_line_chars,
+            avg_line_chars=avg_line_chars,
+            gzip_ratio=gz_ratio,
+            numeric_literal_ratio=lit_ratio,
+            duplicate_line_ratio=dupe_ratio,
             token_count=tok_count,
             stripped_deprecated_blocks=stripped_dep,
             dropped_oversized_snapshot_tests=dropped_snaps,
@@ -1110,6 +1240,7 @@ def audit_source_file(
         avg_line_chars=avg_line_chars,
         gzip_ratio=gz_ratio,
         numeric_literal_ratio=lit_ratio,
+        duplicate_line_ratio=dupe_ratio,
         token_count=tok_count,
         stripped_deprecated_blocks=stripped_dep,
         dropped_oversized_snapshot_tests=dropped_snaps,
@@ -1332,18 +1463,74 @@ def audit_module_heuristics(
 
     accepted_audits: list[FileHeuristicAudit] = []
     rejected_audits: list[FileHeuristicAudit] = []
+    total_raw_mbt_bytes = 0
+    raw_test_file_count = 0
+    raw_inline_test_blocks = 0
+    data_dump_rejected_bytes = 0
+    _DATA_DUMP_REASONS = frozenset(
+        {
+            "exceeds_max_file_bytes",
+            "excessive_numeric_or_byte_literals",
+            "encoded_data",
+            "low_gzip_ratio",
+            "excessive_duplicate_lines",
+            "exceeds_max_single_line_chars",
+            "exceeds_max_avg_line_chars",
+        }
+    )
 
     for rel_path, raw_content in pairs:
         rel_posix = rel_path.replace("\\", "/").lstrip("/")
         if not rel_posix.lower().endswith(".mbt"):
             continue
+        raw_b_len = len(_normalize_lf(raw_content).encode("utf-8"))
+        total_raw_mbt_bytes += raw_b_len
+        if is_test_mbt_file(rel_posix):
+            raw_test_file_count += 1
+        elif "test" in raw_content:
+            raw_inline_test_blocks += len(_TOP_TEST_HEADER_RE.findall(_normalize_lf(raw_content)))
         f_audit = audit_source_file(rel_posix, raw_content, config=cfg)
         if f_audit.accepted:
             accepted_audits.append(f_audit)
         else:
             rejected_audits.append(f_audit)
+            if f_audit.reason in _DATA_DUMP_REASONS:
+                data_dump_rejected_bytes += raw_b_len
 
     non_test_audits = [a for a in accepted_audits if not is_test_mbt_file(a.rel_path)]
+    is_zero_test_repo = (raw_test_file_count == 0 and raw_inline_test_blocks == 0)
+
+    # Check 0: Giant zero-test constant / font-table dump repositories (e.g. `gmlewis/mbt-fonts-*`)
+    if (
+        is_zero_test_repo
+        and cfg.giant_data_dump_min_bytes > 0
+        and total_raw_mbt_bytes >= cfg.giant_data_dump_min_bytes
+    ):
+        rejected_data_ratio = data_dump_rejected_bytes / max(1, total_raw_mbt_bytes)
+        acc_total_toks = sum(a.token_count for a in non_test_audits)
+        acc_weighted_num = (
+            sum(a.numeric_literal_ratio * a.token_count for a in non_test_audits) / acc_total_toks
+            if acc_total_toks > 0
+            else 0.0
+        )
+        acc_fns = sum(count_functions_and_stubs(a.cleaned_content)[0] for a in non_test_audits)
+        bytes_per_fn = (
+            total_raw_mbt_bytes / acc_fns if acc_fns > 0 else float(total_raw_mbt_bytes)
+        )
+        if (
+            rejected_data_ratio >= cfg.giant_data_dump_min_rejected_ratio
+            or acc_weighted_num > 0.35
+            or bytes_per_fn > cfg.giant_data_dump_max_bytes_per_fn
+        ):
+            return ModuleHeuristicAudit(
+                accepted=False,
+                reason="giant_zero_test_data_table_dump",
+                non_template_business_lines=0,
+                total_functions=acc_fns,
+                accepted_files=tuple(accepted_audits),
+                rejected_files=tuple(rejected_audits),
+            )
+
     if not accepted_audits:
         return ModuleHeuristicAudit(
             accepted=False,

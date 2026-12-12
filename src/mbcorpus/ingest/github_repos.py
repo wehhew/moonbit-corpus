@@ -709,8 +709,23 @@ DEFAULT_DEEP_DISCOVERY_ORGS: tuple[str, ...] = (
 )
 
 DEFAULT_CODE_SEARCH_QUERIES: tuple[str, ...] = (
+    "filename:moon.mod",
+    "filename:moon.pkg",
     "filename:moon.mod.json",
     "filename:moon.pkg.json",
+)
+
+# File-size byte buckets used when a GitHub Code Search query approaches the 1,000-result cap
+# (e.g., `filename:moon.mod` has 5,600+ files across GitHub). Dense buckets subdivide recursively.
+DEFAULT_CODE_SEARCH_SIZE_BUCKETS: tuple[tuple[int, int], ...] = (
+    (0, 120),
+    (121, 220),
+    (221, 350),
+    (351, 600),
+    (601, 1200),
+    (1201, 4096),
+    (4097, 65536),
+    (65537, 10_000_000),
 )
 
 DEFAULT_AWESOME_REPOS: tuple[str, ...] = (
@@ -1023,6 +1038,8 @@ def discover_community_github_repos_deep(
     include_code_search: bool = True,
     code_search_queries: Sequence[str] = DEFAULT_CODE_SEARCH_QUERIES,
     code_search_max_pages: int = 10,
+    code_search_size_buckets: Sequence[tuple[int, int]] = DEFAULT_CODE_SEARCH_SIZE_BUCKETS,
+    code_search_subdivide_threshold: int | None = None,
     include_awesome_repos: bool = True,
     awesome_repos: Sequence[str] = DEFAULT_AWESOME_REPOS,
     include_unverified_license: bool = True,
@@ -1047,8 +1064,9 @@ def discover_community_github_repos_deep(
       1. Time-windowed `language:MoonBit fork:false archived:false created:YYYY-MM-DD..YYYY-MM-DD`
          with automatic binary subdivision whenever a window approaches GitHub's 1,000-result limit.
       2. Topic & keyword searches (`topic:moonbit`, `moonbit in:name,description`), also windowed.
-      3. GitHub Code Search (`filename:moon.mod.json`, `filename:moon.pkg.json`) to capture
-         multi-language repositories whose primary GitHub language is not MoonBit.
+      3. GitHub Code Search (`filename:moon.mod`, `filename:moon.pkg`, `filename:moon.mod.json`,
+         `filename:moon.pkg.json`) with automatic `size:` bucketing and binary subdivision to
+         break the 1,000-result Code Search cap and capture multi-language MoonBit 1.0 repos.
       4. Curated links extracted from `moonbitlang/awesome-moonbit` README.
       5. Official & community organization enumeration (`moonbitlang`, `moonbit-community`, ...).
 
@@ -1058,9 +1076,9 @@ def discover_community_github_repos_deep(
       - Rejects locked holdout benchmark patterns (`humaneval`, `mbpp`, `mceval`, `swe-agi`, `leetcode`).
       - Pre-deduplicates normalized URLs against `already_ingested_urls` and `dedup_index_path`.
       - Explicit non-permissive/copyleft SPDX IDs are ALWAYS rejected.
-      - Active non-fork repos with `license` == `NOASSERTION`/`null` and a `moon.mod.json` can be
-        routed into `needs_physical_license_check` for strict Stage-1 physical `LICENSE`/`NOTICE`
-        verification (never silently relaxed into `permissive_repos`).
+      - Active non-fork repos with `license` == `NOASSERTION`/`null` and a `moon.mod` or
+        `moon.mod.json` can be routed into `needs_physical_license_check` for strict Stage-1
+        physical `LICENSE`/`NOTICE` verification (never silently relaxed into `permissive_repos`).
     """
     if max_repos is not None and max_repos <= 0:
         return DeepDiscoveryResult()
@@ -1180,15 +1198,24 @@ def discover_community_github_repos_deep(
 
         raise RuntimeError(f"GitHub API request failed for {endpoint!r} ({last_err})")
 
-    def _has_moon_mod_json(full_name: str) -> bool:
+    def _has_moon_manifest(full_name: str) -> bool:
+        """Check whether `full_name` contains either a MoonBit 1.0 `moon.mod` or legacy `moon.mod.json`."""
         key = full_name.lower()
         if key in moon_mod_exists_cache:
             return moon_mod_exists_cache[key]
-        try:
-            res = _call_api(f"repos/{full_name}/contents/moon.mod.json", False, allow_not_found=True)
-            exists = isinstance(res, Mapping) and str(res.get("name") or "").lower() == "moon.mod.json"
-        except Exception:
-            exists = False
+        exists = False
+        for manifest_name in ("moon.mod", "moon.mod.json"):
+            try:
+                res = _call_api(
+                    f"repos/{full_name}/contents/{manifest_name}",
+                    False,
+                    allow_not_found=True,
+                )
+                if isinstance(res, Mapping) and str(res.get("name") or "").lower() == manifest_name:
+                    exists = True
+                    break
+            except Exception:
+                continue
         moon_mod_exists_cache[key] = exists
         return exists
 
@@ -1256,7 +1283,7 @@ def discover_community_github_repos_deep(
             has_manifest = known_has_moon_mod
             if not has_manifest:
                 has_manifest = (
-                    _has_moon_mod_json(full_name)
+                    _has_moon_manifest(full_name)
                     if verify_moon_mod_for_unverified
                     else True
                 )
@@ -1421,49 +1448,125 @@ def discover_community_github_repos_deep(
                 channel="keyword_moonbit",
             )
 
-    # Channel 4: GitHub Code Search (filename:moon.mod.json / filename:moon.pkg.json)
+    # Channel 4: GitHub Code Search (filename:moon.mod / filename:moon.pkg / moon.mod.json / moon.pkg.json)
+    # Uses automatic `size:` bucketing + binary subdivision whenever `total_count >= threshold`
+    # to break GitHub Code Search's 1,000-result cap (e.g. 5,600+ `moon.mod` files).
     if include_code_search and not _capacity_reached():
         clamped_code_pages = min(max(1, code_search_max_pages), 10)
+        eff_code_subdivide = (
+            code_search_subdivide_threshold
+            if code_search_subdivide_threshold is not None
+            else subdivide_threshold
+        )
+
+        def _collect_code_search_items(
+            items_list: Sequence[Any],
+            candidate_slugs: list[str],
+            seen_in_query: set[str],
+        ) -> None:
+            for item in items_list:
+                repo_obj = item.get("repository") if isinstance(item, Mapping) else None
+                if not isinstance(repo_obj, Mapping):
+                    continue
+                if repo_obj.get("fork") or repo_obj.get("private"):
+                    _bump_skip("archived_or_fork_or_private")
+                    continue
+                slug = str(repo_obj.get("full_name") or "").strip()
+                norm = normalize_github_url(slug)
+                if slug and norm and norm not in seen_in_query:
+                    seen_in_query.add(norm)
+                    candidate_slugs.append(slug)
+
+        def _fetch_code_search_page(query_str: str, page: int, err_tag: str) -> Mapping[str, Any] | None:
+            nonlocal code_search_calls
+            if code_search_interval_sec > 0 and code_search_calls > 0:
+                sleep_fn(code_search_interval_sec)
+            code_search_calls += 1
+            ep = f"search/code?q={_encode_search_query(query_str)}&per_page=100&page={page}"
+            try:
+                payload = _call_api(ep, False)
+            except Exception as exc:
+                errors.append(f"code_search[{err_tag}:p{page}]: {exc}")
+                return None
+            return payload if isinstance(payload, Mapping) else None
+
+        def _paginate_code_search_query(
+            query_str: str,
+            first_payload: Mapping[str, Any],
+            err_tag: str,
+            candidate_slugs: list[str],
+            seen_in_query: set[str],
+        ) -> None:
+            items1 = first_payload.get("items")
+            if not isinstance(items1, list) or not items1:
+                return
+            _collect_code_search_items(items1, candidate_slugs, seen_in_query)
+            total_c = int(first_payload.get("total_count") or len(items1))
+            if len(items1) < 100 or total_c <= 100:
+                return
+            max_p = min(clamped_code_pages, int(math.ceil(total_c / 100.0)))
+            for page in range(2, max_p + 1):
+                if _capacity_reached():
+                    break
+                p_next = _fetch_code_search_page(query_str, page, err_tag)
+                if p_next is None:
+                    break
+                items_n = p_next.get("items")
+                if not isinstance(items_n, list) or not items_n:
+                    break
+                _collect_code_search_items(items_n, candidate_slugs, seen_in_query)
+                if len(items_n) < 100:
+                    break
+
         for q_raw in code_search_queries:
             if _capacity_reached():
                 break
             q_clean = q_raw.strip()
             if not q_clean:
                 continue
-            encoded_cq = _encode_search_query(q_clean)
             candidate_slugs: list[str] = []
             seen_in_query: set[str] = set()
-            is_moon_mod_query = "moon.mod.json" in q_clean.lower()
+            is_moon_mod_query = "moon.mod" in q_clean.lower()
 
-            for page in range(1, clamped_code_pages + 1):
-                if _capacity_reached():
-                    break
-                if code_search_interval_sec > 0 and code_search_calls > 0:
-                    sleep_fn(code_search_interval_sec)
-                code_search_calls += 1
-                ep = f"search/code?q={encoded_cq}&per_page=100&page={page}"
-                try:
-                    payload = _call_api(ep, False)
-                except Exception as exc:
-                    errors.append(f"code_search[{q_clean}:p{page}]: {exc}")
-                    break
-                items = payload.get("items") if isinstance(payload, Mapping) else None
-                if not isinstance(items, list) or not items:
-                    break
-                for item in items:
-                    repo_obj = item.get("repository") if isinstance(item, Mapping) else None
-                    if not isinstance(repo_obj, Mapping):
+            p1 = _fetch_code_search_page(q_clean, 1, q_clean)
+            if p1 is None:
+                continue
+            total_c = int(p1.get("total_count") or 0)
+            if (
+                total_c >= eff_code_subdivide
+                and "size:" not in q_clean.lower()
+                and code_search_size_buckets
+            ):
+                subdivided_windows += 1
+                size_stack: list[tuple[int, int]] = list(reversed(code_search_size_buckets))
+                while size_stack and not _capacity_reached():
+                    lo, hi = size_stack.pop()
+                    bucket_q = f"{q_clean} size:{lo}..{hi}"
+                    bp1 = _fetch_code_search_page(bucket_q, 1, bucket_q)
+                    if bp1 is None:
                         continue
-                    if repo_obj.get("fork") or repo_obj.get("private"):
-                        _bump_skip("archived_or_fork_or_private")
+                    b_total = int(bp1.get("total_count") or 0)
+                    if b_total >= eff_code_subdivide and (hi - lo) >= 1:
+                        subdivided_windows += 1
+                        mid = (lo + hi) // 2
+                        size_stack.append((mid + 1, hi))
+                        size_stack.append((lo, mid))
                         continue
-                    slug = str(repo_obj.get("full_name") or "").strip()
-                    norm = normalize_github_url(slug)
-                    if slug and norm and norm not in seen_in_query:
-                        seen_in_query.add(norm)
-                        candidate_slugs.append(slug)
-                if len(items) < 100:
-                    break
+                    _paginate_code_search_query(
+                        bucket_q,
+                        bp1,
+                        bucket_q,
+                        candidate_slugs,
+                        seen_in_query,
+                    )
+            else:
+                _paginate_code_search_query(
+                    q_clean,
+                    p1,
+                    q_clean,
+                    candidate_slugs,
+                    seen_in_query,
+                )
 
             _resolve_and_admit_slugs(
                 candidate_slugs,

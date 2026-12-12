@@ -32,6 +32,7 @@ from mbcorpus.quality.decontaminate import CandidateFileInput
 from mbcorpus.quality.dedup import (
     DedupConfig,
     DedupItem,
+    DedupQualityMeta,
     DedupSummary,
     deduplicate_documents,
     load_dedup_config,
@@ -187,6 +188,7 @@ class CptBuilderConfig:
     moonc_version: str = DEFAULT_MOONC_VERSION
     max_pack_bytes: int = 131072
     max_pack_tokens: int = 32768
+    max_repo_bytes: int = 2_097_152
     max_single_cluster_token_share: float = 0.08
     enforce_cap_min_clusters: int | None = None
     enforce_cap_on_small_sample: bool = True
@@ -213,6 +215,7 @@ class CptCorpusRecord:
     fim_spans: tuple[dict[str, Any], ...]
     token_count: int
     packed_units: tuple[tuple[str, str], ...] = field(default=(), repr=False, compare=False)
+    quality_meta: DedupQualityMeta | None = field(default=None, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if self.assigned_stage != "cpt":
@@ -316,6 +319,7 @@ def load_cpt_builder_config(
         moonc_version=moonc_ver,
         max_pack_bytes=int(qf.get("max_pack_bytes", 131072)),
         max_pack_tokens=int(qf.get("max_pack_tokens", 32768)),
+        max_repo_bytes=int(qf.get("max_repo_bytes", 2_097_152)),
         max_single_cluster_token_share=float(qf.get("max_single_cluster_token_share", 0.08)),
         tokenizer_json_path=tokenizer_json_path,
         heuristics=heuristics_cfg,
@@ -1645,6 +1649,53 @@ def pack_verified_module(
                 )
             )
 
+    # Anti-dominance per-repository byte cap (`--max-repo-bytes`, default 2 MiB) applied cleanly
+    # at file / `///|` segment boundaries while preserving topological ordering, `moon.mod`,
+    # `.mbti` interface files, and `*_test.mbt` files within the budget (never downsampling tests
+    # or filtering `pkg.generated.mbti`).
+    if cfg.max_repo_bytes > 0:
+        capped_segments: list[_PackSegment] = []
+        repo_bytes_used = 0
+        for seg in segments:
+            rendered_seg = f"// === File: {seg.header_label} ===\n{seg.content}"
+            sep_b = 1 if capped_segments else 0
+            seg_b = len(rendered_seg.encode("utf-8"))
+            if repo_bytes_used + sep_b + seg_b <= cfg.max_repo_bytes:
+                capped_segments.append(seg)
+                repo_bytes_used += sep_b + seg_b
+                continue
+            # If the remaining budget can fit at least one whole `///|` block of an `.mbt` file,
+            # slice cleanly at `///|` block boundaries; otherwise stop adding further segments.
+            remaining_b = cfg.max_repo_bytes - repo_bytes_used - sep_b
+            if seg.is_mbt and remaining_b >= 256:
+                marker_b = len(f"// === File: {seg.rel_path} [blocks 0-0] ===\n".encode("utf-8"))
+                if remaining_b > marker_b + 32:
+                    sub_slices = split_mbt_at_block_boundaries(
+                        seg.rel_path,
+                        seg.content,
+                        max_pack_bytes=remaining_b,
+                        max_pack_tokens=cfg.max_pack_tokens,
+                        tokenizer=tokenizer,
+                    )
+                    if sub_slices:
+                        first_hdr, first_ukey, first_body = sub_slices[0]
+                        first_rendered = f"// === File: {first_hdr} ===\n{first_body}"
+                        first_b = len(first_rendered.encode("utf-8"))
+                        if repo_bytes_used + sep_b + first_b <= cfg.max_repo_bytes:
+                            capped_segments.append(
+                                _PackSegment(
+                                    header_label=first_hdr,
+                                    unit_key=first_ukey,
+                                    rel_path=seg.rel_path,
+                                    content=first_body,
+                                    is_mbt=True,
+                                )
+                            )
+                            repo_bytes_used += sep_b + first_b
+            break
+        if capped_segments:
+            segments = capped_segments
+
     # Group segments into pack parts without ever splitting mid-block or repeating files
     pack_groups: list[list[_PackSegment]] = []
     cur_group: list[_PackSegment] = []
@@ -2456,6 +2507,7 @@ class CptCorpusBuilder:
                     text=r.text,
                     priority_rank=quality_tier_priority_rank(r.quality_tier),
                     metadata={"repo_cluster_id": r.repo_cluster_id},
+                    quality_meta=r.quality_meta,
                 )
                 for r in perm_list
             ],
@@ -2471,6 +2523,7 @@ class CptCorpusBuilder:
                     text=r.text,
                     priority_rank=quality_tier_priority_rank(r.quality_tier),
                     metadata={"repo_cluster_id": r.repo_cluster_id},
+                    quality_meta=r.quality_meta,
                 )
                 for r in docs_list
             ],

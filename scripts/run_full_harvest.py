@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 from collections import Counter, deque
 from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, ThreadPoolExecutor, as_completed, wait
+from dataclasses import replace
 import gc
 import json
 import os
@@ -49,6 +50,7 @@ if str(SRC_DIR) not in sys.path:
 from mbcorpus.builders.cpt_builder import (  # noqa: E402
     CptCorpusBuilder,
     CptCorpusRecord,
+    load_cpt_builder_config,
 )
 from mbcorpus.builders.rl_builder import (  # noqa: E402
     RlvrTaskRecord,
@@ -997,6 +999,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Max admitted RLVR tasks per RL-exclusive module.",
     )
     p.add_argument(
+        "--max-repo-bytes",
+        type=int,
+        default=2_097_152,
+        help="Anti-dominance per-repository CPT byte cap in bytes (default: 2097152 = 2 MiB; 0 = unlimited).",
+    )
+    p.add_argument(
+        "--pinned-clusters-manifest",
+        type=Path,
+        default=None,
+        help="Optional prior cluster_routing.parquet or JSON lock manifest to freeze rl_val and existing cluster boundaries.",
+    )
+    p.add_argument(
         "--no-resume",
         action="store_true",
         help="Ignore existing JSONL stage checkpoints and recompute Stages 3-5 from scratch.",
@@ -1592,7 +1606,10 @@ def run_full_harvest(args: argparse.Namespace) -> dict[str, Any]:
             )
             cand_dir_map[cid_docs] = {"kind": "docs", "docs": verified_docs_list}
 
-        router_cfg = load_split_router_config()
+        pinned_manifest = getattr(args, "pinned_clusters_manifest", None)
+        router_cfg = load_split_router_config(
+            pinned_clusters_manifest=Path(pinned_manifest).resolve() if pinned_manifest else None
+        )
         s2_workers = min(max(1, int(getattr(args, "stage2_workers", 2) or 2)), max(1, workers))
         total_specs = len(stage2_specs)
         s2_ckpt_path = checkpoints_dir / "stage2_stream.jsonl"
@@ -1737,13 +1754,20 @@ def run_full_harvest(args: argparse.Namespace) -> dict[str, Any]:
     s3_lock = threading.Lock()
     tls = threading.local()
 
+    cpt_cfg = replace(
+        load_cpt_builder_config(),
+        max_repo_bytes=max(0, int(getattr(args, "max_repo_bytes", 2_097_152))),
+    )
+
     def _get_thread_cpt_builder() -> CptCorpusBuilder:
         b = getattr(tls, "cpt_builder", None)
         if b is None:
             t_bridge = MbtCoreBridge(repo_root=REPO_ROOT)
             t_runner = ModuleWorkspaceRunner(bridge=t_bridge, timeout_sec=60.0)
             t_migrator = SafeSyntaxMigrator(bridge=t_bridge)
-            b = CptCorpusBuilder(bridge=t_bridge, runner=t_runner, migrator=t_migrator)
+            b = CptCorpusBuilder(
+                config=cpt_cfg, bridge=t_bridge, runner=t_runner, migrator=t_migrator
+            )
             tls.cpt_builder = b
         return b
 
@@ -1756,6 +1780,7 @@ def run_full_harvest(args: argparse.Namespace) -> dict[str, Any]:
 
     module_cpt_work: list[tuple[dict[str, Any], dict[str, Any]]] = []
     main_cpt_builder = CptCorpusBuilder(
+        config=cpt_cfg,
         bridge=main_bridge,
         runner=main_runner,
         migrator=SafeSyntaxMigrator(bridge=main_bridge),
