@@ -218,13 +218,35 @@ def iter_project_files(
                 yield fpath
 
 
+def _is_link_or_junction(path: Path) -> bool:
+    try:
+        if path.is_symlink():
+            return True
+        if hasattr(path, "is_junction") and path.is_junction():
+            return True
+    except OSError:
+        return False
+    return False
+
+
 def force_rmtree(path: Path) -> None:
-    """Remove directory tree on Windows and POSIX even when read-only attributes are present."""
-    if not path.exists():
+    """Remove directory tree on Windows and POSIX even when read-only attributes are present.
+
+    Safely unlinks symlinks and Windows directory junctions WITHOUT descending into or
+    modifying their targets (protecting read-only shared caches such as `.mooncakes/`).
+    """
+    if not path.exists() and not _is_link_or_junction(path):
         return
 
-    # Pre-pass: restore user write/exec bits on directories (needed on POSIX 0o555 dirs)
-    # and write bits on files (needed on Windows read-only attributes).
+    if _is_link_or_junction(path):
+        if os.name == "nt" and hasattr(path, "is_junction") and path.is_junction():
+            os.rmdir(path)
+        else:
+            path.unlink()
+        return
+
+    # Pre-pass: unlink nested symlinks/junctions safely and restore user write/exec bits
+    # ONLY on real regular directories and files.
     try:
         os.chmod(path, stat.S_IRWXU)
     except OSError:
@@ -234,19 +256,46 @@ def force_rmtree(path: Path) -> None:
             os.chmod(dirpath, stat.S_IRWXU)
         except OSError:
             pass
+        kept_dirnames: list[str] = []
         for dname in dirnames:
+            dpath = Path(dirpath) / dname
+            if _is_link_or_junction(dpath):
+                try:
+                    if os.name == "nt" and hasattr(dpath, "is_junction") and dpath.is_junction():
+                        os.rmdir(dpath)
+                    else:
+                        dpath.unlink()
+                except OSError:
+                    pass
+                continue
+            kept_dirnames.append(dname)
             try:
-                os.chmod(os.path.join(dirpath, dname), stat.S_IRWXU)
+                os.chmod(dpath, stat.S_IRWXU)
             except OSError:
                 pass
+        dirnames[:] = kept_dirnames
         for fname in filenames:
+            fpath = Path(dirpath) / fname
+            if fpath.is_symlink():
+                try:
+                    fpath.unlink()
+                except OSError:
+                    pass
+                continue
             try:
-                os.chmod(os.path.join(dirpath, fname), stat.S_IWRITE | stat.S_IREAD)
+                os.chmod(fpath, stat.S_IWRITE | stat.S_IREAD)
             except OSError:
                 pass
 
     def _onerror(func: Any, p: str, _exc_info: Any) -> None:
         try:
+            pp = Path(p)
+            if _is_link_or_junction(pp):
+                if os.name == "nt" and hasattr(pp, "is_junction") and pp.is_junction():
+                    os.rmdir(pp)
+                else:
+                    pp.unlink()
+                return
             parent = os.path.dirname(p)
             if parent:
                 os.chmod(parent, stat.S_IRWXU)

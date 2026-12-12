@@ -10,11 +10,18 @@ from pathlib import Path
 import queue
 import re
 import threading
-from typing import Any, Literal, Mapping
+from typing import Any, Iterable, Literal, Mapping
 
 from mbcorpus._resources import get_empty_wasm_policy_path
-from mbcorpus.io_utils import force_rmtree, write_text_lf_nobom
+from mbcorpus.io_utils import EXCLUDED_DIRS, force_rmtree, write_text_lf_nobom
 from mbcorpus.mbt_bridge import MbtCoreBridge, find_moon_binaries
+from mbcorpus.toolchain.mooncakes_deps import (
+    DEFAULT_ALLOWED_EXTERNAL_RL_DEPS,
+    ResolvedDepsPlan,
+    load_manifest_allowed_modules,
+    resolve_offline_mooncakes_deps,
+    sync_worker_mooncakes_mount,
+)
 from mbcorpus.toolchain.win_job import run_bounded_subprocess
 
 _PREFERRED_WASM_GC_RE = re.compile(
@@ -167,6 +174,8 @@ class SnippetSandboxPool:
         memory_limit_mb: int = 1024,
         max_output_bytes: int = 1_048_576,
         lru_capacity: int = 2048,
+        mooncakes_cache_dir: Path | None = None,
+        allowed_external_deps: frozenset[str] | Iterable[str] | None = None,
     ) -> None:
         self.pool_dir = pool_dir.resolve()
         self.pool_dir.mkdir(parents=True, exist_ok=True)
@@ -176,6 +185,14 @@ class SnippetSandboxPool:
         self.test_timeout_sec = test_timeout_sec
         self.memory_limit_mb = memory_limit_mb
         self.max_output_bytes = max_output_bytes
+        self.mooncakes_cache_dir: Path | None = (
+            Path(mooncakes_cache_dir).resolve() if mooncakes_cache_dir is not None else None
+        )
+        self.allowed_external_deps: frozenset[str] | None = (
+            frozenset(str(d).strip() for d in allowed_external_deps if str(d).strip())
+            if allowed_external_deps is not None
+            else None
+        )
 
         if wasm_policy_path is None:
             self.wasm_policy_path = get_empty_wasm_policy_path()
@@ -183,6 +200,7 @@ class SnippetSandboxPool:
             self.wasm_policy_path = wasm_policy_path.resolve()
 
         self._workers: queue.Queue[Path] = queue.Queue()
+        self._worker_deps_sig: dict[Path, str] = {}
         self._cache_lock = threading.Lock()
         self._lru: OrderedDict[tuple[str, str], SnippetEvalResult] = OrderedDict()
         self._check_impl_cache_lock = threading.Lock()
@@ -192,7 +210,18 @@ class SnippetSandboxPool:
         for idx in range(self.pool_size):
             wdir = self.pool_dir / f"worker_{idx:02d}"
             self._init_worker(wdir)
+            self._worker_deps_sig[wdir] = ""
             self._workers.put(wdir)
+
+    @property
+    def effective_allowed_external_deps(self) -> frozenset[str] | None:
+        """Return effective external dependency allowlist when `mooncakes_cache_dir` is enabled."""
+        if self.allowed_external_deps is not None:
+            return self.allowed_external_deps
+        if self.mooncakes_cache_dir is None:
+            return None
+        manifest_wl = load_manifest_allowed_modules(self.mooncakes_cache_dir)
+        return manifest_wl if manifest_wl is not None else DEFAULT_ALLOWED_EXTERNAL_RL_DEPS
 
     def _init_worker(self, wdir: Path) -> None:
         wdir.mkdir(parents=True, exist_ok=True)
@@ -233,9 +262,18 @@ class SnippetSandboxPool:
         write_text_lf_nobom(wdir / "moon.mod", 'name = "sandbox/eval"\nversion = "0.1.0"\n')
         write_text_lf_nobom(wdir / "moon.pkg", "")
 
-    def count_outline_tests(self, wdir: Path, *, target: str = "wasm") -> int:
+    def count_outline_tests(
+        self,
+        wdir: Path,
+        *,
+        target: str = "wasm",
+        pkg_selector: str | None = None,
+    ) -> int:
+        cmd = [str(self.moon_bin), "-C", str(wdir), "test", "--frozen", "--target", target, "--outline"]
+        if pkg_selector:
+            cmd.append(pkg_selector)
         res = run_bounded_subprocess(
-            [str(self.moon_bin), "-C", str(wdir), "test", "--frozen", "--target", target, "--outline"],
+            cmd,
             timeout_sec=15.0,
             memory_limit_mb=self.memory_limit_mb,
             scrub_sensitive_env=True,
@@ -249,6 +287,18 @@ class SnippetSandboxPool:
             if ".mbt:" in s:
                 count += 1
         return count
+
+    @staticmethod
+    def _validate_scaffold_rel_path(rel_p: str) -> str | None:
+        if not isinstance(rel_p, str) or not rel_p or rel_p != rel_p.strip() or "\x00" in rel_p:
+            return None
+        if rel_p.startswith(("/", "\\")) or ":" in rel_p:
+            return None
+        parts = re.split(r"[/\\]", rel_p)
+        for seg in parts:
+            if not seg or seg in (".", "..") or seg.startswith(".") or seg in EXCLUDED_DIRS:
+                return None
+        return "/".join(parts)
 
     @staticmethod
     def _parse_failure_json(output: str) -> list[dict[str, Any]]:
@@ -282,11 +332,67 @@ class SnippetSandboxPool:
         norm_test = test_code.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
         wasm_target = resolve_sandbox_wasm_target(scaffold_files)
         scaf_hash_parts: list[str] = []
+        validated_scaffolds: dict[str, str] = {}
         if scaffold_files:
             for k in sorted(scaffold_files):
-                if k in ("impl.mbt", test_filename) or ".." in k:
+                if k in ("impl.mbt", test_filename):
                     continue
-                scaf_hash_parts.append(f"{k}\x1f{scaffold_files[k]}")
+                safe_k = self._validate_scaffold_rel_path(k)
+                if safe_k is None:
+                    return SnippetEvalResult(
+                        compile_passed=False,
+                        tests_passed=False,
+                        anticheat_passed=False,
+                        timed_out=False,
+                        output_truncated=False,
+                        returncode=-2,
+                        expected_test_count=expected_test_count or 0,
+                        executed_outline_count=0,
+                        anticheat_violations=["invalid_scaffold_file"],
+                        reward=0.0,
+                        stderr=f"Rejected unsafe scaffold path: {k!r}",
+                    )
+                if safe_k in ("impl.mbt", test_filename):
+                    continue
+                validated_scaffolds[safe_k] = scaffold_files[k]
+                scaf_hash_parts.append(f"{safe_k}\x1f{scaffold_files[k]}")
+
+        mod_text_for_deps = str(
+            validated_scaffolds.get("moon.mod") or validated_scaffolds.get("moon.mod.json") or ""
+        )
+        deps_plan = resolve_offline_mooncakes_deps(
+            mod_text_for_deps,
+            cache_dir=self.mooncakes_cache_dir,
+            allowed_deps=self.allowed_external_deps,
+        )
+        if deps_plan.has_security_violation:
+            return SnippetEvalResult(
+                compile_passed=False,
+                tests_passed=False,
+                anticheat_passed=False,
+                timed_out=False,
+                output_truncated=False,
+                returncode=-2,
+                expected_test_count=expected_test_count or 0,
+                executed_outline_count=0,
+                anticheat_violations=[deps_plan.error or "disallowed_external_dep"],
+                reward=0.0,
+                stderr=deps_plan.error or "disallowed_external_dep",
+            )
+        if not deps_plan.ok:
+            return SnippetEvalResult(
+                compile_passed=False,
+                tests_passed=False,
+                anticheat_passed=True,
+                timed_out=False,
+                output_truncated=False,
+                returncode=-1,
+                expected_test_count=expected_test_count or 0,
+                executed_outline_count=0,
+                reward=0.0,
+                stderr=deps_plan.error or "missing_offline_dep",
+            )
+
         scaf_sig = "\x1e".join(scaf_hash_parts)
         digest = hashlib.sha256(
             (
@@ -303,6 +409,8 @@ class SnippetSandboxPool:
                 + wasm_target
                 + "\0"
                 + str(expected_test_count)
+                + "\0"
+                + deps_plan.deps_signature
                 + "\0"
                 + scaf_sig
             ).encode("utf-8")
@@ -350,21 +458,25 @@ class SnippetSandboxPool:
         wdir = self._workers.get()
         try:
             self._clean_worker_sources(wdir)
-            if scaffold_files:
-                for rel_p, content in scaffold_files.items():
-                    if rel_p in ("impl.mbt", test_filename) or ".." in rel_p:
-                        continue
-                    write_text_lf_nobom(wdir / rel_p, content)
+            self._worker_deps_sig[wdir] = sync_worker_mooncakes_mount(
+                wdir,
+                deps_plan,
+                prev_sig=self._worker_deps_sig.get(wdir, ""),
+            )
+            for rel_p, content in validated_scaffolds.items():
+                write_text_lf_nobom(wdir / rel_p, content)
 
             write_text_lf_nobom(wdir / "impl.mbt", norm_impl)
             write_text_lf_nobom(wdir / test_filename, norm_test)
 
+            pkg_selector = "." if deps_plan.mounts else None
             check_cmd = [
                 str(self.moon_bin),
                 "-C",
                 str(wdir),
                 "check",
                 "--frozen",
+                "--no-mbti",
                 "--target",
                 wasm_target,
             ]
@@ -372,6 +484,8 @@ class SnippetSandboxPool:
                 check_cmd.append("--deny-warn")
             if test_filename.endswith("_wbtest.mbt"):
                 check_cmd.extend(["--warn-list", "-test_unqualified_package"])
+            if pkg_selector:
+                check_cmd.append(pkg_selector)
 
             chk = run_bounded_subprocess(
                 check_cmd,
@@ -396,7 +510,11 @@ class SnippetSandboxPool:
                 self._store_lru(cache_key, res_obj)
                 return res_obj
 
-            outline_count = self.count_outline_tests(wdir, target=wasm_target)
+            outline_count = self.count_outline_tests(
+                wdir,
+                target=wasm_target,
+                pkg_selector=pkg_selector,
+            )
             target_expected = expected_test_count if expected_test_count is not None else outline_count
             if target_expected <= 0 or outline_count != target_expected:
                 res_obj = SnippetEvalResult(
@@ -428,6 +546,8 @@ class SnippetSandboxPool:
                 "--wasm-policy",
                 str(self.wasm_policy_path),
             ]
+            if pkg_selector:
+                test_cmd.append(pkg_selector)
             tst = run_bounded_subprocess(
                 test_cmd,
                 timeout_sec=self.test_timeout_sec,
@@ -454,6 +574,169 @@ class SnippetSandboxPool:
                 failed_tests=failures,
                 reward=1.0 if passed else 0.0,
                 stderr=tst.stderr,
+            )
+            self._store_lru(cache_key, res_obj)
+            return res_obj
+        finally:
+            self._workers.put(wdir)
+
+    def preflight_check_package(
+        self,
+        *,
+        task_id: str,
+        scaffold_files: Mapping[str, str],
+        impl_code: str = "",
+        deny_warn: bool = False,
+    ) -> SnippetEvalResult:
+        """Run a 1-shot `moon check --frozen --no-mbti` package compilation preflight.
+
+        Mounts whitelisted read-only `.mooncakes/` dependencies if configured, skips
+        `moon test --outline` and `moon test`, and caches the result in `_lru` so
+        broken packages short-circuit in 1 compile instead of N per-function probes.
+        """
+        norm_impl = impl_code.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
+        wasm_target = resolve_sandbox_wasm_target(scaffold_files)
+        validated_scaffolds: dict[str, str] = {}
+        scaf_hash_parts: list[str] = []
+        for k in sorted(scaffold_files):
+            if norm_impl and k == "impl.mbt":
+                continue
+            safe_k = self._validate_scaffold_rel_path(k)
+            if safe_k is None:
+                return SnippetEvalResult(
+                    compile_passed=False,
+                    tests_passed=False,
+                    anticheat_passed=False,
+                    timed_out=False,
+                    output_truncated=False,
+                    returncode=-2,
+                    expected_test_count=0,
+                    executed_outline_count=0,
+                    anticheat_violations=["invalid_scaffold_file"],
+                    reward=0.0,
+                    stderr=f"Rejected unsafe scaffold path: {k!r}",
+                )
+            validated_scaffolds[safe_k] = scaffold_files[k]
+            scaf_hash_parts.append(f"{safe_k}\x1f{scaffold_files[k]}")
+
+        mod_text_for_deps = str(
+            validated_scaffolds.get("moon.mod") or validated_scaffolds.get("moon.mod.json") or ""
+        )
+        deps_plan = resolve_offline_mooncakes_deps(
+            mod_text_for_deps,
+            cache_dir=self.mooncakes_cache_dir,
+            allowed_deps=self.allowed_external_deps,
+        )
+        if deps_plan.has_security_violation:
+            return SnippetEvalResult(
+                compile_passed=False,
+                tests_passed=False,
+                anticheat_passed=False,
+                timed_out=False,
+                output_truncated=False,
+                returncode=-2,
+                expected_test_count=0,
+                executed_outline_count=0,
+                anticheat_violations=[deps_plan.error or "disallowed_external_dep"],
+                reward=0.0,
+                stderr=deps_plan.error or "disallowed_external_dep",
+            )
+        if not deps_plan.ok:
+            return SnippetEvalResult(
+                compile_passed=False,
+                tests_passed=False,
+                anticheat_passed=True,
+                timed_out=False,
+                output_truncated=False,
+                returncode=-1,
+                expected_test_count=0,
+                executed_outline_count=0,
+                reward=0.0,
+                stderr=deps_plan.error or "missing_offline_dep",
+            )
+
+        digest = hashlib.sha256(
+            (
+                "preflight\0"
+                + norm_impl
+                + "\0"
+                + str(deny_warn)
+                + "\0"
+                + wasm_target
+                + "\0"
+                + deps_plan.deps_signature
+                + "\0"
+                + "\x1e".join(scaf_hash_parts)
+            ).encode("utf-8")
+        ).hexdigest()
+        cache_key = (f"preflight:{task_id}", digest)
+        with self._cache_lock:
+            if cache_key in self._lru:
+                hit = self._lru[cache_key]
+                self._lru.move_to_end(cache_key)
+                return SnippetEvalResult(
+                    compile_passed=hit.compile_passed,
+                    tests_passed=hit.tests_passed,
+                    anticheat_passed=hit.anticheat_passed,
+                    timed_out=hit.timed_out,
+                    output_truncated=hit.output_truncated,
+                    returncode=hit.returncode,
+                    expected_test_count=0,
+                    executed_outline_count=0,
+                    anticheat_violations=list(hit.anticheat_violations),
+                    reward=hit.reward,
+                    cached=True,
+                    stderr=hit.stderr,
+                )
+
+        wdir = self._workers.get()
+        try:
+            self._clean_worker_sources(wdir)
+            self._worker_deps_sig[wdir] = sync_worker_mooncakes_mount(
+                wdir,
+                deps_plan,
+                prev_sig=self._worker_deps_sig.get(wdir, ""),
+            )
+            for rel_p, content in validated_scaffolds.items():
+                write_text_lf_nobom(wdir / rel_p, content)
+            if norm_impl:
+                write_text_lf_nobom(wdir / "impl.mbt", norm_impl)
+
+            pkg_selector = "." if deps_plan.mounts else None
+            check_cmd = [
+                str(self.moon_bin),
+                "-C",
+                str(wdir),
+                "check",
+                "--frozen",
+                "--no-mbti",
+                "--target",
+                wasm_target,
+            ]
+            if deny_warn:
+                check_cmd.append("--deny-warn")
+            if pkg_selector:
+                check_cmd.append(pkg_selector)
+
+            chk = run_bounded_subprocess(
+                check_cmd,
+                timeout_sec=self.test_timeout_sec,
+                memory_limit_mb=self.memory_limit_mb,
+                max_output_bytes=self.max_output_bytes,
+                scrub_sensitive_env=True,
+            )
+            compiled = chk.returncode == 0 and not chk.timed_out and not chk.output_truncated
+            res_obj = SnippetEvalResult(
+                compile_passed=compiled,
+                tests_passed=False,
+                anticheat_passed=True,
+                timed_out=chk.timed_out,
+                output_truncated=chk.output_truncated,
+                returncode=chk.returncode,
+                expected_test_count=0,
+                executed_outline_count=0,
+                reward=0.0,
+                stderr=chk.stderr or chk.stdout,
             )
             self._store_lru(cache_key, res_obj)
             return res_obj
@@ -500,6 +783,11 @@ class SnippetSandboxPool:
         wdir = self._workers.get()
         try:
             self._clean_worker_sources(wdir)
+            self._worker_deps_sig[wdir] = sync_worker_mooncakes_mount(
+                wdir,
+                ResolvedDepsPlan(),
+                prev_sig=self._worker_deps_sig.get(wdir, ""),
+            )
             if norm_context.strip():
                 write_text_lf_nobom(wdir / "context.mbt", norm_context)
             write_text_lf_nobom(wdir / "impl.mbt", norm_impl)
@@ -562,6 +850,11 @@ class SnippetSandboxPool:
         wdir = self._workers.get()
         try:
             self._clean_worker_sources(wdir)
+            self._worker_deps_sig[wdir] = sync_worker_mooncakes_mount(
+                wdir,
+                ResolvedDepsPlan(),
+                prev_sig=self._worker_deps_sig.get(wdir, ""),
+            )
             target = wdir / "impl.mbt"
             write_text_lf_nobom(target, source)
             res = run_bounded_subprocess(

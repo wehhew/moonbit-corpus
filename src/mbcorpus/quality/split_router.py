@@ -15,7 +15,7 @@ docs -> `cpt_cluster` docs-only), carves out a stratified 15%-20% (default 18%)
 
 from __future__ import annotations
 
-from collections import defaultdict
+from collections import defaultdict, deque
 from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
 from dataclasses import dataclass, field
 import hashlib
@@ -44,6 +44,13 @@ from mbcorpus.quality.decontaminate import (
     HoldoutDecontamIndex,
     decontaminate_candidates,
     tokenize_moonbit_for_decontam,
+)
+from mbcorpus.quality.license_gate import evaluate_spdx_expression, load_license_policy
+from mbcorpus.toolchain.mooncakes_deps import (
+    OfflineDepMetadata,
+    is_safe_dep_module_name,
+    parse_moon_mod_external_deps,
+    parse_moon_pkg_imported_paths,
 )
 
 DEFAULT_PIPELINE_CONFIG: Path = get_config_path("pipeline.yaml")
@@ -150,6 +157,8 @@ class SplitRouterConfig:
     pinned_clusters_manifest: Path | None = None
     frozen_rl_val_cluster_ids: frozenset[str] = frozenset()
     pinned_cluster_assignments: Mapping[str, PinnedClusterEntry] = field(default_factory=dict)
+    allowed_external_rl_deps: frozenset[str] = frozenset()
+    offline_dep_store_index: Mapping[str, OfflineDepMetadata] | None = None
 
 
 @dataclass(frozen=True)
@@ -517,6 +526,8 @@ def load_split_router_config(
     *,
     pinned_clusters_manifest: Path | None = None,
     frozen_rl_val_cluster_ids: Iterable[str] = (),
+    allowed_external_rl_deps: Iterable[str] = (),
+    offline_dep_store_index: Mapping[str, OfflineDepMetadata] | None = None,
 ) -> SplitRouterConfig:
     """Load `SplitRouterConfig` from `configs/pipeline.yaml` and `configs/sources.yaml`."""
     p_path = pipeline_yaml or DEFAULT_PIPELINE_CONFIG
@@ -580,6 +591,13 @@ def load_split_router_config(
     }
     cfg_frozen_val.update(str(c).strip() for c in frozen_rl_val_cluster_ids if str(c).strip())
 
+    cfg_allowed_ext = {
+        str(d).strip()
+        for d in (sr.get("allowed_external_rl_deps") or ())
+        if str(d).strip()
+    }
+    cfg_allowed_ext.update(str(d).strip() for d in allowed_external_rl_deps if str(d).strip())
+
     return SplitRouterConfig(
         rl_exclusive_cluster_ratio=rl_ratio,
         rl_val_ratio_within_rl=rl_val_ratio,
@@ -589,6 +607,8 @@ def load_split_router_config(
         repo_stage_locks=locks,
         pinned_clusters_manifest=raw_pin_manifest,
         frozen_rl_val_cluster_ids=frozenset(cfg_frozen_val),
+        allowed_external_rl_deps=frozenset(cfg_allowed_ext),
+        offline_dep_store_index=offline_dep_store_index,
     )
 
 
@@ -643,7 +663,11 @@ def precompute_routing_features(
     """
     cfg = config or load_split_router_config()
     impl_c, test_fc, test_bc = _count_files_and_tests(files)
-    is_wasm = _is_wasm_self_contained_for_rl(files)
+    is_wasm = _is_wasm_self_contained_for_rl(
+        files,
+        allowed_external_rl_deps=cfg.allowed_external_rl_deps,
+        offline_dep_store_index=cfg.offline_dep_store_index,
+    )
     mh = _compute_candidate_minhash(
         files,
         num_perm=cfg.minhash_num_perm,
@@ -664,23 +688,107 @@ _MOD_SUPP_TARGETS_RE = re.compile(
 )
 
 
-def _is_wasm_self_contained_for_rl(files: Sequence[CandidateFileInput]) -> bool:
+def _external_deps_allowed_for_rl(
+    direct_deps: Sequence[str],
+    imported_pkg_paths: Sequence[str],
+    *,
+    allowed_external_rl_deps: frozenset[str] | Iterable[str] = (),
+    offline_dep_store_index: Mapping[str, OfflineDepMetadata] | None = None,
+) -> bool:
+    """Validate that all direct & transitive external deps satisfy all 4 offline RLVR invariants:
+      (a) hit both `allowed_external_rl_deps` whitelist and `offline_dep_store_index`,
+      (b) strictly permissive SPDX license,
+      (c) zero dangerous build hooks (`config_guard`),
+      (d) zero `extern "C"` FFI in every imported subpackage.
+    """
+    if not direct_deps:
+        return True
+    whitelist = frozenset(str(d).strip() for d in allowed_external_rl_deps if str(d).strip())
+    if not whitelist or offline_dep_store_index is None:
+        return False
+
+    policy = load_license_policy()
+    queue: deque[tuple[str, bool]] = deque((d, True) for d in direct_deps)
+    visited: set[str] = set()
+
+    while queue:
+        dep_mod, is_direct = queue.popleft()
+        if dep_mod in visited:
+            continue
+        visited.add(dep_mod)
+
+        # (a) Strict whitelist & offline dep cache membership
+        if not is_safe_dep_module_name(dep_mod) or dep_mod not in whitelist:
+            return False
+        meta = offline_dep_store_index.get(dep_mod)
+        if meta is None:
+            return False
+
+        # (b) Strictly permissive SPDX license
+        if meta.license_status != "permissive":
+            return False
+        if meta.spdx_license:
+            if evaluate_spdx_expression(meta.spdx_license, policy) != "permissive":
+                return False
+
+        # (c) Zero dangerous build hooks (`pre-build` / `postadd`)
+        if meta.has_dangerous_hooks:
+            return False
+
+        # (d) Zero `extern "C"` in imported subpackages
+        if is_direct:
+            matching_imports = [
+                p
+                for p in imported_pkg_paths
+                if p == dep_mod or p.startswith(dep_mod + "/")
+            ]
+            if matching_imports:
+                for imp_path in matching_imports:
+                    if imp_path in meta.subpkg_extern_c:
+                        if meta.subpkg_extern_c[imp_path]:
+                            return False
+                    elif meta.has_extern_c:
+                        return False
+            elif meta.subpkg_extern_c:
+                if meta.subpkg_extern_c.get(dep_mod, meta.has_extern_c):
+                    return False
+            elif meta.has_extern_c:
+                return False
+        else:
+            if meta.has_extern_c:
+                return False
+
+        for sub_dep in meta.transitive_deps:
+            if sub_dep not in visited:
+                queue.append((sub_dep, False))
+
+    return True
+
+
+def _is_wasm_self_contained_for_rl(
+    files: Sequence[CandidateFileInput],
+    *,
+    allowed_external_rl_deps: frozenset[str] | Iterable[str] = (),
+    offline_dep_store_index: Mapping[str, OfflineDepMetadata] | None = None,
+) -> bool:
     """Return True iff `files` can compile and execute inside the zero-privilege
-    `--frozen --target wasm` `SnippetSandboxPool` without external `.mooncakes`
+    `--frozen --target wasm` `SnippetSandboxPool` without disallowed external `.mooncakes`
     dependencies, native/JS-only target locks, or C FFI bindings.
     """
     if not files:
         return True
 
+    direct_ext_deps: list[str] = []
+    imported_pkg_paths: list[str] = []
+
     for f in files:
         fname = f.rel_path.replace("\\", "/").rsplit("/", 1)[-1]
         if fname == "moon.mod":
+            parsed = parse_moon_mod_external_deps(f.content)
+            if parsed.invalid_specs:
+                return False
+            direct_ext_deps.extend(parsed.module_names)
             scrubbed = re.sub(r"(?m)//[^\n]*", "", f.content)
-            for m_imp in _MOD_IMPORT_BLOCK_RE.finditer(scrubbed):
-                for pkg_str in re.findall(r'"([^"\r\n]+)"', m_imp.group(1)):
-                    clean_pkg = pkg_str.strip()
-                    if clean_pkg and not clean_pkg.startswith("moonbitlang/core"):
-                        return False
             m_sup = _MOD_SUPP_TARGETS_RE.search(scrubbed)
             if m_sup:
                 sup_val = m_sup.group(1).lower()
@@ -691,17 +799,16 @@ def _is_wasm_self_contained_for_rl(files: Sequence[CandidateFileInput]) -> bool:
                 return False
 
         elif fname == "moon.mod.json":
+            parsed_j = parse_moon_mod_external_deps(f.content)
+            if parsed_j.invalid_specs:
+                return False
+            direct_ext_deps.extend(parsed_j.module_names)
             try:
                 obj = json.loads(f.content)
             except json.JSONDecodeError:
                 continue
             if not isinstance(obj, Mapping):
                 continue
-            deps = obj.get("deps")
-            if isinstance(deps, Mapping):
-                for dep_key in deps:
-                    if str(dep_key).strip() and not str(dep_key).strip().startswith("moonbitlang/core"):
-                        return False
             opts = obj.get("options") if isinstance(obj.get("options"), Mapping) else {}
             sup_j = str(
                 obj.get("supported-targets")
@@ -721,6 +828,18 @@ def _is_wasm_self_contained_for_rl(files: Sequence[CandidateFileInput]) -> bool:
             ).strip().lower()
             if pref_j in _NON_WASM_TARGETS:
                 return False
+
+        elif fname in ("moon.pkg", "moon.pkg.json"):
+            imported_pkg_paths.extend(parse_moon_pkg_imported_paths(f.content))
+
+    if direct_ext_deps:
+        if not _external_deps_allowed_for_rl(
+            direct_ext_deps,
+            imported_pkg_paths,
+            allowed_external_rl_deps=allowed_external_rl_deps,
+            offline_dep_store_index=offline_dep_store_index,
+        ):
+            return False
 
     for f in files:
         low_rel = f.rel_path.replace("\\", "/").lower()
@@ -1483,7 +1602,11 @@ def route_candidates(
             (
                 clean_cands[i].is_wasm_self_contained
                 if clean_cands[i].is_wasm_self_contained is not None
-                else _is_wasm_self_contained_for_rl(clean_cands[i].files)
+                else _is_wasm_self_contained_for_rl(
+                    clean_cands[i].files,
+                    allowed_external_rl_deps=cfg.allowed_external_rl_deps,
+                    offline_dep_store_index=cfg.offline_dep_store_index,
+                )
             )
             for i in idxs
         ):

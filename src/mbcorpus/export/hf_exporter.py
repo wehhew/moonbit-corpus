@@ -41,7 +41,8 @@ from mbcorpus.builders.cpt_builder import (
 )
 from mbcorpus.builders.rl_builder import RLVR_DATA_SOURCE, RlvrTaskRecord
 from mbcorpus.builders.sft_builder import SFT_PERMISSIVE_ARROW_SCHEMA, SftRecord
-from mbcorpus.io_utils import force_rmtree, read_text_bom_safe, write_text_lf_nobom
+from mbcorpus.io_utils import force_rmtree, read_text_bom_safe, sha256_file, write_text_lf_nobom
+from mbcorpus.mbt_bridge import MbtCoreBridge
 from mbcorpus.quality.audit_report import (
     QualityAuditConfig,
     QualityAuditReport,
@@ -59,6 +60,13 @@ from mbcorpus.quality.license_gate import (
     render_third_party_notices,
 )
 from mbcorpus.rl_verifier.reward_server import _coerce_scaffold_files
+from mbcorpus.toolchain.mooncakes_deps import (
+    OFFLINE_BUNDLE_FILENAME,
+    OFFLINE_MANIFEST_FILENAME,
+    OfflineMooncakesBundleResult,
+    build_offline_mooncakes_bundle,
+    collect_referenced_external_deps,
+)
 
 HF_CONFIG_NAMES: tuple[str, ...] = (
     "cpt_permissive",
@@ -660,6 +668,8 @@ class HfStagingResult:
     spot_check_path: Path
     quality_report: QualityAuditReport
     verification: LocalStagingVerificationResult | None = None
+    offline_mooncakes_bundle_path: Path | None = None
+    offline_mooncakes_manifest_path: Path | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -674,6 +684,16 @@ class HfStagingResult:
             "rl_manifest_path": str(self.rl_manifest_path),
             "quality_report_path": str(self.quality_report_path),
             "spot_check_path": str(self.spot_check_path),
+            "offline_mooncakes_bundle_path": (
+                str(self.offline_mooncakes_bundle_path)
+                if self.offline_mooncakes_bundle_path is not None
+                else None
+            ),
+            "offline_mooncakes_manifest_path": (
+                str(self.offline_mooncakes_manifest_path)
+                if self.offline_mooncakes_manifest_path is not None
+                else None
+            ),
             "passed_static_gates": self.quality_report.passed_static_gates,
             "ready_for_public_release": self.quality_report.ready_for_public_release,
             "verification": self.verification.to_dict() if self.verification is not None else None,
@@ -721,6 +741,40 @@ def _parse_readme_frontmatter(readme_path: Path) -> dict[str, Any]:
     return parsed
 
 
+def export_offline_mooncakes_bundle(
+    output_dir: Path,
+    *,
+    rl_verifiable: Sequence[RlvrTaskRecord | Mapping[str, Any]] | pa.Table | pl.DataFrame | Path,
+    mooncakes_cache_dir: Path,
+    allowed_external_deps: frozenset[str] | Iterable[str] | None = None,
+    bridge: MbtCoreBridge | None = None,
+    license_policy: LicensePolicy | None = None,
+    decontam_index: HoldoutDecontamIndex | None = None,
+    license_overrides: Mapping[str, str] | None = None,
+) -> OfflineMooncakesBundleResult | None:
+    """Package all whitelisted external deps referenced by `rl_verifiable` into `output_dir`.
+
+    Returns `None` if `rl_verifiable` references zero external dependencies; otherwise
+    writes `offline_mooncakes_bundle.tar.gz` and `offline_mooncakes_manifest.json` after
+    enforcing `config_guard` zero hooks, permissive SPDX license gate, and optional
+    `HoldoutDecontamIndex` decontamination.
+    """
+    rl_rows = [coerce_rl_record_for_hf(r) for r in _load_raw_rows(rl_verifiable)]
+    referenced = collect_referenced_external_deps(rl_rows)
+    if not referenced:
+        return None
+    return build_offline_mooncakes_bundle(
+        output_dir,
+        mooncakes_cache_dir=mooncakes_cache_dir,
+        referenced_modules=referenced,
+        allowed_external_deps=allowed_external_deps,
+        bridge=bridge,
+        license_policy=license_policy,
+        decontam_index=decontam_index,
+        license_overrides=license_overrides,
+    )
+
+
 def stage_huggingface_dataset(
     staging_dir: Path,
     *,
@@ -743,6 +797,9 @@ def stage_huggingface_dataset(
     proxy_report: Mapping[str, Any] | None = None,
     external_reports_dir: Path | None = None,
     license_policy: LicensePolicy | None = None,
+    mooncakes_cache_dir: Path | None = None,
+    allowed_external_deps: frozenset[str] | Iterable[str] | None = None,
+    bridge: MbtCoreBridge | None = None,
 ) -> HfStagingResult:
     """Validate all 4 configurations, enforce license & 5-layer static QA gates, write Zstd
     Parquet shards, `rl_manifest.json`, `THIRD_PARTY_NOTICES.md`, `README.md`, and QA reports.
@@ -857,9 +914,23 @@ def stage_huggingface_dataset(
             pq.write_table(pa_tbl, out_p, compression="zstd")
             shard_paths[cfg_name][split_name] = out_p
 
-    # 5. Write `rl_verifiable/rl_manifest.json`
+    # 5. Optional offline `.mooncakes/` dependency bundle + `rl_verifiable/rl_manifest.json`
+    bundle_res: OfflineMooncakesBundleResult | None = None
+    if mooncakes_cache_dir is not None and rl_hf_rows:
+        referenced_ext = collect_referenced_external_deps(rl_hf_rows)
+        if referenced_ext:
+            bundle_res = build_offline_mooncakes_bundle(
+                staging_resolved / "rl_verifiable",
+                mooncakes_cache_dir=mooncakes_cache_dir,
+                referenced_modules=referenced_ext,
+                allowed_external_deps=allowed_external_deps,
+                bridge=bridge,
+                license_policy=active_policy,
+                decontam_index=decontam_index,
+            )
+
     rl_clusters_sorted = sorted({r["repo_cluster_id"] for r in rl_hf_rows})
-    rl_manifest_payload = {
+    rl_manifest_payload: dict[str, Any] = {
         "stage": "rl",
         "data_source": RLVR_DATA_SOURCE,
         "moonc_version": quality_report.moonc_version or DEFAULT_MOONC_VERSION,
@@ -887,15 +958,26 @@ def stage_huggingface_dataset(
             },
         },
     }
+    if bundle_res is not None:
+        rl_manifest_payload["offline_mooncakes_bundle"] = {
+            "bundle_file": OFFLINE_BUNDLE_FILENAME,
+            "manifest_file": OFFLINE_MANIFEST_FILENAME,
+            "bundle_sha256": bundle_res.bundle_sha256,
+            "module_count": len(bundle_res.modules),
+            "modules": [m["module"] for m in bundle_res.modules],
+        }
     rl_manifest_path = staging_resolved / "rl_verifiable" / "rl_manifest.json"
     write_text_lf_nobom(
         rl_manifest_path,
         json.dumps(rl_manifest_payload, ensure_ascii=False, indent=2) + "\n",
     )
 
-    # 6. Write `THIRD_PARTY_NOTICES.md`
+    # 6. Write `THIRD_PARTY_NOTICES.md` (including any bundled offline `.mooncakes/` deps)
+    merged_audits_in: list[ModuleLicenseAudit] = list(license_audits) if license_audits is not None else []
+    if bundle_res is not None:
+        merged_audits_in.extend(bundle_res.license_audits)
     notices_md = build_merged_third_party_notices(
-        license_audits=license_audits,
+        license_audits=merged_audits_in if merged_audits_in else None,
         shard_rows_by_config={
             "cpt_permissive": cpt_perm_rows,
             "cpt_docs_cc_by_sa": cpt_docs_rows,
@@ -960,6 +1042,8 @@ def stage_huggingface_dataset(
         spot_check_path=spot_check_path,
         quality_report=quality_report,
         verification=verification,
+        offline_mooncakes_bundle_path=bundle_res.bundle_path if bundle_res is not None else None,
+        offline_mooncakes_manifest_path=bundle_res.manifest_path if bundle_res is not None else None,
     )
 
 
@@ -1070,6 +1154,23 @@ def verify_local_hf_staging(
         raise ValueError(
             "rl_verifiable Parquet row counts do not match rl_manifest.json split counts"
         )
+
+    bundle_file = staging_resolved / "rl_verifiable" / OFFLINE_BUNDLE_FILENAME
+    bundle_manifest_file = staging_resolved / "rl_verifiable" / OFFLINE_MANIFEST_FILENAME
+    if bundle_file.is_file() or bundle_manifest_file.is_file():
+        if not (bundle_file.is_file() and bundle_manifest_file.is_file()):
+            raise FileNotFoundError(
+                f"Incomplete offline mooncakes artifacts in {staging_resolved / 'rl_verifiable'}: "
+                f"both {OFFLINE_BUNDLE_FILENAME} and {OFFLINE_MANIFEST_FILENAME} are required."
+            )
+        bm = json.loads(read_text_bom_safe(bundle_manifest_file))
+        expected_bundle_sha = str(bm.get("bundle_sha256") or "").strip().lower()
+        actual_bundle_sha = sha256_file(bundle_file).lower()
+        if not expected_bundle_sha or expected_bundle_sha != actual_bundle_sha:
+            raise ValueError(
+                f"SHA-256 mismatch on {bundle_file.name}: manifest={expected_bundle_sha!r}, "
+                f"actual={actual_bundle_sha!r}"
+            )
 
     # 2. Verify every declared config via `datasets.load_dataset(str(staging_dir), config_name)`
     configs_to_load = (
@@ -1336,6 +1437,7 @@ __all__ = [
     "dict_to_hf_kv_list",
     "export_and_publish_hf_dataset",
     "export_hf_staging",
+    "export_offline_mooncakes_bundle",
     "publish_to_huggingface",
     "render_dataset_card",
     "stage_huggingface_dataset",
