@@ -241,6 +241,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--rlvr-save-steps", type=int, default=None, help="Optional GRPO RLVR step checkpoint interval override (e.g. 20)")
     parser.add_argument("--save-total-limit", type=int, default=2, help="Maximum retained step checkpoints per stage")
     parser.add_argument("--sandbox-pool-size", type=int, default=0, help="Parallel Wasm sandbox workers (0 = auto up to 8)")
+    parser.add_argument(
+        "--mooncakes-cache-dir",
+        default=None,
+        help="Optional offline read-only .mooncakes cache dir or offline_mooncakes_bundle.tar.gz for RLVR",
+    )
     parser.add_argument("--skip-post-train-decontam", action="store_true", help="Skip post-train full corpus decontam rescan (use only for quick debug runs)")
     parser.add_argument("--no-resume", action="store_true", help="Ignore cached stage metrics/checkpoints")
     parser.add_argument("--seed", type=int, default=42, help="Random seed")
@@ -393,6 +398,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             use_vllm_grpo=bool(args.use_vllm_grpo),
             save_steps=args.save_steps,
             cpt_save_steps=args.cpt_save_steps,
+            mooncakes_cache_dir=Path(args.mooncakes_cache_dir) if args.mooncakes_cache_dir else None,
             sft_save_steps=args.sft_save_steps,
             rlvr_save_steps=args.rlvr_save_steps,
             save_total_limit=args.save_total_limit,

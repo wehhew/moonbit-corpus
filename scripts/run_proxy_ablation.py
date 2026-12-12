@@ -128,6 +128,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--sft-save-steps", type=int, default=None, help="Optional SFT step checkpoint interval override (e.g. 50)")
     parser.add_argument("--rlvr-save-steps", type=int, default=None, help="Optional GRPO RLVR step checkpoint interval override (e.g. 20)")
     parser.add_argument("--save-total-limit", type=int, default=2, help="Maximum retained step checkpoints per stage")
+    parser.add_argument(
+        "--mooncakes-cache-dir",
+        default=None,
+        help="Optional offline read-only .mooncakes cache dir or offline_mooncakes_bundle.tar.gz for RLVR",
+    )
     parser.add_argument("--no-pack-cpt", action="store_true", help="Disable token-level CPT packing/windowing")
     parser.add_argument("--no-resume", action="store_true", help="Ignore cached stage checkpoints and metrics")
     parser.add_argument("--skip-post-train-decontam", action="store_true", help="Skip redundant post-train full corpus decontam scan")
@@ -210,6 +215,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             resume=not bool(args.no_resume),
             skip_post_train_decontam=bool(args.skip_post_train_decontam),
             sandbox_pool_size=args.sandbox_pool_size,
+            mooncakes_cache_dir=Path(args.mooncakes_cache_dir) if args.mooncakes_cache_dir else None,
             seed=args.seed,
         )
         runner = HfPeftTrlProxyRunner(config=cfg)

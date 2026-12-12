@@ -53,6 +53,10 @@ from mbcorpus.builders.sft_builder import (
 from mbcorpus.mbt_bridge import MbtCoreBridge, find_moon_binaries
 from mbcorpus.quality.decontaminate import CandidateFileInput
 from mbcorpus.quality.split_router import RoutedCandidateRecord
+from mbcorpus.toolchain.mooncakes_deps import (
+    is_safe_dep_module_name,
+    parse_moon_mod_external_deps,
+)
 from mbcorpus.toolchain.snippet_pool import SnippetEvalResult, SnippetSandboxPool
 from mbcorpus.toolchain.win_job import run_bounded_subprocess
 
@@ -430,12 +434,18 @@ def _load_json_lenient(raw_text: str) -> Any:
         return None
 
 
-def _sanitize_rl_moon_mod(mod_text: str) -> str:
+def _sanitize_rl_moon_mod(
+    mod_text: str,
+    *,
+    allowed_external_deps: frozenset[str] | Iterable[str] | None = None,
+) -> str:
     """Sanitize `moon.mod` for MoonBit 1.0 RC1:
     - Strip obsolete `exclude: [...]` / `exclude = [...]` (single-line or multiline).
     - Strip obsolete `max_line_width: ...` keys inside `options(...)` that emit RC1 warnings.
     - Drop empty `options( )` blocks left behind after stripping.
+    - Preserve whitelisted `import { ... }` external registry dependency blocks intact.
     """
+    _ = allowed_external_deps
     cleaned = _normalize_lf(mod_text)
     cleaned = re.sub(
         r'(?ms)^[ \t]*"?exclude"?[ \t]*[:=][ \t]*\[[^\]]*\][ \t]*,?[ \t]*\n?',
@@ -455,6 +465,7 @@ def _migrate_moon_mod_json(
     mod_json_text: str,
     *,
     fallback_slug: str = "rlpkg/eval",
+    allowed_external_deps: frozenset[str] | Iterable[str] | None = None,
 ) -> str:
     """Convert a legacy `moon.mod.json` manifest into clean MoonBit 1.0 `moon.mod` DSL in memory."""
     obj = _load_json_lenient(mod_json_text)
@@ -494,14 +505,21 @@ def _migrate_moon_mod_json(
                 if isinstance(dep_val, str) and dep_val.strip():
                     dep_items.append(f'  "{d_str}@{dep_val.strip()}",')
                 elif isinstance(dep_val, Mapping):
+                    d_path = str(dep_val.get("path") or "").strip()
                     d_ver = str(dep_val.get("version") or "").strip()
-                    if d_ver:
+                    if d_path and not d_ver:
+                        # Preserve local path spec so fail-closed validator rejects traversal/unversioned paths.
+                        dep_items.append(f'  "{d_path}",')
+                    elif d_ver:
                         dep_items.append(f'  "{d_str}@{d_ver}",')
                     else:
-                        dep_items.append(f'  "{d_str}",')
+                        dep_items.append(f'  "{d_str}@0.0.0",')
             if dep_items:
                 lines.append("import {\n" + "\n".join(dep_items) + "\n}")
-        return _sanitize_rl_moon_mod("\n".join(lines) + "\n")
+        return _sanitize_rl_moon_mod(
+            "\n".join(lines) + "\n",
+            allowed_external_deps=allowed_external_deps,
+        )
 
     # Regex fallback for severely malformed `moon.mod.json`
     mod_name_j, short = extract_module_and_pkg_short_name(mod_json_text)
@@ -4337,6 +4355,7 @@ def extract_hollowed_package_candidates(
     enable_multi_fn_fallback: bool = True,
     include_deferred_fallbacks: bool = False,
     max_reference_chars: int = MAX_RLVR_REFERENCE_CHARS,
+    allowed_external_deps: frozenset[str] | Iterable[str] | None = None,
 ) -> tuple[list[HollowedPackageSpec], list[RejectedRlCandidate]]:
     """Inspect a clean `rl_exclusive_cluster` module and extract hollowed black-box RLVR candidates."""
     validated = validate_rl_exclusive_routing(routing)
@@ -4353,12 +4372,40 @@ def extract_hollowed_package_candidates(
         raw_mod = _migrate_moon_mod_json(
             file_map["moon.mod.json"],
             fallback_slug=validated["source_repo"].strip("/"),
+            allowed_external_deps=allowed_external_deps,
         )
     if raw_mod is None:
         slug = validated["source_repo"].strip("/")
         mod_slug = slug if "/" in slug else f"rlpkg/{slug or 'eval'}"
         raw_mod = f'name = "{mod_slug}"\nversion = "0.1.0"\n'
-    raw_mod = _sanitize_rl_moon_mod(raw_mod)
+    raw_mod = _sanitize_rl_moon_mod(raw_mod, allowed_external_deps=allowed_external_deps)
+
+    # Validate external registry dependencies early (fail closed on path traversal or disallowed deps).
+    parsed_ext_deps = parse_moon_mod_external_deps(raw_mod)
+    if parsed_ext_deps.invalid_specs:
+        return [], [
+            RejectedRlCandidate(
+                cid,
+                "moon.mod",
+                "invalid_external_dep_spec",
+                ", ".join(parsed_ext_deps.invalid_specs)[:240],
+            )
+        ]
+    if parsed_ext_deps.deps and allowed_external_deps is not None:
+        wl_set = frozenset(
+            str(d).strip() for d in allowed_external_deps if is_safe_dep_module_name(str(d).strip())
+        )
+        disallowed_mods = [m for m, _ in parsed_ext_deps.deps if m not in wl_set]
+        if disallowed_mods:
+            return [], [
+                RejectedRlCandidate(
+                    cid,
+                    "moon.mod",
+                    "disallowed_external_dep",
+                    ", ".join(disallowed_mods)[:240],
+                )
+            ]
+
     mod_source_dir = _extract_moon_mod_source_dir(raw_mod)
 
     # Group `.mbt` files by package directory (`""` for root package, `"sub"` for subpackages)
@@ -5867,11 +5914,17 @@ def build_rlvr_tasks_for_candidate(
     max_reference_chars: int = MAX_RLVR_REFERENCE_CHARS,
     enable_multi_fn_fallback: bool = True,
     round_robin_by_file: bool = True,
+    allowed_external_deps: frozenset[str] | Iterable[str] | None = None,
 ) -> RlBuildBatchResult:
     """Build verified `RlvrTaskRecord`s from a single `rl_exclusive_cluster` candidate."""
     validated = validate_rl_exclusive_routing(routing)
     active_bridge = bridge or pool.bridge
     resolved_moonc = moonc_version or detect_moonc_version()
+    effective_allowed_deps = (
+        allowed_external_deps
+        if allowed_external_deps is not None
+        else getattr(pool, "effective_allowed_external_deps", None)
+    )
 
     hollowed_specs, rejected = extract_hollowed_package_candidates(
         validated,
@@ -5882,6 +5935,7 @@ def build_rlvr_tasks_for_candidate(
         enable_multi_fn_fallback=enable_multi_fn_fallback,
         include_deferred_fallbacks=enable_multi_fn_fallback,
         max_reference_chars=max_reference_chars,
+        allowed_external_deps=effective_allowed_deps,
     )
 
     admitted: list[RlvrTaskRecord] = []
@@ -5904,6 +5958,8 @@ def build_rlvr_tasks_for_candidate(
         pk = _pkg_group_key(sp)
         pkg_spec_counts[pk] = pkg_spec_counts.get(pk, 0) + 1
 
+    preflight_checked_pkgs: set[tuple[str, str, str]] = set()
+    preflight_failed_pkgs: dict[tuple[str, str, str], tuple[str, str]] = {}
     checked_pkg_impl_compile: set[tuple[str, str, str]] = set()
     failed_pkg_impl_compile: dict[tuple[str, str, str], str] = {}
     admitted_base_files: set[str] = set()
@@ -5921,6 +5977,45 @@ def build_rlvr_tasks_for_candidate(
             return
 
         pk = _pkg_group_key(hspec)
+        # Upfront 1-shot package-level compilation preflight (`deny_warn=False`, zero test runs)
+        # for multi-spec packages: eliminates N*positive_probe_failed on uncompilable packages.
+        if (
+            pkg_spec_counts.get(pk, 0) >= 2
+            and pk not in preflight_checked_pkgs
+            and hasattr(pool, "preflight_check_package")
+        ):
+            preflight_checked_pkgs.add(pk)
+            pf_scaf = {
+                k: v
+                for k, v in hspec.scaffold_files.items()
+                if k != DEFAULT_TARGET_FILE and not _is_test_mbt_path(k)
+            }
+            pf_res = pool.preflight_check_package(
+                task_id=f"{cid}:{pk[1]}:{pk[2]}",
+                scaffold_files=pf_scaf,
+                impl_code=hspec.reference_solution,
+                deny_warn=False,
+            )
+            if not pf_res.compile_passed:
+                pf_reason = (
+                    pf_res.anticheat_violations[0]
+                    if (not pf_res.anticheat_passed and pf_res.anticheat_violations)
+                    else "pkg_preflight_compile_failed"
+                )
+                preflight_failed_pkgs[pk] = (pf_reason, (pf_res.stderr or "")[:240])
+
+        if pk in preflight_failed_pkgs:
+            pf_reason, pf_details = preflight_failed_pkgs[pk]
+            rej_list.append(
+                RejectedRlCandidate(
+                    candidate_id=cid,
+                    source_rel_path=hspec.source_rel_path,
+                    reason=pf_reason,
+                    details=pf_details,
+                )
+            )
+            return
+
         if pk in failed_pkg_impl_compile:
             rej_list.append(
                 RejectedRlCandidate(
@@ -6192,6 +6287,7 @@ def build_rlvr_dataset(
     max_reference_chars: int = MAX_RLVR_REFERENCE_CHARS,
     enable_multi_fn_fallback: bool = True,
     round_robin_by_file: bool = True,
+    allowed_external_deps: frozenset[str] | Iterable[str] | None = None,
 ) -> RlBuildBatchResult:
     """Build Stage 5A RLVR dataset across a sequence of `(routing_record, package_files)` pairs."""
     # Pre-validate ALL routing records upfront so any isolation breach fails fast
@@ -6217,6 +6313,7 @@ def build_rlvr_dataset(
             max_reference_chars=max_reference_chars,
             enable_multi_fn_fallback=enable_multi_fn_fallback,
             round_robin_by_file=round_robin_by_file,
+            allowed_external_deps=allowed_external_deps,
         )
         for task in sub_res.tasks:
             if task.id not in seen_ids:

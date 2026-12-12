@@ -49,7 +49,13 @@ from mbcorpus.export.eval_harness import (
 from mbcorpus.io_utils import read_jsonl, write_jsonl, write_text_lf_nobom
 from mbcorpus.mbt_bridge import MbtCoreBridge
 from mbcorpus.quality.decontaminate import HoldoutDecontamIndex
-from mbcorpus.rl_verifier.reward_server import _coerce_scaffold_files, trl_reward_func
+from mbcorpus.rl_verifier.reward_server import (
+    RewardVerifierConfig,
+    RlvrRewardVerifier,
+    _coerce_scaffold_files,
+    trl_reward_func,
+)
+from mbcorpus.toolchain.mooncakes_deps import resolve_or_extract_mooncakes_cache
 from mbcorpus.toolchain.migrator import SafeSyntaxMigrator
 from mbcorpus.toolchain.snippet_pool import SnippetSandboxPool
 
@@ -1431,9 +1437,16 @@ class ProxyTrainingConfig:
     resume: bool = True
     skip_post_train_decontam: bool = False
     sandbox_pool_size: int = 0
+    mooncakes_cache_dir: Path | None = None
     seed: int = 42
 
     def __post_init__(self) -> None:
+        if self.mooncakes_cache_dir is not None and not isinstance(self.mooncakes_cache_dir, Path):
+            object.__setattr__(
+                self,
+                "mooncakes_cache_dir",
+                Path(str(self.mooncakes_cache_dir)),
+            )
         if self.grpo_load_in_4bit and self.use_vllm_grpo:
             raise ValueError(
                 "Invalid configuration: --grpo-load-in-4bit cannot be combined with --use-vllm-grpo "
@@ -4043,10 +4056,41 @@ class HfPeftTrlProxyRunner:
                             )
                             grpo_kwargs["generation_kwargs"] = gen_kw
 
+                    resolved_mc_dir, resolved_mc_allowed = resolve_or_extract_mooncakes_cache(
+                        self.config.mooncakes_cache_dir,
+                        staging_or_parquet_dir=Path(staging_dir),
+                        extract_root=out_root / "offline_mooncakes_cache",
+                    )
+                    if resolved_mc_dir is not None:
+                        rl_verifier_cfg = RewardVerifierConfig.from_yaml(
+                            pool_size=self._resolve_sandbox_pool_size(),
+                            mooncakes_cache_dir=resolved_mc_dir,
+                            allowed_external_deps=resolved_mc_allowed,
+                        )
+                        rl_verifier_inst = RlvrRewardVerifier(config=rl_verifier_cfg)
+
+                        def _bound_trl_reward_func(
+                            prompts: Sequence[Any],
+                            completions: Sequence[Any],
+                            ground_truth: Sequence[Any] | None = None,
+                            **r_kwargs: Any,
+                        ) -> list[float]:
+                            return trl_reward_func(
+                                prompts,
+                                completions,
+                                ground_truth=ground_truth,
+                                verifier=rl_verifier_inst,
+                                **r_kwargs,
+                            )
+
+                        active_reward_funcs: list[Any] = [_bound_trl_reward_func]
+                    else:
+                        active_reward_funcs = [trl_reward_func]
+
                     grpo_cfg = trl_mod.GRPOConfig(**grpo_kwargs)
                     grpo_trainer = trl_mod.GRPOTrainer(
                         model=model_holder["model"],
-                        reward_funcs=[trl_reward_func],
+                        reward_funcs=active_reward_funcs,
                         args=grpo_cfg,
                         train_dataset=rl_ds,
                         processing_class=tokenizer,
