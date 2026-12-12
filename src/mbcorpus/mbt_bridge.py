@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections import OrderedDict
 import copy
 import hashlib
+import json
 import shutil
 import tempfile
 import threading
@@ -16,7 +17,7 @@ from mbcorpus._resources import (
     find_source_repo_root,
     get_bundled_mbt_core_wasm,
 )
-from mbcorpus.io_utils import read_jsonl, write_jsonl
+from mbcorpus.io_utils import read_text_bom_safe, write_jsonl
 from mbcorpus.toolchain.win_job import run_bounded_subprocess
 
 
@@ -145,6 +146,74 @@ class MbtCoreBridge:
 
         return [r for r in results if r is not None]
 
+    @staticmethod
+    def _parse_bridge_jsonl_lines(
+        out_jsonl: Path,
+        chunk: list[dict[str, Any]],
+        *,
+        chunk_idx: int,
+    ) -> tuple[list[dict[str, Any]], bool]:
+        """Parse `mbt_core` JSONL output strictly on LF with per-line diagnostics & fault tolerance.
+
+        Returns `(responses, had_error)`. If any single line fails `json.loads`, returns an
+        explicit `{id, ok: False, error}` record with rich context instead of crashing the batch.
+        """
+        raw_text = read_text_bom_safe(out_jsonl)
+        non_empty_lines = [ln.strip() for ln in raw_text.split("\n") if ln.strip()]
+        if len(non_empty_lines) != len(chunk):
+            return [], True
+
+        parsed: list[dict[str, Any]] = []
+        had_error = False
+        for line_idx, (raw_line, req) in enumerate(zip(non_empty_lines, chunk)):
+            try:
+                obj = json.loads(raw_line)
+                if not isinstance(obj, dict):
+                    raise ValueError(f"Expected JSON object, got {type(obj).__name__}")
+                parsed.append(obj)
+            except (json.JSONDecodeError, ValueError) as exc:
+                had_error = True
+                snippet = raw_line[:160].replace("\n", "\\n")
+                parsed.append(
+                    {
+                        "id": str(req.get("id") or line_idx),
+                        "ok": False,
+                        "error": (
+                            f"bridge_json_decode_error(chunk={chunk_idx}, line={line_idx + 1}, "
+                            f"op={req.get('op')!r}, filename={req.get('filename')!r}): "
+                            f"{exc}; preview={snippet!r}"
+                        ),
+                    }
+                )
+        return parsed, had_error
+
+    def _run_single_chunk_subprocess(
+        self,
+        wasm_bin: Path,
+        chunk: list[dict[str, Any]],
+        tmp: Path,
+        *,
+        tag: str,
+        chunk_idx: int,
+        timeout_sec: float,
+    ) -> tuple[list[dict[str, Any]], bool]:
+        in_jsonl = tmp / f"req_{tag}.jsonl"
+        out_jsonl = tmp / f"resp_{tag}.jsonl"
+        try:
+            write_jsonl(in_jsonl, chunk)
+            res = run_bounded_subprocess(
+                [str(self.moonrun_bin), str(wasm_bin), str(in_jsonl), str(out_jsonl)],
+                timeout_sec=timeout_sec,
+            )
+            if res.returncode != 0 or not out_jsonl.exists():
+                raise RuntimeError(
+                    f"mbt_core execution failed (rc={res.returncode}):\n{res.stdout}\n{res.stderr}"
+                )
+            return self._parse_bridge_jsonl_lines(out_jsonl, chunk, chunk_idx=chunk_idx)
+        finally:
+            in_jsonl.unlink(missing_ok=True)
+            out_jsonl.unlink(missing_ok=True)
+
     def _execute_uncached_batch(
         self,
         requests: list[dict[str, Any]],
@@ -178,20 +247,70 @@ class MbtCoreBridge:
         with tempfile.TemporaryDirectory(prefix="mbt_bridge_") as tmpdir:
             tmp = Path(tmpdir)
             for c_idx, chunk in enumerate(chunks):
-                in_jsonl = tmp / f"req_{c_idx}.jsonl"
-                out_jsonl = tmp / f"resp_{c_idx}.jsonl"
-                write_jsonl(in_jsonl, chunk)
-                res = run_bounded_subprocess(
-                    [str(self.moonrun_bin), str(wasm_bin), str(in_jsonl), str(out_jsonl)],
+                parsed, had_err = self._run_single_chunk_subprocess(
+                    wasm_bin,
+                    chunk,
+                    tmp,
+                    tag=str(c_idx),
+                    chunk_idx=c_idx,
                     timeout_sec=chunk_timeout,
                 )
-                if res.returncode != 0 or not out_jsonl.exists():
-                    raise RuntimeError(
-                        f"mbt_core execution failed (rc={res.returncode}):\n{res.stdout}\n{res.stderr}"
+                if not had_err and len(parsed) == len(chunk):
+                    all_out.extend(parsed)
+                    continue
+
+                # Per-request isolation fallback: a single malformed/huge file never aborts a multi-item chunk
+                if len(chunk) > 1:
+                    for s_idx, single_req in enumerate(chunk):
+                        try:
+                            s_parsed, s_err = self._run_single_chunk_subprocess(
+                                wasm_bin,
+                                [single_req],
+                                tmp,
+                                tag=f"{c_idx}_iso_{s_idx}",
+                                chunk_idx=c_idx,
+                                timeout_sec=chunk_timeout,
+                            )
+                            if s_parsed:
+                                all_out.append(s_parsed[0])
+                            else:
+                                all_out.append(
+                                    {
+                                        "id": str(single_req.get("id") or s_idx),
+                                        "ok": False,
+                                        "error": (
+                                            f"bridge_empty_or_mismatched_jsonl("
+                                            f"op={single_req.get('op')!r}, "
+                                            f"filename={single_req.get('filename')!r})"
+                                        ),
+                                    }
+                                )
+                        except Exception as exc:
+                            all_out.append(
+                                {
+                                    "id": str(single_req.get("id") or s_idx),
+                                    "ok": False,
+                                    "error": (
+                                        f"bridge_isolated_request_error("
+                                        f"op={single_req.get('op')!r}, "
+                                        f"filename={single_req.get('filename')!r}): {exc}"
+                                    ),
+                                }
+                            )
+                elif parsed:
+                    all_out.extend(parsed)
+                else:
+                    req0 = chunk[0]
+                    all_out.append(
+                        {
+                            "id": str(req0.get("id") or "0"),
+                            "ok": False,
+                            "error": (
+                                f"bridge_empty_or_mismatched_jsonl("
+                                f"op={req0.get('op')!r}, filename={req0.get('filename')!r})"
+                            ),
+                        }
                     )
-                all_out.extend(read_jsonl(out_jsonl))
-                in_jsonl.unlink(missing_ok=True)
-                out_jsonl.unlink(missing_ok=True)
         return all_out
 
     def inspect_mod(self, filename: str, content: str) -> dict[str, Any]:

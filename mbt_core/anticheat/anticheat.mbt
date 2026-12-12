@@ -148,6 +148,33 @@ pub fn scan_candidate(
           }
         }
       }
+      @syntax.Impl::TopImpl(params~, body~, attrs~, ..) => {
+        if body is @syntax.DeclBody::DeclStubs(_) {
+          has_extern = true
+        }
+        for a in attrs {
+          let aname = match a.name() {
+            Some(n) => n
+            None => ""
+          }
+          if aname == "cfg" ||
+            aname == "warnings" ||
+            aname == "coverage.skip" ||
+            a.raw.contains("coverage.skip") ||
+            a.raw.contains("warnings") {
+            has_suppressed_attrs = true
+          }
+        }
+        for p in params {
+          if p
+            is @syntax.Parameter::QuestionOptional(
+              ty=Some(@syntax.Type::Option(..)),
+              ..
+            ) {
+            has_double_option_antipattern = true
+          }
+        }
+      }
       _ => ()
     }
   }

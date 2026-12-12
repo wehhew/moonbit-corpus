@@ -996,7 +996,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--rl-max-tasks-per-candidate",
         type=int,
         default=8,
-        help="Max admitted RLVR tasks per RL-exclusive module.",
+        help="Max admitted RLVR tasks per RL-exclusive module (interleaved round-robin across files).",
+    )
+    p.add_argument(
+        "--rl-disable-multi-fn-fallback",
+        action="store_true",
+        help="Disable controlled cohesive 2-5 fn fallback for files with 0 single-fn RLVR tasks.",
+    )
+    p.add_argument(
+        "--rl-no-round-robin",
+        action="store_true",
+        help="Disable cross-file round-robin ordering when applying --rl-max-tasks-per-candidate.",
     )
     p.add_argument(
         "--max-repo-bytes",
@@ -2243,6 +2253,8 @@ def run_full_harvest(args: argparse.Namespace) -> dict[str, Any]:
                 pool=rl_pool,
                 bridge=t_bridge,
                 max_tasks_per_candidate=int(args.rl_max_tasks_per_candidate),
+                enable_multi_fn_fallback=not bool(getattr(args, "rl_disable_multi_fn_fallback", False)),
+                round_robin_by_file=not bool(getattr(args, "rl_no_round_robin", False)),
             )
             rej_counts = dict(Counter(rej.reason for rej in b_res.rejected))
             payload = {
