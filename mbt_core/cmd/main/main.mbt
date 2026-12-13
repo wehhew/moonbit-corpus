@@ -101,6 +101,10 @@ fn handle_request_line(line : String) -> String {
           let seed = get_int_field(obj, "seed", 0)
           @json.to_json(@mutator.inject_compile_error(content, seed))
         }
+        "mutate_logic_bug" => {
+          let seed = get_int_field(obj, "seed", 0)
+          @json.to_json(@mutator.inject_logic_bug(content, seed))
+        }
         _ => {
           let err_resp : Map[String, Json] = Map([])
           err_resp["id"] = Json::string(req_id)

@@ -39,7 +39,12 @@ from mbcorpus.builders.cpt_builder import (
     assert_cluster_token_cap,
     validate_fim_spans_utf8,
 )
-from mbcorpus.builders.rl_builder import RLVR_DATA_SOURCE, RlvrTaskRecord
+from mbcorpus.builders.rl_builder import (
+    RLVR_BUGFIX_DATA_SOURCE,
+    RLVR_DATA_SOURCE,
+    VALID_RLVR_DATA_SOURCES,
+    RlvrTaskRecord,
+)
 from mbcorpus.builders.sft_builder import SFT_PERMISSIVE_ARROW_SCHEMA, SftRecord
 from mbcorpus.io_utils import force_rmtree, read_text_bom_safe, sha256_file, write_text_lf_nobom
 from mbcorpus.mbt_bridge import MbtCoreBridge
@@ -338,6 +343,17 @@ def coerce_rl_record_for_hf(
         for m in _to_python_list(raw.get("prompt"))
     ]
 
+    data_source = str(raw.get("data_source") or RLVR_DATA_SOURCE)
+    if data_source not in VALID_RLVR_DATA_SOURCES:
+        raise ValueError(
+            f"Unknown data_source={data_source!r} on RLVR task {rec_id!r}; "
+            f"expected one of {sorted(VALID_RLVR_DATA_SOURCES)!r}"
+        )
+    if data_source == RLVR_BUGFIX_DATA_SOURCE and subsplit != "rl_train":
+        raise ValueError(
+            f"RLVR bugfix task {rec_id!r} is strictly forbidden in {subsplit!r} (must be 'rl_train')"
+        )
+
     return {
         "id": rec_id,
         "repo_cluster_id": str(raw["repo_cluster_id"]),
@@ -348,7 +364,7 @@ def coerce_rl_record_for_hf(
         "moonc_version": str(raw["moonc_version"]),
         "quality_tier": str(raw["quality_tier"]),
         "sha256": str(raw["sha256"]),
-        "data_source": str(raw.get("data_source") or RLVR_DATA_SOURCE),
+        "data_source": data_source,
         "rl_subsplit": subsplit,
         "prompt": prompt_msgs,
         "reward_model": {
@@ -606,7 +622,7 @@ All shards are Zstd-compressed Parquet files sharing 9 provenance columns:
 - **`sft_permissive`**:
   - `messages` (`list<struct<role: string, content: string>>`), `task_type` (`docstring_to_code` | `compiler_repair` | `verified_translation`), `compile_verified` (`bool`), `test_verified` (`bool`).
 - **`rl_verifiable`**:
-  - `data_source` (`moonbit_corpus_rlvr`), `rl_subsplit` (`rl_train` | `rl_val`), `prompt` (`list<struct<role: string, content: string>>`), `reward_model` (`struct<style: string, ground_truth: struct<task_id: string, target_file: string, expected_test_count: int32, public_tests: string, hidden_tests: string, scaffold_files: list<struct<key: string, value: string>>>>`), `scaffold_files` (`list<struct<key: string, value: string>>`), `target_file` (`string`), `public_tests` (`string`), `hidden_tests` (`string`), `expected_test_count` (`int32`), `reference_solution` (`string`).
+  - `data_source` (`moonbit_corpus_rlvr` | `moonbit_corpus_rlvr_bugfix`), `rl_subsplit` (`rl_train` | `rl_val`), `prompt` (`list<struct<role: string, content: string>>`), `reward_model` (`struct<style: string, ground_truth: struct<task_id: string, target_file: string, expected_test_count: int32, public_tests: string, hidden_tests: string, scaffold_files: list<struct<key: string, value: string>>>>`), `scaffold_files` (`list<struct<key: string, value: string>>`), `target_file` (`string`), `public_tests` (`string`), `hidden_tests` (`string`), `expected_test_count` (`int32`), `reference_solution` (`string`).
 
 ## 4. Five-Layer Quality Assurance Summary
 
@@ -930,9 +946,14 @@ def stage_huggingface_dataset(
             )
 
     rl_clusters_sorted = sorted({r["repo_cluster_id"] for r in rl_hf_rows})
+    rl_ds_counts: dict[str, int] = {}
+    for r in rl_hf_rows:
+        ds_val = str(r.get("data_source") or RLVR_DATA_SOURCE)
+        rl_ds_counts[ds_val] = rl_ds_counts.get(ds_val, 0) + 1
     rl_manifest_payload: dict[str, Any] = {
         "stage": "rl",
         "data_source": RLVR_DATA_SOURCE,
+        "task_counts_by_data_source": dict(sorted(rl_ds_counts.items())),
         "moonc_version": quality_report.moonc_version or DEFAULT_MOONC_VERSION,
         "arrow_scaffold_representation": "list<struct<key: string, value: string>>",
         "total_tasks": len(rl_hf_rows),

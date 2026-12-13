@@ -8,6 +8,8 @@ import {
 // Values
 pub fn inject_compile_error(String, Int32) -> ErrorMutation?
 
+pub fn inject_logic_bug(String, Int32) -> ErrorMutation?
+
 pub fn migrate_legacy_assertions(String) -> MigrationResult
 
 // Errors
