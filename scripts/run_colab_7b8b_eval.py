@@ -215,6 +215,13 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--per-device-train-batch-size", type=int, default=2, help="Per-device micro-batch size")
     parser.add_argument("--gradient-accumulation-steps", type=int, default=8, help="Gradient accumulation steps")
     parser.add_argument("--cpt-max-steps", type=int, default=800, help="CPT optimization steps (full mode)")
+    parser.add_argument("--cpt-anneal-steps", type=int, default=0, help="Stage 2B WSD CPT annealing steps on high-quality tier (0 = disabled)")
+    parser.add_argument("--cpt-anneal-learning-rate", type=float, default=None, help="Starting LR for Stage 2B CPT annealing (defaults to --learning-rate)")
+    parser.add_argument("--cpt-anneal-scheduler", default="linear", choices=["linear", "cosine"], help="LR decay schedule for Stage 2B CPT annealing")
+    parser.add_argument("--cpt-anneal-tier", default="tier1_verified", help="quality_tier filter for Stage 2B CPT annealing")
+    parser.add_argument("--cpt-anneal-include-docs", action="store_true", help="Include cpt_docs_cc_by_sa official docs in Stage 2B CPT annealing")
+    parser.add_argument("--cpt-anneal-replay-ratio", type=float, default=None, help="Optional replay_ratio override for Stage 2B CPT annealing")
+    parser.add_argument("--cpt-anneal-fim-rate", type=float, default=None, help="Optional FIM rate override for Stage 2B CPT annealing")
     parser.add_argument("--sft-max-steps", type=int, default=400, help="SFT optimization steps (full mode)")
     parser.add_argument("--rlvr-max-steps", type=int, default=80, help="GRPO optimization steps (full mode)")
     parser.add_argument("--grpo-num-generations", type=int, default=4, help="GRPO group size G")
@@ -380,6 +387,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             lora_r=args.lora_r,
             lora_alpha=args.lora_alpha,
             cpt_max_steps=args.cpt_max_steps,
+            cpt_anneal_steps=args.cpt_anneal_steps,
+            cpt_anneal_learning_rate=args.cpt_anneal_learning_rate,
+            cpt_anneal_scheduler=args.cpt_anneal_scheduler,
+            cpt_anneal_tier=args.cpt_anneal_tier,
+            cpt_anneal_include_docs=bool(args.cpt_anneal_include_docs),
+            cpt_anneal_replay_ratio=args.cpt_anneal_replay_ratio,
+            cpt_anneal_fim_rate=args.cpt_anneal_fim_rate,
             sft_max_steps=args.sft_max_steps,
             rlvr_max_steps=args.rlvr_max_steps,
             learning_rate=args.learning_rate,
