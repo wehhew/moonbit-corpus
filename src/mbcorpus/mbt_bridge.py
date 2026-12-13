@@ -353,3 +353,12 @@ class MbtCoreBridge:
         if isinstance(res, list) and len(res) == 1 and isinstance(res[0], dict):
             return res[0]
         return res if isinstance(res, dict) else None
+
+    def mutate_logic_bug(self, content: str, seed: int = 0) -> dict[str, Any] | None:
+        resp = self.execute_batch([{"id": "0", "op": "mutate_logic_bug", "content": content, "seed": seed}])[0]
+        if not resp.get("ok"):
+            raise RuntimeError(f"mbt_core mutate_logic_bug error: {resp.get('error')}")
+        res = resp["result"]
+        if isinstance(res, list) and len(res) == 1 and isinstance(res[0], dict):
+            return res[0]
+        return res if isinstance(res, dict) else None

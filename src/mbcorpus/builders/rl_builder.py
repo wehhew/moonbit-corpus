@@ -49,6 +49,7 @@ from mbcorpus.builders.sft_builder import (
     estimate_code_tokens,
     estimate_sft_messages_tokens,
     has_cfg_attribute,
+    has_legacy_bang_call,
 )
 from mbcorpus.mbt_bridge import MbtCoreBridge, find_moon_binaries
 from mbcorpus.quality.decontaminate import CandidateFileInput
@@ -61,6 +62,10 @@ from mbcorpus.toolchain.snippet_pool import SnippetEvalResult, SnippetSandboxPoo
 from mbcorpus.toolchain.win_job import run_bounded_subprocess
 
 RLVR_DATA_SOURCE: str = "moonbit_corpus_rlvr"
+RLVR_BUGFIX_DATA_SOURCE: str = "moonbit_corpus_rlvr_bugfix"
+VALID_RLVR_DATA_SOURCES: frozenset[str] = frozenset(
+    {RLVR_DATA_SOURCE, RLVR_BUGFIX_DATA_SOURCE}
+)
 RLVR_EVAL_TEST_FILENAME: str = "rl_eval_test.mbt"
 DEFAULT_TARGET_FILE: str = "impl.mbt"
 DEFAULT_MOONC_VERSION: str = "v1.0.0-rc1+3c0520448"
@@ -76,6 +81,25 @@ RLVR_SYSTEM_PROMPT: str = (
     "and passes all public and hidden black-box unit tests. Preserve exact function names, "
     "parameter labels, types, and error declarations. Do NOT include `test` blocks, `fn main`, "
     "`fn init`, `extern` FFI declarations, compiler warning suppressions, or `abort`/`panic` stubs."
+)
+
+RLVR_BUGFIX_SYSTEM_PROMPT: str = (
+    "You are an expert MoonBit 1.0 systems programmer and debugger. The provided MoonBit 1.0 "
+    "target file compiles but contains one or more logic bugs that cause unit tests to fail. "
+    "Diagnose and fix the logic bug(s) so that the file compiles cleanly with zero warnings "
+    "under `moon check --deny-warn` and passes all public and hidden black-box unit tests. "
+    "Preserve exact public function signatures, parameter labels, types, and error declarations. "
+    "Do NOT include `test` blocks, `fn main`, `fn init`, `extern` FFI declarations, "
+    "conditional-compilation or compiler warning-suppression attributes, legacy bang-suffix "
+    "assertion calls, or `abort`/`panic` stubs."
+)
+
+_CONSTANT_STUB_RESCUE_REASONS: frozenset[str] = frozenset(
+    {
+        "unverifiable_constant_stub",
+        "weak_tests_passed_by_constant_stub",
+        "hidden_tests_passed_by_constant_stub",
+    }
 )
 
 _FORBIDDEN_STAGE_LOCKS: frozenset[str] = frozenset(
@@ -743,13 +767,18 @@ class RlvrTaskRecord:
             raise ValueError(
                 f"RlvrTaskRecord.assigned_stage must be 'rl', got {self.assigned_stage!r}"
             )
-        if self.data_source != RLVR_DATA_SOURCE:
+        if self.data_source not in VALID_RLVR_DATA_SOURCES:
             raise ValueError(
-                f"RlvrTaskRecord.data_source must be {RLVR_DATA_SOURCE!r}, got {self.data_source!r}"
+                f"RlvrTaskRecord.data_source must be in {sorted(VALID_RLVR_DATA_SOURCES)!r}, "
+                f"got {self.data_source!r}"
             )
         if self.rl_subsplit not in _VALID_RL_SUBSPLITS:
             raise ValueError(
                 f"RlvrTaskRecord.rl_subsplit must be 'rl_train' or 'rl_val', got {self.rl_subsplit!r}"
+            )
+        if self.data_source == RLVR_BUGFIX_DATA_SOURCE and self.rl_subsplit != "rl_train":
+            raise ValueError(
+                "Bug-fix RLVR tasks are strictly forbidden in 'rl_val' to preserve val_ppl comparability."
             )
         if not self.source_repo:
             raise ValueError("RlvrTaskRecord.source_repo must be non-empty")
@@ -4031,6 +4060,809 @@ def build_rlvr_prompt_messages(
     return messages
 
 
+_TEST_TITLE_RE = re.compile(r'\btest\s+"([^"]{2,})"')
+_ABS_PATH_SANITIZE_RE = re.compile(
+    r"(?:[A-Za-z]:\\[^\s:\"'`]+|/(?:tmp|var|home|Users|content|root|dev)[^\s:\"'`]+)"
+)
+
+
+@dataclass(frozen=True, slots=True)
+class LogicBugMutation:
+    """Deterministic logic-bug mutation produced by `mbt_core.inject_logic_bug` (1-bug or 2-bug)."""
+
+    buggy_code: str
+    mutation_kind: str
+    mutated_lines: tuple[int, ...]
+    num_bugs: int = 1
+
+
+@dataclass(frozen=True, slots=True)
+class BugFixProbeReport:
+    """Outcome of the two-sided oracle gate for a Bug-Fix RLVR candidate."""
+
+    passed: bool
+    rejection_reason: str
+    expected_test_count: int = 0
+    positive_result: SnippetEvalResult | None = None
+    buggy_compile_passed: bool = False
+    buggy_public_result: SnippetEvalResult | None = None
+    buggy_hidden_result: SnippetEvalResult | None = None
+    public_failure_summary: str = ""
+
+
+def _extract_hidden_test_titles(hidden_tests: str, public_tests: str) -> set[str]:
+    pub_titles = {m.group(1).strip() for m in _TEST_TITLE_RE.finditer(public_tests) if m.group(1).strip()}
+    hid_titles = {m.group(1).strip() for m in _TEST_TITLE_RE.finditer(hidden_tests) if m.group(1).strip()}
+    return {t for t in (hid_titles - pub_titles) if len(t) >= 3}
+
+
+def _extract_sanitized_public_failure_summary(
+    *,
+    public_stdout: str,
+    public_stderr: str,
+    hidden_tests: str,
+    public_tests: str,
+    max_chars: int = 600,
+) -> str:
+    """Extract a concise, path-scrubbed failure excerpt strictly from `public_tests` output."""
+    combined = "\n".join(part for part in (public_stderr, public_stdout) if part and part.strip())
+    if not combined.strip():
+        return ""
+
+    hidden_titles = _extract_hidden_test_titles(hidden_tests, public_tests)
+    pub_norm = _normalize_lf(public_tests)
+    hidden_lines = {
+        ln.strip()
+        for ln in _normalize_lf(hidden_tests).splitlines()
+        if len(ln.strip()) >= 18 and ln.strip() not in pub_norm
+    }
+
+    interesting: list[str] = []
+    fallback_lines: list[str] = []
+    for raw_ln in _normalize_lf(combined).splitlines():
+        cleaned = _ABS_PATH_SANITIZE_RE.sub("<sandbox>", raw_ln).strip()
+        if not cleaned:
+            continue
+        if has_cfg_attribute(cleaned) or has_legacy_bang_call(cleaned):
+            continue
+        if any(ht in cleaned for ht in hidden_titles):
+            continue
+        if any(hl in cleaned for hl in hidden_lines):
+            continue
+        fallback_lines.append(cleaned)
+        lower = cleaned.lower()
+        if any(
+            kw in lower
+            for kw in (
+                "fail",
+                "error",
+                "expect",
+                "actual",
+                "assert",
+                "diff",
+                "left:",
+                "right:",
+                "panic",
+                "abort",
+                "raised",
+            )
+        ):
+            interesting.append(cleaned)
+
+    chosen = interesting[:10] if interesting else fallback_lines[:6]
+    summary = "\n".join(chosen).strip()
+    if len(summary) > max_chars:
+        summary = summary[: max_chars - 3].rstrip() + "..."
+    return summary
+
+
+def _assert_no_bugfix_prompt_leakage(
+    text_to_check: str,
+    *,
+    buggy_code: str,
+    reference_solution: str,
+    public_tests: str,
+    hidden_tests: str,
+    bridge: MbtCoreBridge | None = None,
+    context_label: str = "RLVR bugfix prompt",
+) -> None:
+    """Assert zero hidden-test, verbatim-reference, `#cfg`, or legacy-bang leakage in Bug-Fix prompts.
+
+    Unlike `_assert_no_rlvr_prompt_leakage` (which forbids reference bodies because the prompt holds
+    only a hollowed stub), Bug-Fix prompts intentionally include `buggy_code` (>90% lexical overlap
+    with `reference_solution`). This dedicated guard therefore:
+      1. Forbids any `hidden_tests` block, hidden-only test title, or hidden-only assertion line.
+      2. Forbids verbatim `reference_solution` and enforces `buggy_code != reference_solution`.
+      3. Forbids `#cfg(...)` attributes and legacy `f!(...)` bang calls anywhere in the prompt.
+    """
+    norm_text = _normalize_lf(text_to_check)
+    norm_ref = _normalize_lf(reference_solution).strip()
+    norm_buggy = _normalize_lf(buggy_code).strip()
+    norm_hid = _normalize_lf(hidden_tests).strip()
+    norm_pub = _normalize_lf(public_tests)
+
+    if not norm_buggy or norm_buggy == norm_ref:
+        raise ValueError(f"Security violation: buggy_code is empty or identical to reference_solution in {context_label}!")
+
+    if has_cfg_attribute(norm_text):
+        raise ValueError(f"Security violation: forbidden #cfg attribute detected in {context_label}!")
+
+    if has_legacy_bang_call(norm_text):
+        raise ValueError(f"Security violation: legacy bang call detected in {context_label}!")
+
+    if norm_hid and norm_hid in norm_text:
+        raise ValueError(f"Security violation: hidden_tests leaked into {context_label}!")
+
+    for hid_title in _extract_hidden_test_titles(hidden_tests, public_tests):
+        if hid_title in norm_text:
+            raise ValueError(
+                f"Security violation: hidden test title {hid_title!r} leaked into {context_label}!"
+            )
+
+    for hid_decl, hid_body in extract_top_test_blocks(hidden_tests, bridge=bridge):
+        if hid_decl.strip() and hid_decl.strip() in norm_text:
+            raise ValueError(
+                f"Security violation: hidden TopTest block leaked into {context_label}!"
+            )
+        body_to_scan = hid_body
+        if not body_to_scan:
+            open_b = hid_decl.find("{")
+            close_b = _find_matching_delim(hid_decl, open_b, "{", "}") if open_b != -1 else -1
+            if open_b != -1 and close_b != -1:
+                body_to_scan = hid_decl[open_b + 1 : close_b]
+        for st in _split_balanced_statements(body_to_scan):
+            st_clean = st.strip()
+            if (
+                _ASSERTION_STMT_START_RE.match(st_clean)
+                and len(st_clean) >= 18
+                and st_clean not in norm_pub
+                and st_clean not in norm_buggy
+                and st_clean in norm_text
+            ):
+                raise ValueError(
+                    f"Security violation: hidden assertion leaked into {context_label}!"
+                )
+
+    if norm_ref and norm_ref in norm_text:
+        raise ValueError(
+            f"Security violation: verbatim reference_solution leaked into {context_label}!"
+        )
+
+
+def build_rlvr_bugfix_prompt_messages(
+    *,
+    module_name: str,
+    pkg_short_name: str,
+    target_file: str,
+    buggy_code: str,
+    public_tests: str,
+    hidden_tests: str,
+    reference_solution: str,
+    scaffold_files: Mapping[str, str] | None = None,
+    public_failure_summary: str = "",
+    bridge: MbtCoreBridge | None = None,
+    max_prompt_tokens: int | None = None,
+    summarize_scaffold: bool = True,
+) -> list[dict[str, str]]:
+    """Construct Bug-Fix RLVR `[system, user]` prompt messages with strict anti-leakage checks."""
+    norm_buggy = _normalize_lf(buggy_code).strip()
+    header_sec = (
+        f"Fix the logic bug(s) in `{target_file}` for MoonBit 1.0 package `{module_name}` "
+        f"(black-box test alias `@{pkg_short_name}`)."
+    )
+    buggy_sec = (
+        f"### Buggy Implementation (`{target_file}`)\n"
+        f"```moonbit\n{norm_buggy}\n```"
+    )
+    public_sec = (
+        "### Public Black-Box Tests\n"
+        f"```moonbit\n{public_tests.strip()}\n```"
+    )
+    failure_sec = (
+        "### Observed Public Test Failure\n"
+        f"```text\n{public_failure_summary.strip()}\n```"
+        if public_failure_summary.strip()
+        else ""
+    )
+    footer_sec = (
+        f"Return the complete fixed MoonBit 1.0 source code for `{target_file}` inside a single "
+        "```moonbit ... ``` block."
+    )
+
+    core_parts = [header_sec, buggy_sec, public_sec]
+    if failure_sec:
+        core_parts.append(failure_sec)
+    core_parts.append(footer_sec)
+
+    base_tokens = estimate_sft_messages_tokens(
+        [
+            {"role": "system", "content": RLVR_BUGFIX_SYSTEM_PROMPT},
+            {"role": "user", "content": "\n\n".join(core_parts)},
+        ]
+    )
+    effective_cap = max_prompt_tokens if max_prompt_tokens is not None else MAX_RLVR_PROMPT_TOKENS
+    if max_prompt_tokens is not None and base_tokens > max_prompt_tokens and failure_sec:
+        failure_sec = ""
+        core_parts = [header_sec, buggy_sec, public_sec, footer_sec]
+        base_tokens = estimate_sft_messages_tokens(
+            [
+                {"role": "system", "content": RLVR_BUGFIX_SYSTEM_PROMPT},
+                {"role": "user", "content": "\n\n".join(core_parts)},
+            ]
+        )
+
+    scaffold_budget = max(0, effective_cap - base_tokens - 24)
+    scaf_map = scaffold_files or {}
+    if summarize_scaffold and scaf_map:
+        helper_map = summarize_scaffold_for_prompt(
+            scaf_map,
+            target_file=target_file,
+            hollowed_stub=norm_buggy,
+            public_tests=public_tests,
+            hidden_tests=hidden_tests,
+            reference_solution=reference_solution,
+            bridge=bridge,
+            max_tokens=scaffold_budget,
+        )
+        helper_entries = [(rel, body) for rel, body in helper_map.items() if body.strip()]
+    else:
+        helper_entries = [
+            (rel, content.strip())
+            for rel, content in sorted(scaf_map.items())
+            if rel != target_file
+            and not _is_test_mbt_path(rel)
+            and content.strip()
+            and (rel.endswith(".mbt") or rel in ("moon.mod", "moon.pkg"))
+        ]
+
+    sections: list[str] = [header_sec]
+    if helper_entries:
+        ctx_parts: list[str] = ["### Workspace Interface Summary"]
+        for rel, content in helper_entries:
+            lang = "moonbit" if rel.endswith(".mbt") else "text"
+            ctx_parts.append(f"`{rel}`:\n```{lang}\n{content}\n```")
+        sections.append("\n\n".join(ctx_parts))
+
+    sections.extend([buggy_sec, public_sec])
+    if failure_sec:
+        sections.append(failure_sec)
+    sections.append(footer_sec)
+    user_content = "\n\n".join(sections)
+    messages = [
+        {"role": "system", "content": RLVR_BUGFIX_SYSTEM_PROMPT},
+        {"role": "user", "content": user_content},
+    ]
+
+    full_prompt_text = RLVR_BUGFIX_SYSTEM_PROMPT + "\n" + user_content
+    _assert_no_bugfix_prompt_leakage(
+        full_prompt_text,
+        buggy_code=norm_buggy,
+        reference_solution=reference_solution,
+        public_tests=public_tests,
+        hidden_tests=hidden_tests,
+        bridge=bridge,
+        context_label="RLVR bugfix prompt",
+    )
+
+    if max_prompt_tokens is not None:
+        total_toks = estimate_sft_messages_tokens(messages)
+        if total_toks > max_prompt_tokens:
+            raise ValueError(
+                f"RLVR bugfix prompt exceeds max_prompt_tokens ({total_toks} > {max_prompt_tokens})"
+            )
+
+    return messages
+
+
+def compose_two_logic_bugs(
+    source: str,
+    *,
+    bridge: MbtCoreBridge,
+    seed: int = 0,
+    max_second_attempts: int = 10,
+) -> LogicBugMutation | None:
+    """SWE-smith `same_file` style 2-bug composition: sequentially inject 2 non-cancelling logic bugs.
+
+    Prefers a second mutation on a distinct line (`m2.mutated_line != m1.mutated_line`) so the two
+    edits target non-overlapping sites; falls back to a distinct `mutation_kind` on a different token
+    when only single-line functions exist, while strictly rejecting edits that revert to `source`.
+    """
+    norm_src = _normalize_lf(source)
+    m1 = bridge.mutate_logic_bug(norm_src, seed=seed)
+    if not isinstance(m1, Mapping):
+        return None
+    src1 = _normalize_lf(str(m1.get("mutated_source") or ""))
+    kind1 = str(m1.get("mutation_kind") or "").strip()
+    line1 = int(m1.get("mutated_line") or 0)
+    if not src1 or src1 == norm_src or not kind1:
+        return None
+
+    fallback_second: LogicBugMutation | None = None
+    for offset in range(1, max(1, max_second_attempts) + 1):
+        m2 = bridge.mutate_logic_bug(src1, seed=seed + offset)
+        if not isinstance(m2, Mapping):
+            continue
+        src2 = _normalize_lf(str(m2.get("mutated_source") or ""))
+        kind2 = str(m2.get("mutation_kind") or "").strip()
+        line2 = int(m2.get("mutated_line") or 0)
+        if not src2 or src2 == src1 or src2 == norm_src or not kind2:
+            continue
+        if has_cfg_attribute(src2) or has_legacy_bang_call(src2):
+            continue
+        comp = LogicBugMutation(
+            buggy_code=src2,
+            mutation_kind=f"composite_2bug:{kind1}+{kind2}",
+            mutated_lines=(line1, line2),
+            num_bugs=2,
+        )
+        if line2 != line1:
+            return comp
+        if fallback_second is None and kind2 != kind1:
+            fallback_second = comp
+
+    return fallback_second
+
+
+def run_two_sided_bugfix_oracle_probes(
+    pool: SnippetSandboxPool,
+    *,
+    task_id: str,
+    reference_solution: str,
+    buggy_code: str,
+    public_tests: str,
+    hidden_tests: str,
+    scaffold_files: Mapping[str, str] | None = None,
+    expected_test_count: int | None = None,
+    bridge: MbtCoreBridge | None = None,
+    preverified_positive_result: SnippetEvalResult | None = None,
+    preverified_expected_test_count: int | None = None,
+) -> BugFixProbeReport:
+    """Execute strict two-sided oracle probes for a Bug-Fix RLVR candidate.
+
+    Admission criteria (all run under `--target wasm|wasm-gc --wasm-policy empty_wasm_policy.json`):
+      1. Zero `#cfg` across `reference_solution`, `buggy_code`, tests, and `.mbt` scaffolds.
+      2. `buggy_code != reference_solution`, zero legacy `f!(...)`, and `buggy_code` passes
+         `scan_anticheat(allow_abort=False)` (no `abort`/`panic`/`todo`/`extern`/`test` blocks).
+      3. Positive Probe (`reference_solution`, `enforce_anticheat=True`, `deny_warn=True`) scores
+         `1.0` with `executed_outline_count >= 2` matching `expected_test_count`.
+      4. Two-stage Buggy Wasm Gate:
+         (a) `buggy_code` compiles cleanly under `moon check --frozen --target <wasm|wasm-gc>`
+             (proving a genuine runtime logic bug rather than broken syntax/types);
+         (b) `buggy_code` compiles and scores `0.0` on `public_tests` alone;
+         (c) `buggy_code` compiles and scores `0.0` on `hidden_tests` alone.
+      5. Optional public failure summary is extracted strictly from `public_tests` output only
+         (never `combined_tests` or `hidden_tests`).
+    """
+    active_bridge = bridge or pool.bridge
+    norm_ref = _normalize_lf(reference_solution)
+    norm_buggy = _normalize_lf(buggy_code)
+    combined_tests = public_tests.rstrip() + "\n\n" + hidden_tests.lstrip()
+    clean_scaffold = {
+        k: v
+        for k, v in (scaffold_files or {}).items()
+        if k != DEFAULT_TARGET_FILE and not _is_test_mbt_path(k)
+    }
+
+    if (
+        has_cfg_attribute(norm_ref)
+        or has_cfg_attribute(norm_buggy)
+        or has_cfg_attribute(public_tests)
+        or has_cfg_attribute(hidden_tests)
+        or any(
+            rel.lower().endswith(".mbt") and has_cfg_attribute(body)
+            for rel, body in clean_scaffold.items()
+        )
+    ):
+        return BugFixProbeReport(
+            passed=False,
+            rejection_reason="forbidden_cfg_attribute",
+            expected_test_count=expected_test_count or 0,
+        )
+
+    if not norm_buggy.strip() or norm_buggy.strip() == norm_ref.strip():
+        return BugFixProbeReport(
+            passed=False,
+            rejection_reason="buggy_identical_to_reference",
+            expected_test_count=expected_test_count or 0,
+        )
+
+    if has_legacy_bang_call(norm_buggy):
+        return BugFixProbeReport(
+            passed=False,
+            rejection_reason="buggy_legacy_bang_call",
+            expected_test_count=expected_test_count or 0,
+        )
+
+    # Static anticheat check on buggy_code (allow_abort=False: no abort/panic/todo/#cfg/#warnings/test)
+    if active_bridge is not None:
+        ac_res = active_bridge.scan_anticheat(
+            DEFAULT_TARGET_FILE, norm_buggy, allow_abort=False
+        )
+        if not bool(ac_res.get("passed", False)):
+            return BugFixProbeReport(
+                passed=False,
+                rejection_reason="buggy_anticheat_violation",
+                expected_test_count=expected_test_count or 0,
+            )
+    else:
+        scrubbed_buggy = _strip_comments_and_strings_keep_layout(norm_buggy)
+        if (
+            _FORBIDDEN_COMPILER_ATTR_RE.search(scrubbed_buggy)
+            or re.search(r"\b(?:abort|panic|todo)\s*\(", scrubbed_buggy)
+            or re.search(r"^\s*test\b", scrubbed_buggy, flags=re.MULTILINE)
+        ):
+            return BugFixProbeReport(
+                passed=False,
+                rejection_reason="buggy_anticheat_violation",
+                expected_test_count=expected_test_count or 0,
+            )
+
+    if expected_test_count is not None and expected_test_count < 2:
+        return BugFixProbeReport(
+            passed=False,
+            rejection_reason="insufficient_outline_tests",
+            expected_test_count=expected_test_count,
+        )
+
+    # --- Positive Probe (reusable if already verified by implement pass) ---
+    if (
+        preverified_positive_result is not None
+        and preverified_positive_result.compile_passed
+        and preverified_positive_result.tests_passed
+        and preverified_positive_result.anticheat_passed
+        and preverified_positive_result.reward == 1.0
+    ):
+        pos_res = preverified_positive_result
+        locked_count = (
+            preverified_expected_test_count
+            if preverified_expected_test_count is not None
+            else (
+                expected_test_count
+                if expected_test_count is not None
+                else pos_res.executed_outline_count
+            )
+        )
+    else:
+        pos_res = pool.verify_submission(
+            task_id=f"{task_id}:pos",
+            impl_code=norm_ref,
+            test_code=combined_tests,
+            test_filename=RLVR_EVAL_TEST_FILENAME,
+            scaffold_files=clean_scaffold,
+            expected_test_count=expected_test_count,
+            enforce_anticheat=True,
+            deny_warn=True,
+        )
+        locked_count = (
+            expected_test_count
+            if expected_test_count is not None
+            else pos_res.executed_outline_count
+        )
+
+    if (
+        not pos_res.compile_passed
+        or not pos_res.tests_passed
+        or not pos_res.anticheat_passed
+        or pos_res.reward != 1.0
+    ):
+        return BugFixProbeReport(
+            passed=False,
+            rejection_reason="positive_probe_failed",
+            expected_test_count=locked_count,
+            positive_result=pos_res,
+        )
+
+    if locked_count < 2 or pos_res.executed_outline_count != locked_count:
+        return BugFixProbeReport(
+            passed=False,
+            rejection_reason="insufficient_outline_tests",
+            expected_test_count=locked_count,
+            positive_result=pos_res,
+        )
+
+    # --- Stage 1 Buggy Wasm Gate: must compile cleanly (`moon check --frozen`) ---
+    if hasattr(pool, "preflight_check_package"):
+        buggy_chk = pool.preflight_check_package(
+            task_id=f"{task_id}:buggy_chk",
+            scaffold_files=clean_scaffold,
+            impl_code=norm_buggy,
+            deny_warn=False,
+        )
+        if not buggy_chk.compile_passed or not buggy_chk.anticheat_passed:
+            return BugFixProbeReport(
+                passed=False,
+                rejection_reason="buggy_compile_failed",
+                expected_test_count=locked_count,
+                positive_result=pos_res,
+                buggy_compile_passed=False,
+            )
+
+    # --- Stage 2a Buggy Wasm Gate: MUST fail `public_tests` alone (`reward == 0.0`) ---
+    buggy_pub = pool.verify_submission(
+        task_id=f"{task_id}:buggy_pub",
+        impl_code=norm_buggy,
+        test_code=public_tests,
+        test_filename=RLVR_EVAL_TEST_FILENAME,
+        scaffold_files=clean_scaffold,
+        expected_test_count=None,
+        enforce_anticheat=True,
+        deny_warn=False,
+    )
+    if not buggy_pub.anticheat_passed:
+        return BugFixProbeReport(
+            passed=False,
+            rejection_reason="buggy_anticheat_violation",
+            expected_test_count=locked_count,
+            positive_result=pos_res,
+            buggy_compile_passed=False,
+            buggy_public_result=buggy_pub,
+        )
+    if not buggy_pub.compile_passed:
+        return BugFixProbeReport(
+            passed=False,
+            rejection_reason="buggy_compile_failed",
+            expected_test_count=locked_count,
+            positive_result=pos_res,
+            buggy_compile_passed=False,
+            buggy_public_result=buggy_pub,
+        )
+    if buggy_pub.tests_passed or buggy_pub.reward != 0.0:
+        return BugFixProbeReport(
+            passed=False,
+            rejection_reason="buggy_passed_public_tests",
+            expected_test_count=locked_count,
+            positive_result=pos_res,
+            buggy_compile_passed=True,
+            buggy_public_result=buggy_pub,
+        )
+
+    # --- Stage 2b Buggy Wasm Gate: MUST fail `hidden_tests` alone (`reward == 0.0`) ---
+    buggy_hid = pool.verify_submission(
+        task_id=f"{task_id}:buggy_hid",
+        impl_code=norm_buggy,
+        test_code=hidden_tests,
+        test_filename=RLVR_EVAL_TEST_FILENAME,
+        scaffold_files=clean_scaffold,
+        expected_test_count=None,
+        enforce_anticheat=True,
+        deny_warn=False,
+    )
+    if not buggy_hid.compile_passed:
+        return BugFixProbeReport(
+            passed=False,
+            rejection_reason="buggy_hidden_compile_failed",
+            expected_test_count=locked_count,
+            positive_result=pos_res,
+            buggy_compile_passed=True,
+            buggy_public_result=buggy_pub,
+            buggy_hidden_result=buggy_hid,
+        )
+    if buggy_hid.tests_passed or buggy_hid.reward != 0.0:
+        return BugFixProbeReport(
+            passed=False,
+            rejection_reason="buggy_passed_hidden_tests",
+            expected_test_count=locked_count,
+            positive_result=pos_res,
+            buggy_compile_passed=True,
+            buggy_public_result=buggy_pub,
+            buggy_hidden_result=buggy_hid,
+        )
+
+    # Strictly public-only failure summary (never derived from hidden_tests or combined_tests)
+    pub_fail_lines: list[str] = []
+    for ft in getattr(buggy_pub, "failed_tests", ()) or ():
+        if isinstance(ft, Mapping):
+            tname = str(ft.get("name") or ft.get("test_name") or "").strip()
+            tmsg = str(ft.get("message") or ft.get("error") or ft.get("output") or "").strip()
+            if tname and tmsg:
+                pub_fail_lines.append(f"FAILED {tname}: {tmsg}")
+            elif tmsg:
+                pub_fail_lines.append(f"FAILED: {tmsg}")
+            elif tname:
+                pub_fail_lines.append(f"FAILED test {tname}")
+    pub_summary = _extract_sanitized_public_failure_summary(
+        public_stdout="\n".join(pub_fail_lines),
+        public_stderr=buggy_pub.stderr,
+        hidden_tests=hidden_tests,
+        public_tests=public_tests,
+    )
+
+    return BugFixProbeReport(
+        passed=True,
+        rejection_reason="",
+        expected_test_count=locked_count,
+        positive_result=pos_res,
+        buggy_compile_passed=True,
+        buggy_public_result=buggy_pub,
+        buggy_hidden_result=buggy_hid,
+        public_failure_summary=pub_summary,
+    )
+
+
+def build_bugfix_task_from_failed_candidate(
+    hspec: HollowedPackageSpec,
+    candidate_buggy_code: str,
+    *,
+    routing: RoutedCandidateRecord | Mapping[str, Any],
+    pool: SnippetSandboxPool,
+    bridge: MbtCoreBridge | None = None,
+    mutation_category: str = "lm_rewrite_failed_candidate",
+    moonc_version: str | None = None,
+    max_prompt_tokens: int = MAX_RLVR_PROMPT_TOKENS,
+    max_reference_chars: int = MAX_RLVR_REFERENCE_CHARS,
+    scaffold_override: Mapping[str, str] | None = None,
+    reference_override: str | None = None,
+    preverified_positive_result: SnippetEvalResult | None = None,
+    preverified_expected_test_count: int | None = None,
+) -> tuple[RlvrTaskRecord | None, RejectedRlCandidate | None]:
+    """Pure-Python hook (SWE-smith `lm_rewrite` / on-policy self-rewrite compatible) that turns
+    a failed candidate implementation into a verified `moonbit_corpus_rlvr_bugfix` task.
+
+    Strictly forbids `rl_val` (Redline 1), enforces the two-sided Bug-Fix Wasm oracle gate
+    (Redline 2), and computes a collision-free `sha256` + `id` incorporating `bugfix`,
+    `mutation_category`, and `candidate_buggy_code` (Redline 3).
+    """
+    validated = validate_rl_exclusive_routing(routing)
+    cid = validated["candidate_id"]
+    if validated["rl_subsplit"] != "rl_train":
+        return (
+            None,
+            RejectedRlCandidate(
+                candidate_id=cid,
+                source_rel_path=hspec.source_rel_path,
+                reason="bugfix_forbidden_in_rl_val",
+                details="Bug-fix tasks are strictly restricted to rl_train to keep rl_val frozen.",
+            ),
+        )
+
+    active_bridge = bridge or pool.bridge
+    active_scaffold = dict(scaffold_override if scaffold_override is not None else hspec.scaffold_files)
+    active_ref = _normalize_lf(
+        reference_override if reference_override is not None else hspec.reference_solution
+    )
+    norm_buggy = _normalize_lf(candidate_buggy_code)
+
+    if max_reference_chars > 0 and len(active_ref) > max_reference_chars:
+        return (
+            None,
+            RejectedRlCandidate(
+                candidate_id=cid,
+                source_rel_path=hspec.source_rel_path,
+                reason="reference_solution_exceeds_max_chars",
+                details=f"{len(active_ref)} > {max_reference_chars}",
+            ),
+        )
+
+    probe_tid = f"{cid}:{hspec.source_rel_path}:bf:{mutation_category}"
+    probe_report = run_two_sided_bugfix_oracle_probes(
+        pool,
+        task_id=probe_tid,
+        reference_solution=active_ref,
+        buggy_code=norm_buggy,
+        public_tests=hspec.public_tests,
+        hidden_tests=hspec.hidden_tests,
+        scaffold_files=active_scaffold,
+        expected_test_count=preverified_expected_test_count,
+        bridge=active_bridge,
+        preverified_positive_result=preverified_positive_result,
+        preverified_expected_test_count=preverified_expected_test_count,
+    )
+    if (
+        not probe_report.passed
+        and preverified_positive_result is None
+        and probe_report.positive_result is not None
+        and not probe_report.positive_result.compile_passed
+        and probe_report.positive_result.stderr
+    ):
+        pruned_scaf = _prune_unused_imports_from_scaffold(
+            active_scaffold,
+            probe_report.positive_result.stderr,
+        )
+        if pruned_scaf is not None:
+            active_scaffold = pruned_scaf
+            probe_report = run_two_sided_bugfix_oracle_probes(
+                pool,
+                task_id=f"{probe_tid}:pruned_imp",
+                reference_solution=active_ref,
+                buggy_code=norm_buggy,
+                public_tests=hspec.public_tests,
+                hidden_tests=hspec.hidden_tests,
+                scaffold_files=active_scaffold,
+                expected_test_count=None,
+                bridge=active_bridge,
+            )
+
+    if not probe_report.passed:
+        detail = ""
+        if probe_report.positive_result and probe_report.positive_result.stderr:
+            detail = probe_report.positive_result.stderr[:240]
+        elif probe_report.buggy_public_result and probe_report.buggy_public_result.stderr:
+            detail = probe_report.buggy_public_result.stderr[:240]
+        return (
+            None,
+            RejectedRlCandidate(
+                candidate_id=cid,
+                source_rel_path=hspec.source_rel_path,
+                reason=f"bugfix:{probe_report.rejection_reason}",
+                details=detail,
+            ),
+        )
+
+    try:
+        prompt_msgs = build_rlvr_bugfix_prompt_messages(
+            module_name=hspec.module_name,
+            pkg_short_name=hspec.pkg_short_name,
+            target_file=hspec.target_file,
+            buggy_code=norm_buggy,
+            public_tests=hspec.public_tests,
+            hidden_tests=hspec.hidden_tests,
+            reference_solution=active_ref,
+            scaffold_files=active_scaffold,
+            public_failure_summary=probe_report.public_failure_summary,
+            bridge=active_bridge,
+            max_prompt_tokens=max_prompt_tokens if max_prompt_tokens > 0 else None,
+        )
+    except ValueError as exc:
+        err_msg = str(exc)
+        reason = (
+            "bugfix:prompt_exceeds_max_tokens"
+            if "max_prompt_tokens" in err_msg
+            else "bugfix:prompt_leakage_or_invalid"
+        )
+        return (
+            None,
+            RejectedRlCandidate(
+                candidate_id=cid,
+                source_rel_path=hspec.source_rel_path,
+                reason=reason,
+                details=err_msg[:240],
+            ),
+        )
+
+    resolved_moonc = moonc_version or detect_moonc_version()
+    payload_bytes = (
+        f"bugfix\0{mutation_category}\0{validated['repo_cluster_id']}\0{hspec.target_file}\0"
+        f"{norm_buggy}\0{active_ref}\0{hspec.public_tests}\0{hspec.hidden_tests}"
+    ).encode("utf-8")
+    digest = sha256_bytes(payload_bytes)
+    record_id = _make_deterministic_task_id(cid, f"{hspec.source_rel_path}::bugfix", digest)
+    scaffold_copy = dict(active_scaffold)
+
+    rec = RlvrTaskRecord(
+        id=record_id,
+        repo_cluster_id=validated["repo_cluster_id"],
+        assigned_stage="rl",
+        source_repo=validated["source_repo"],
+        source_version_or_sha=validated["source_version_or_sha"],
+        spdx_license=validated["spdx_license"],
+        moonc_version=resolved_moonc,
+        quality_tier=validated["quality_tier"],
+        sha256=digest,
+        data_source=RLVR_BUGFIX_DATA_SOURCE,
+        rl_subsplit=validated["rl_subsplit"],
+        prompt=prompt_msgs,
+        reward_model={
+            "style": "rule",
+            "ground_truth": {
+                "task_id": record_id,
+                "target_file": hspec.target_file,
+                "expected_test_count": probe_report.expected_test_count,
+                "public_tests": hspec.public_tests,
+                "hidden_tests": hspec.hidden_tests,
+                "scaffold_files": dict(scaffold_copy),
+            },
+        },
+        scaffold_files=scaffold_copy,
+        target_file=hspec.target_file,
+        public_tests=hspec.public_tests,
+        hidden_tests=hspec.hidden_tests,
+        expected_test_count=probe_report.expected_test_count,
+        reference_solution=active_ref,
+    )
+    rec.validate()
+    return rec, None
+
+
 # ---------------------------------------------------------------------------
 # 6. Package Inspection, Hollowing & Two-Sided Oracle Probe Gate
 # ---------------------------------------------------------------------------
@@ -5900,6 +6732,333 @@ def _order_specs_round_robin_by_file(
     return out
 
 
+def build_rlvr_bugfix_tasks_for_candidate(
+    routing: RoutedCandidateRecord | Mapping[str, Any],
+    files_or_dir: Mapping[str, str] | Sequence[CandidateFileInput] | Path | None = None,
+    *,
+    pool: SnippetSandboxPool,
+    bridge: MbtCoreBridge | None = None,
+    moonc_version: str | None = None,
+    max_bugfix_tasks_per_candidate: int | None = 3,
+    max_bugfix_per_spec: int = 1,
+    max_seeds_per_spec: int = 12,
+    enable_two_bug_composition: bool = True,
+    two_bug_share: float = 0.25,
+    single_fn_mode: bool = True,
+    require_semantic_spec: bool = True,
+    max_prompt_tokens: int = MAX_RLVR_PROMPT_TOKENS,
+    max_reference_chars: int = MAX_RLVR_REFERENCE_CHARS,
+    enable_multi_fn_fallback: bool = True,
+    round_robin_by_file: bool = True,
+    allowed_external_deps: frozenset[str] | Iterable[str] | None = None,
+    preverified_entries: Sequence[
+        tuple[
+            HollowedPackageSpec,
+            Mapping[str, str],
+            str,
+            SnippetEvalResult,
+            int,
+        ]
+    ]
+    | None = None,
+    out_task_mutations: dict[str, str] | None = None,
+) -> RlBuildBatchResult:
+    """Build verified `moonbit_corpus_rlvr_bugfix` tasks for a single `rl_train` candidate.
+
+    Enforces Redline 1 at entry: any `rl_subsplit != "rl_train"` candidate immediately returns
+    an empty `RlBuildBatchResult` so `rl_val` stays 100% frozen for `val_ppl` comparability.
+    """
+    validated = validate_rl_exclusive_routing(routing)
+    if validated["rl_subsplit"] != "rl_train":
+        return RlBuildBatchResult(tasks=(), rejected=())
+
+    active_bridge = bridge or pool.bridge
+    if active_bridge is None:
+        raise ValueError(
+            "build_rlvr_bugfix_tasks_for_candidate requires an MbtCoreBridge (`bridge` or `pool.bridge`)."
+        )
+    resolved_moonc = moonc_version or detect_moonc_version()
+    effective_allowed_deps = (
+        allowed_external_deps
+        if allowed_external_deps is not None
+        else getattr(pool, "effective_allowed_external_deps", None)
+    )
+    cid = validated["candidate_id"]
+
+    entries: list[
+        tuple[
+            HollowedPackageSpec,
+            dict[str, str],
+            str,
+            SnippetEvalResult | None,
+            int | None,
+        ]
+    ] = []
+    rej_list: list[RejectedRlCandidate] = []
+
+    if preverified_entries is not None:
+        for hspec, scaf, ref, pos_res, exp_cnt in preverified_entries:
+            entries.append((hspec, dict(scaf), _normalize_lf(ref), pos_res, exp_cnt))
+    else:
+        if files_or_dir is None:
+            return RlBuildBatchResult(tasks=(), rejected=())
+        hollowed_specs, rejected = extract_hollowed_package_candidates(
+            validated,
+            files_or_dir,
+            bridge=active_bridge,
+            single_fn_mode=single_fn_mode,
+            require_semantic_spec=require_semantic_spec,
+            enable_multi_fn_fallback=enable_multi_fn_fallback,
+            include_deferred_fallbacks=enable_multi_fn_fallback,
+            max_reference_chars=max_reference_chars,
+            allowed_external_deps=effective_allowed_deps,
+        )
+        rej_list.extend(rejected)
+        primary_specs = [sp for sp in hollowed_specs if not sp.is_fallback_multi_fn]
+        fallback_specs = [sp for sp in hollowed_specs if sp.is_fallback_multi_fn]
+        if round_robin_by_file:
+            primary_specs = _order_specs_round_robin_by_file(primary_specs)
+            fallback_specs = _order_specs_round_robin_by_file(fallback_specs)
+        for sp in [*primary_specs, *fallback_specs]:
+            entries.append((sp, dict(sp.scaffold_files), _normalize_lf(sp.reference_solution), None, None))
+
+    if not entries:
+        return RlBuildBatchResult(tasks=(), rejected=tuple(rej_list))
+
+    def _pkg_group_key(spec: HollowedPackageSpec) -> tuple[str, str, str]:
+        base_rel = spec.source_rel_path.split("::", 1)[0]
+        parent_rel = base_rel.rsplit("/", 1)[0] if "/" in base_rel else ""
+        return (spec.module_name, spec.pkg_short_name, parent_rel)
+
+    pkg_counts: dict[tuple[str, str, str], int] = {}
+    for hspec, _, _, _, _ in entries:
+        pk = _pkg_group_key(hspec)
+        pkg_counts[pk] = pkg_counts.get(pk, 0) + 1
+
+    preflight_checked: set[tuple[str, str, str]] = set()
+    preflight_failed: dict[tuple[str, str, str], tuple[str, str]] = {}
+
+    admitted: list[RlvrTaskRecord] = []
+    seen_shas: set[str] = set()
+    category_counts: dict[str, int] = {}
+    two_bug_admitted = 0
+
+    for entry_idx, (hspec, active_scaffold, active_ref, pre_pos, pre_cnt) in enumerate(entries):
+        if (
+            max_bugfix_tasks_per_candidate is not None
+            and len(admitted) >= max_bugfix_tasks_per_candidate
+        ):
+            break
+
+        if max_reference_chars > 0 and len(active_ref) > max_reference_chars:
+            rej_list.append(
+                RejectedRlCandidate(
+                    candidate_id=cid,
+                    source_rel_path=hspec.source_rel_path,
+                    reason="reference_solution_exceeds_max_chars",
+                    details=f"{len(active_ref)} > {max_reference_chars}",
+                )
+            )
+            continue
+
+        pk = _pkg_group_key(hspec)
+        if pre_pos is None:
+            if (
+                pkg_counts.get(pk, 0) >= 2
+                and pk not in preflight_checked
+                and hasattr(pool, "preflight_check_package")
+            ):
+                preflight_checked.add(pk)
+                pf_scaf = {
+                    k: v
+                    for k, v in active_scaffold.items()
+                    if k != DEFAULT_TARGET_FILE and not _is_test_mbt_path(k)
+                }
+                pf_res = pool.preflight_check_package(
+                    task_id=f"{cid}:bf:{pk[1]}:{pk[2]}",
+                    scaffold_files=pf_scaf,
+                    impl_code=active_ref,
+                    deny_warn=False,
+                )
+                if not pf_res.compile_passed:
+                    pf_reason = (
+                        pf_res.anticheat_violations[0]
+                        if (not pf_res.anticheat_passed and pf_res.anticheat_violations)
+                        else "pkg_preflight_compile_failed"
+                    )
+                    preflight_failed[pk] = (pf_reason, (pf_res.stderr or "")[:240])
+
+            if pk in preflight_failed:
+                pf_reason, pf_details = preflight_failed[pk]
+                rej_list.append(
+                    RejectedRlCandidate(
+                        candidate_id=cid,
+                        source_rel_path=hspec.source_rel_path,
+                        reason=pf_reason,
+                        details=pf_details,
+                    )
+                )
+                continue
+
+        # Collect distinct logic-bug candidates across seeds for this spec
+        single_candidates: list[LogicBugMutation] = []
+        seen_mut_code: set[str] = set()
+        seed_base = (entry_idx * 7) % max(1, max_seeds_per_spec)
+        for offset in range(max(1, max_seeds_per_spec)):
+            seed = seed_base + offset
+            raw_mut = active_bridge.mutate_logic_bug(active_ref, seed=seed)
+            if not isinstance(raw_mut, Mapping):
+                continue
+            m_src = _normalize_lf(str(raw_mut.get("mutated_source") or ""))
+            m_kind = str(raw_mut.get("mutation_kind") or "").strip()
+            m_line = int(raw_mut.get("mutated_line") or 0)
+            if not m_src or m_src == active_ref or not m_kind or m_src in seen_mut_code:
+                continue
+            seen_mut_code.add(m_src)
+            single_candidates.append(
+                LogicBugMutation(
+                    buggy_code=m_src,
+                    mutation_kind=m_kind,
+                    mutated_lines=(m_line,),
+                    num_bugs=1,
+                )
+            )
+
+        if not single_candidates:
+            rej_list.append(
+                RejectedRlCandidate(
+                    candidate_id=cid,
+                    source_rel_path=hspec.source_rel_path,
+                    reason="bugfix:no_logic_bug_mutation_site",
+                    details="",
+                )
+            )
+            continue
+
+        # Balance categories by prioritizing under-represented mutation kinds first
+        single_candidates.sort(key=lambda m: (category_counts.get(m.mutation_kind, 0), m.mutation_kind))
+
+        candidate_queue: list[LogicBugMutation] = []
+        want_two_bug = (
+            enable_two_bug_composition
+            and two_bug_share > 0.0
+            and (
+                (len(admitted) + 1) * two_bug_share >= (two_bug_admitted + 1) - 1e-9
+            )
+        )
+        if want_two_bug:
+            comp_mut = compose_two_logic_bugs(
+                active_ref,
+                bridge=active_bridge,
+                seed=seed_base,
+            )
+            if comp_mut is not None and comp_mut.buggy_code not in seen_mut_code:
+                candidate_queue.append(comp_mut)
+        candidate_queue.extend(single_candidates)
+
+        # Verify positive probe once per spec before iterating through mutations
+        pos_res = pre_pos
+        locked_cnt = pre_cnt
+        if pos_res is None:
+            clean_scaf = {
+                k: v
+                for k, v in active_scaffold.items()
+                if k != DEFAULT_TARGET_FILE and not _is_test_mbt_path(k)
+            }
+            combined_tests = hspec.public_tests.rstrip() + "\n\n" + hspec.hidden_tests.lstrip()
+            pos_res = pool.verify_submission(
+                task_id=f"{cid}:{hspec.source_rel_path}:bf_pos",
+                impl_code=active_ref,
+                test_code=combined_tests,
+                test_filename=RLVR_EVAL_TEST_FILENAME,
+                scaffold_files=clean_scaf,
+                expected_test_count=None,
+                enforce_anticheat=True,
+                deny_warn=True,
+            )
+            if not pos_res.compile_passed and pos_res.stderr:
+                pruned = _prune_unused_imports_from_scaffold(active_scaffold, pos_res.stderr)
+                if pruned is not None:
+                    active_scaffold = pruned
+                    clean_scaf = {
+                        k: v
+                        for k, v in active_scaffold.items()
+                        if k != DEFAULT_TARGET_FILE and not _is_test_mbt_path(k)
+                    }
+                    pos_res = pool.verify_submission(
+                        task_id=f"{cid}:{hspec.source_rel_path}:bf_pos_pruned",
+                        impl_code=active_ref,
+                        test_code=combined_tests,
+                        test_filename=RLVR_EVAL_TEST_FILENAME,
+                        scaffold_files=clean_scaf,
+                        expected_test_count=None,
+                        enforce_anticheat=True,
+                        deny_warn=True,
+                    )
+            if (
+                not pos_res.compile_passed
+                or not pos_res.tests_passed
+                or not pos_res.anticheat_passed
+                or pos_res.reward != 1.0
+                or pos_res.executed_outline_count < 2
+            ):
+                rej_list.append(
+                    RejectedRlCandidate(
+                        candidate_id=cid,
+                        source_rel_path=hspec.source_rel_path,
+                        reason="bugfix:positive_probe_failed",
+                        details=(pos_res.stderr or "")[:240],
+                    )
+                )
+                continue
+            locked_cnt = pos_res.executed_outline_count
+
+        spec_admitted = 0
+        last_rej: RejectedRlCandidate | None = None
+        for mut in candidate_queue:
+            if spec_admitted >= max(1, max_bugfix_per_spec):
+                break
+            if (
+                max_bugfix_tasks_per_candidate is not None
+                and len(admitted) >= max_bugfix_tasks_per_candidate
+            ):
+                break
+            rec, rej = build_bugfix_task_from_failed_candidate(
+                hspec,
+                mut.buggy_code,
+                routing=validated,
+                pool=pool,
+                bridge=active_bridge,
+                mutation_category=mut.mutation_kind,
+                moonc_version=resolved_moonc,
+                max_prompt_tokens=max_prompt_tokens,
+                max_reference_chars=max_reference_chars,
+                scaffold_override=active_scaffold,
+                reference_override=active_ref,
+                preverified_positive_result=pos_res,
+                preverified_expected_test_count=locked_cnt,
+            )
+            if rec is not None:
+                if rec.sha256 in seen_shas:
+                    continue
+                seen_shas.add(rec.sha256)
+                admitted.append(rec)
+                spec_admitted += 1
+                if mut.num_bugs >= 2:
+                    two_bug_admitted += 1
+                base_cat = mut.mutation_kind
+                category_counts[base_cat] = category_counts.get(base_cat, 0) + 1
+                if out_task_mutations is not None:
+                    out_task_mutations[rec.id] = mut.mutation_kind
+            elif rej is not None:
+                last_rej = rej
+
+        if spec_admitted == 0 and last_rej is not None:
+            rej_list.append(last_rej)
+
+    return RlBuildBatchResult(tasks=tuple(admitted), rejected=tuple(rej_list))
+
+
 def build_rlvr_tasks_for_candidate(
     routing: RoutedCandidateRecord | Mapping[str, Any],
     files_or_dir: Mapping[str, str] | Sequence[CandidateFileInput] | Path,
@@ -5915,6 +7074,10 @@ def build_rlvr_tasks_for_candidate(
     enable_multi_fn_fallback: bool = True,
     round_robin_by_file: bool = True,
     allowed_external_deps: frozenset[str] | Iterable[str] | None = None,
+    enable_bugfix_tasks: bool = False,
+    max_bugfix_tasks_per_candidate: int = 0,
+    enable_two_bug_composition: bool = True,
+    out_bugfix_mutations: dict[str, str] | None = None,
 ) -> RlBuildBatchResult:
     """Build verified `RlvrTaskRecord`s from a single `rl_exclusive_cluster` candidate."""
     validated = validate_rl_exclusive_routing(routing)
@@ -5941,6 +7104,13 @@ def build_rlvr_tasks_for_candidate(
     admitted: list[RlvrTaskRecord] = []
     rej_list: list[RejectedRlCandidate] = list(rejected)
     cid = validated["candidate_id"]
+    can_build_bugfix = enable_bugfix_tasks and validated["rl_subsplit"] == "rl_train"
+    rescue_bugfix_entries: list[
+        tuple[HollowedPackageSpec, dict[str, str], str, SnippetEvalResult, int]
+    ] = []
+    admitted_bugfix_entries: list[
+        tuple[HollowedPackageSpec, dict[str, str], str, SnippetEvalResult, int]
+    ] = []
 
     primary_specs = [sp for sp in hollowed_specs if not sp.is_fallback_multi_fn]
     fallback_specs = [sp for sp in hollowed_specs if sp.is_fallback_multi_fn]
@@ -6121,6 +7291,29 @@ def build_rlvr_tasks_for_candidate(
             )
 
         if not probe_report.passed:
+            # Bonus rescue queue: specs that passed positive_probe cleanly but were blocked only
+            # by constant-stub unverifiability / weak constant-stub checks can be rescued as
+            # Bug-Fix RLVR tasks on `rl_train` (Redline 2).
+            if (
+                can_build_bugfix
+                and probe_report.rejection_reason in _CONSTANT_STUB_RESCUE_REASONS
+                and probe_report.positive_result is not None
+                and probe_report.positive_result.compile_passed
+                and probe_report.positive_result.tests_passed
+                and probe_report.positive_result.anticheat_passed
+                and probe_report.positive_result.reward == 1.0
+                and probe_report.expected_test_count >= 2
+            ):
+                rescue_bugfix_entries.append(
+                    (
+                        hspec,
+                        dict(active_scaffold),
+                        active_ref,
+                        probe_report.positive_result,
+                        probe_report.expected_test_count,
+                    )
+                )
+
             stderr_detail = ""
             if probe_report.positive_result and probe_report.positive_result.stderr:
                 stderr_detail = probe_report.positive_result.stderr[:240]
@@ -6248,6 +7441,16 @@ def build_rlvr_tasks_for_candidate(
         rec.validate()
         admitted.append(rec)
         admitted_base_files.add(hspec.source_rel_path.split("::", 1)[0])
+        if can_build_bugfix and probe_report.positive_result is not None:
+            admitted_bugfix_entries.append(
+                (
+                    hspec,
+                    dict(active_scaffold),
+                    active_ref,
+                    probe_report.positive_result,
+                    probe_report.expected_test_count,
+                )
+            )
 
     # Pass 1: Single-symbol primary specs (round-robin across files for maximum diversity)
     for hspec in primary_specs:
@@ -6264,6 +7467,39 @@ def build_rlvr_tasks_for_candidate(
             if fb_base in admitted_base_files:
                 continue
             _probe_and_admit(fb_spec)
+
+    # Pass 3 (optional, strictly `rl_train` only): Bug-Fix RLVR generation prioritizing
+    # constant-stub rescued specs first, then already-verified admitted specs.
+    if can_build_bugfix and active_bridge is not None:
+        combined_bf_entries = [*rescue_bugfix_entries, *admitted_bugfix_entries]
+        if combined_bf_entries:
+            bf_cap = (
+                max_bugfix_tasks_per_candidate
+                if max_bugfix_tasks_per_candidate > 0
+                else (max_tasks_per_candidate if max_tasks_per_candidate is not None else 3)
+            )
+            bf_res = build_rlvr_bugfix_tasks_for_candidate(
+                validated,
+                None,
+                pool=pool,
+                bridge=active_bridge,
+                moonc_version=resolved_moonc,
+                max_bugfix_tasks_per_candidate=bf_cap,
+                enable_two_bug_composition=enable_two_bug_composition,
+                max_prompt_tokens=max_prompt_tokens,
+                max_reference_chars=max_reference_chars,
+                allowed_external_deps=effective_allowed_deps,
+                preverified_entries=combined_bf_entries,
+                out_task_mutations=out_bugfix_mutations,
+            )
+            existing_shas = {t.sha256 for t in admitted}
+            existing_ids = {t.id for t in admitted}
+            for bf_task in bf_res.tasks:
+                if bf_task.sha256 not in existing_shas and bf_task.id not in existing_ids:
+                    existing_shas.add(bf_task.sha256)
+                    existing_ids.add(bf_task.id)
+                    admitted.append(bf_task)
+            rej_list.extend(bf_res.rejected)
 
     return RlBuildBatchResult(tasks=tuple(admitted), rejected=tuple(rej_list))
 
@@ -6288,6 +7524,10 @@ def build_rlvr_dataset(
     enable_multi_fn_fallback: bool = True,
     round_robin_by_file: bool = True,
     allowed_external_deps: frozenset[str] | Iterable[str] | None = None,
+    enable_bugfix_tasks: bool = False,
+    max_bugfix_tasks_per_candidate: int = 0,
+    enable_two_bug_composition: bool = True,
+    out_bugfix_mutations: dict[str, str] | None = None,
 ) -> RlBuildBatchResult:
     """Build Stage 5A RLVR dataset across a sequence of `(routing_record, package_files)` pairs."""
     # Pre-validate ALL routing records upfront so any isolation breach fails fast
@@ -6298,6 +7538,7 @@ def build_rlvr_dataset(
     all_tasks: list[RlvrTaskRecord] = []
     all_rejected: list[RejectedRlCandidate] = []
     seen_ids: set[str] = set()
+    seen_shas: set[str] = set()
 
     for routing, files_or_dir in candidates:
         sub_res = build_rlvr_tasks_for_candidate(
@@ -6314,10 +7555,15 @@ def build_rlvr_dataset(
             enable_multi_fn_fallback=enable_multi_fn_fallback,
             round_robin_by_file=round_robin_by_file,
             allowed_external_deps=allowed_external_deps,
+            enable_bugfix_tasks=enable_bugfix_tasks,
+            max_bugfix_tasks_per_candidate=max_bugfix_tasks_per_candidate,
+            enable_two_bug_composition=enable_two_bug_composition,
+            out_bugfix_mutations=out_bugfix_mutations,
         )
         for task in sub_res.tasks:
-            if task.id not in seen_ids:
+            if task.id not in seen_ids and task.sha256 not in seen_shas:
                 seen_ids.add(task.id)
+                seen_shas.add(task.sha256)
                 all_tasks.append(task)
         all_rejected.extend(sub_res.rejected)
 

@@ -271,19 +271,27 @@ def find_cached_dep_dir(
     exact_matches: list[tuple[str, Path]] = []
     ci_matches: list[tuple[str, Path]] = []
     try:
-        entries = list(cache_root.iterdir())
+        with os.scandir(cache_root) as it:
+            for entry in it:
+                ename = entry.name
+                is_exact = ename.startswith(prefix_exact)
+                if not is_exact and not ename.lower().startswith(prefix_lower):
+                    continue
+                try:
+                    if entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
+                        continue
+                except OSError:
+                    continue
+                entry_path = Path(entry.path)
+                if not _has_usable_moon_mod(entry_path) or not _is_path_within(entry_path, cache_root):
+                    continue
+                ver_tail = ename[len(prefix_exact) :]
+                if is_exact:
+                    exact_matches.append((ver_tail, entry_path.resolve()))
+                else:
+                    ci_matches.append((ver_tail, entry_path.resolve()))
     except OSError:
         return None
-    for entry in entries:
-        if not entry.is_dir() or entry.is_symlink():
-            continue
-        ename = entry.name
-        if ename.startswith(prefix_exact) and _has_usable_moon_mod(entry) and _is_path_within(entry, cache_root):
-            ver_tail = ename[len(prefix_exact) :]
-            exact_matches.append((ver_tail, entry.resolve()))
-        elif ename.lower().startswith(prefix_lower) and _has_usable_moon_mod(entry) and _is_path_within(entry, cache_root):
-            ver_tail = ename[len(prefix_exact) :]
-            ci_matches.append((ver_tail, entry.resolve()))
 
     pool = exact_matches or ci_matches
     if not pool:
@@ -636,6 +644,7 @@ def audit_dep_dir_hooks_and_extern_c(
     has_hooks = False
     hook_reason = ""
     subpkg_extern_c: dict[str, bool] = {}
+    pending_bridge_configs: list[tuple[str, str, str]] = []
 
     for fpath in iter_project_files(dep_root):
         rel = fpath.relative_to(dep_root).as_posix()
@@ -647,20 +656,7 @@ def audit_dep_dir_hooks_and_extern_c(
                 hook_reason = f"dangerous_hook_in_{rel}"
                 break
             if bridge is not None:
-                rep = (
-                    bridge.inspect_mod(fname, content)
-                    if fname.startswith("moon.mod")
-                    else bridge.inspect_pkg(fname, content)
-                )
-                if (
-                    rep.get("has_dangerous_hooks")
-                    or rep.get("dangerous_reasons")
-                    or rep.get("has_prebuild")
-                    or rep.get("quarantine_reasons")
-                ):
-                    has_hooks = True
-                    hook_reason = f"mbt_core_hook_in_{rel}"
-                    break
+                pending_bridge_configs.append((rel, fname, content))
         elif fname.endswith(".mbt") and not fname.endswith(("_test.mbt", "_wbtest.mbt", "_bench.mbt")):
             content = read_text_bom_safe(fpath)
             parent = rel.rsplit("/", 1)[0] if "/" in rel else ""
@@ -676,6 +672,50 @@ def audit_dep_dir_hooks_and_extern_c(
                 subpkg_extern_c[pkg_import_path] = True
             else:
                 subpkg_extern_c.setdefault(pkg_import_path, prev)
+
+    if not has_hooks and bridge is not None and pending_bridge_configs:
+        if hasattr(bridge, "execute_batch"):
+            batch_reqs = [
+                {
+                    "id": str(i),
+                    "op": "inspect_mod" if fname.startswith("moon.mod") else "inspect_pkg",
+                    "filename": fname,
+                    "content": content,
+                }
+                for i, (_rel, fname, content) in enumerate(pending_bridge_configs)
+            ]
+            batch_resps = bridge.execute_batch(batch_reqs)
+            for (rel, _fname, _content), resp in zip(pending_bridge_configs, batch_resps):
+                rep = resp.get("result") if isinstance(resp, Mapping) and resp.get("ok") else None
+                if not isinstance(rep, Mapping):
+                    has_hooks = True
+                    hook_reason = f"mbt_core_inspect_error_in_{rel}"
+                    break
+                if (
+                    rep.get("has_dangerous_hooks")
+                    or rep.get("dangerous_reasons")
+                    or rep.get("has_prebuild")
+                    or rep.get("quarantine_reasons")
+                ):
+                    has_hooks = True
+                    hook_reason = f"mbt_core_hook_in_{rel}"
+                    break
+        else:
+            for rel, fname, content in pending_bridge_configs:
+                rep = (
+                    bridge.inspect_mod(fname, content)
+                    if fname.startswith("moon.mod")
+                    else bridge.inspect_pkg(fname, content)
+                )
+                if (
+                    rep.get("has_dangerous_hooks")
+                    or rep.get("dangerous_reasons")
+                    or rep.get("has_prebuild")
+                    or rep.get("quarantine_reasons")
+                ):
+                    has_hooks = True
+                    hook_reason = f"mbt_core_hook_in_{rel}"
+                    break
 
     any_extern_c = any(subpkg_extern_c.values())
     return has_hooks, any_extern_c, subpkg_extern_c, hook_reason

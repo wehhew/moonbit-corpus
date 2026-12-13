@@ -42,7 +42,12 @@ from mbcorpus.builders.cpt_builder import (
     DEFAULT_MOONC_VERSION,
     count_legacy_bang_calls,
 )
-from mbcorpus.builders.rl_builder import RlvrTaskRecord
+from mbcorpus.builders.rl_builder import (
+    RLVR_BUGFIX_DATA_SOURCE,
+    RLVR_DATA_SOURCE,
+    VALID_RLVR_DATA_SOURCES,
+    RlvrTaskRecord,
+)
 from mbcorpus.builders.sft_builder import (
     DEFAULT_MAX_SFT_TOKENS,
     SftRecord,
@@ -1022,6 +1027,7 @@ def build_quality_report(
     rl_train_rows: list[dict[str, Any]] = []
     rl_val_rows: list[dict[str, Any]] = []
     rl_valid_count = 0
+    rl_bugfix_count = 0
 
     for idx, r in enumerate(rl_rows):
         rec_id = str(r.get("id") or f"rl_verifiable[{idx}]")
@@ -1036,6 +1042,20 @@ def build_quality_report(
             )
 
         row_ok = True
+        data_src = str(r.get("data_source") or RLVR_DATA_SOURCE)
+        if data_src not in VALID_RLVR_DATA_SOURCES:
+            row_ok = False
+            l1_violations.append(
+                f"layer1:rl_verifiable:invalid_data_source:{rec_id}:{data_src!r}"
+            )
+        if data_src == RLVR_BUGFIX_DATA_SOURCE:
+            rl_bugfix_count += 1
+            if subsplit != "rl_train":
+                row_ok = False
+                l1_violations.append(
+                    f"layer1:rl_verifiable:bugfix_task_in_rl_val:{rec_id}:{subsplit!r}"
+                )
+
         stage = str(r.get("assigned_stage") or "")
         if stage != "rl":
             row_ok = False
@@ -1108,6 +1128,7 @@ def build_quality_report(
             "total_tasks": len(rl_rows),
             "rl_train_count": len(rl_train_rows),
             "rl_val_count": len(rl_val_rows),
+            "bugfix_task_count": rl_bugfix_count,
             "valid_task_count": rl_valid_count,
             "valid_task_rate": (rl_valid_count / len(rl_rows)) if rl_rows else 1.0,
         },
