@@ -183,6 +183,26 @@ def _cmd_proxy_eval(args: argparse.Namespace) -> int:
             grpo_load_in_4bit=bool(getattr(args, "grpo_load_in_4bit", False)),
             grpo_optim=getattr(args, "grpo_optim", None),
             grpo_grad_accum=getattr(args, "grpo_grad_accum", None),
+            grpo_loss_type=str(getattr(args, "grpo_loss_type", "grpo")),
+            grpo_beta=getattr(args, "grpo_beta", None),
+            grpo_num_iterations=int(getattr(args, "grpo_num_iterations", 1)),
+            grpo_epsilon=getattr(args, "grpo_epsilon", None),
+            grpo_epsilon_high=getattr(args, "grpo_epsilon_high", None),
+            grpo_scale_rewards=getattr(args, "grpo_scale_rewards", None),
+            grpo_mask_truncated_completions=bool(
+                getattr(args, "grpo_mask_truncated_completions", False)
+            ),
+            grpo_cast_lm_head_to_fp32=bool(getattr(args, "grpo_cast_lm_head_to_fp32", False)),
+            grpo_filter_zero_std_groups=bool(
+                getattr(args, "grpo_filter_zero_std_groups", False)
+            ),
+            rl_pass_rate_manifest=(
+                Path(args.rl_pass_rate_manifest)
+                if getattr(args, "rl_pass_rate_manifest", None)
+                else None
+            ),
+            rl_min_pass_rate=getattr(args, "rl_min_pass_rate", None),
+            rl_max_pass_rate=getattr(args, "rl_max_pass_rate", None),
             gradient_checkpointing=bool(getattr(args, "gradient_checkpointing", False)),
             max_eval_tasks=getattr(args, "max_eval_tasks", None),
             eval_batch_size=int(getattr(args, "eval_batch_size", 16)),
@@ -643,6 +663,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_prx.add_argument("--grpo-load-in-4bit", action="store_true", help="Enable BF16 SFT -> 4-bit NF4 QLoRA GRPO -> BF16 eval weight handoff (incompatible with --use-vllm-grpo)")
     p_prx.add_argument("--grpo-optim", default=None, help="Optional GRPO optimizer name (e.g. paged_adamw_8bit; auto-selected when --grpo-load-in-4bit is enabled)")
     p_prx.add_argument("--grpo-grad-accum", type=int, default=None, help="Explicit GRPO gradient_accumulation_steps overriding the default scaling formula")
+    p_prx.add_argument("--grpo-loss-type", default="grpo", choices=["grpo", "cispo", "dr_grpo", "dapo", "bnpo"], help="TRL GRPO/CISPO loss objective (Colab production CISPO recommends trl>=1.18.0)")
+    p_prx.add_argument("--grpo-beta", type=float, default=None, help="KL penalty beta for GRPO/CISPO (0.0 recommended for CISPO/DAPO)")
+    p_prx.add_argument("--grpo-num-iterations", type=int, default=1, help="Policy optimization epochs per rollout batch (2 recommended for CISPO)")
+    p_prx.add_argument("--grpo-epsilon", type=float, default=None, help="Lower clipping epsilon for GRPO/CISPO")
+    p_prx.add_argument("--grpo-epsilon-high", type=float, default=None, help="Upper clipping epsilon (auto-set to 5.0 when --grpo-loss-type=cispo if omitted)")
+    p_prx.add_argument("--grpo-scale-rewards", default=None, choices=["group", "batch", "none", "true", "false"], help="TRL reward scaling mode (auto-adapted for str/bool TRL versions)")
+    p_prx.add_argument("--grpo-mask-truncated-completions", action="store_true", help="Mask truncated completions from RLVR policy loss")
+    p_prx.add_argument("--grpo-cast-lm-head-to-fp32", action="store_true", help="Cast lm_head logits to fp32 during RLVR (mutually exclusive with lm_head in LoRA targets)")
+    p_prx.add_argument("--grpo-filter-zero-std-groups", action="store_true", help="Enable FilteredCISPOTrainer to mask dead zero-variance groups and adjust num_items_in_batch")
+    p_prx.add_argument("--rl-pass-rate-manifest", default=None, help="Optional JSON/JSONL difficulty calibration manifest mapping task_id -> pass_rate")
+    p_prx.add_argument("--rl-min-pass-rate", type=float, default=None, help="Minimum offline pass_rate to retain in rl_train (e.g. 0.125 for 1/8)")
+    p_prx.add_argument("--rl-max-pass-rate", type=float, default=None, help="Maximum offline pass_rate to retain in rl_train (e.g. 0.875 for 7/8)")
     p_prx.add_argument("--no-bf16", action="store_true", help="Disable BF16 mixed precision")
     p_prx.add_argument("--no-fp16", action="store_true", help="Disable FP16 fallback on non-BF16 GPUs (e.g. Colab T4)")
     p_prx.add_argument("--load-in-4bit", action="store_true", help="Enable 4-bit NF4 QLoRA loading (e.g. 12B on 40GB)")

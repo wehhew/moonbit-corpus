@@ -34,7 +34,7 @@ import re
 import subprocess
 import sys
 import tempfile
-from typing import Any, Callable, Iterator, Literal, Mapping, Sequence
+from typing import Any, Callable, Iterable, Iterator, Literal, Mapping, Sequence
 
 import polars as pl
 
@@ -46,7 +46,7 @@ from mbcorpus.export.eval_harness import (
     evaluate_predictions,
     paired_mcnemar_test,
 )
-from mbcorpus.io_utils import read_jsonl, write_jsonl, write_text_lf_nobom
+from mbcorpus.io_utils import read_jsonl, read_text_bom_safe, write_jsonl, write_text_lf_nobom
 from mbcorpus.mbt_bridge import MbtCoreBridge
 from mbcorpus.quality.decontaminate import HoldoutDecontamIndex
 from mbcorpus.rl_verifier.reward_server import (
@@ -751,6 +751,8 @@ class ProxyAblationVerdict:
     leaked_training_docs: int
     failure_reasons: tuple[str, ...] = ()
     paired_mcnemar: dict[str, dict[str, Any]] = field(default_factory=dict)
+    rl_difficulty_filter: dict[str, Any] = field(default_factory=dict)
+    rl_training_telemetry: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -777,6 +779,10 @@ class ProxyAblationVerdict:
         }
         if self.paired_mcnemar:
             out["paired_mcnemar"] = {k: dict(v) for k, v in sorted(self.paired_mcnemar.items())}
+        if self.rl_difficulty_filter:
+            out["rl_difficulty_filter"] = dict(self.rl_difficulty_filter)
+        if self.rl_training_telemetry:
+            out["rl_training_telemetry"] = dict(self.rl_training_telemetry)
         return out
 
 
@@ -953,6 +959,8 @@ def evaluate_ablation_progression(
     training_texts: Sequence[str] = (),
     decontam_index: HoldoutDecontamIndex | None = None,
     paired_mcnemar: Mapping[str, Mapping[str, Any]] | None = None,
+    rl_difficulty_filter: Mapping[str, Any] | None = None,
+    rl_training_telemetry: Mapping[str, Any] | None = None,
 ) -> ProxyAblationVerdict:
     """Verify `QUALITY_ASSURANCE.md` Layer 5 acceptance criteria and contamination anomalies."""
     if len(stages) < 2:
@@ -1106,6 +1114,8 @@ def evaluate_ablation_progression(
         leaked_training_docs=leaked_docs,
         failure_reasons=tuple(failures),
         paired_mcnemar={k: dict(v) for k, v in (paired_mcnemar or {}).items()},
+        rl_difficulty_filter=dict(rl_difficulty_filter or {}),
+        rl_training_telemetry=dict(rl_training_telemetry or {}),
     )
 
 
@@ -1384,14 +1394,24 @@ def write_proxy_ablation_reports(
     return md_path, json_path
 
 
+VALID_GRPO_LOSS_TYPES: frozenset[str] = frozenset(
+    {"grpo", "cispo", "dr_grpo", "dapo", "bnpo"}
+)
+VALID_GRPO_SCALE_REWARDS: frozenset[str] = frozenset(
+    {"group", "batch", "none", "true", "false"}
+)
+CISPO_DEFAULT_EPSILON_HIGH: float = 5.0
+
+
 @dataclass(frozen=True)
 class ProxyTrainingConfig:
-    """Configuration for 1.5B–12B LoRA CPT -> LoRA SFT -> GRPO RLVR ablation on Linux GPUs."""
+    """Configuration for 1.5B–12B LoRA CPT -> LoRA SFT -> GRPO/CISPO RLVR ablation on Linux GPUs."""
 
     base_model: str = "Qwen/Qwen2.5-Coder-1.5B"
     lora_r: int = 16
     lora_alpha: int = 32
     lora_dropout: float = 0.05
+    lora_target_modules: tuple[str, ...] | None = None
     cpt_max_steps: int = 200
     sft_max_steps: int = 200
     rlvr_max_steps: int = 60
@@ -1407,6 +1427,18 @@ class ProxyTrainingConfig:
     grpo_load_in_4bit: bool = False
     grpo_optim: str | None = None
     grpo_grad_accum: int | None = None
+    grpo_loss_type: str = "grpo"
+    grpo_beta: float | None = None
+    grpo_num_iterations: int = 1
+    grpo_epsilon: float | None = None
+    grpo_epsilon_high: float | None = None
+    grpo_scale_rewards: str | None = None
+    grpo_mask_truncated_completions: bool = False
+    grpo_cast_lm_head_to_fp32: bool = False
+    grpo_filter_zero_std_groups: bool = False
+    rl_pass_rate_manifest: Path | None = None
+    rl_min_pass_rate: float | None = None
+    rl_max_pass_rate: float | None = None
     gradient_checkpointing: bool = False
     max_eval_tasks: int | None = None
     eval_batch_size: int = 16
@@ -1447,10 +1479,75 @@ class ProxyTrainingConfig:
                 "mooncakes_cache_dir",
                 Path(str(self.mooncakes_cache_dir)),
             )
+        if self.rl_pass_rate_manifest is not None and not isinstance(
+            self.rl_pass_rate_manifest, Path
+        ):
+            object.__setattr__(
+                self,
+                "rl_pass_rate_manifest",
+                Path(str(self.rl_pass_rate_manifest)),
+            )
+        if self.lora_target_modules is not None and not isinstance(self.lora_target_modules, tuple):
+            object.__setattr__(
+                self,
+                "lora_target_modules",
+                tuple(str(x).strip() for x in self.lora_target_modules if str(x).strip()),
+            )
         if self.grpo_load_in_4bit and self.use_vllm_grpo:
             raise ValueError(
                 "Invalid configuration: --grpo-load-in-4bit cannot be combined with --use-vllm-grpo "
                 "(colocated vLLM GRPO does not support 4-bit bitsandbytes QLoRA weights)."
+            )
+        loss_norm = str(self.grpo_loss_type or "grpo").strip().lower()
+        if loss_norm not in VALID_GRPO_LOSS_TYPES:
+            raise ValueError(
+                f"Invalid grpo_loss_type={self.grpo_loss_type!r}; "
+                f"expected one of {sorted(VALID_GRPO_LOSS_TYPES)!r}"
+            )
+        if loss_norm != self.grpo_loss_type:
+            object.__setattr__(self, "grpo_loss_type", loss_norm)
+        if self.grpo_beta is not None and float(self.grpo_beta) < 0.0:
+            raise ValueError(f"grpo_beta must be >= 0.0 when set, got {self.grpo_beta!r}")
+        if int(self.grpo_num_iterations) < 1:
+            raise ValueError(
+                f"grpo_num_iterations must be >= 1, got {self.grpo_num_iterations!r}"
+            )
+        if self.grpo_epsilon is not None and float(self.grpo_epsilon) <= 0.0:
+            raise ValueError(
+                f"grpo_epsilon must be > 0.0 when set, got {self.grpo_epsilon!r}"
+            )
+        if self.grpo_epsilon_high is not None and float(self.grpo_epsilon_high) <= 0.0:
+            raise ValueError(
+                f"grpo_epsilon_high must be > 0.0 when set, got {self.grpo_epsilon_high!r}"
+            )
+        if self.grpo_scale_rewards is not None:
+            sr_norm = str(self.grpo_scale_rewards).strip().lower()
+            if sr_norm not in VALID_GRPO_SCALE_REWARDS:
+                raise ValueError(
+                    f"Invalid grpo_scale_rewards={self.grpo_scale_rewards!r}; "
+                    f"expected one of {sorted(VALID_GRPO_SCALE_REWARDS)!r}"
+                )
+            if sr_norm != self.grpo_scale_rewards:
+                object.__setattr__(self, "grpo_scale_rewards", sr_norm)
+        if self.grpo_cast_lm_head_to_fp32 and self.lora_target_modules is not None:
+            if "lm_head" in self.lora_target_modules:
+                raise ValueError(
+                    "Invalid configuration: --grpo-cast-lm-head-to-fp32 cannot be enabled when "
+                    "'lm_head' is included in LoRA target_modules."
+                )
+        for pname, pval in (
+            ("rl_min_pass_rate", self.rl_min_pass_rate),
+            ("rl_max_pass_rate", self.rl_max_pass_rate),
+        ):
+            if pval is not None and not (0.0 <= float(pval) <= 1.0):
+                raise ValueError(f"{pname} must be in [0.0, 1.0], got {pval!r}")
+        if (
+            self.rl_min_pass_rate is not None
+            and self.rl_max_pass_rate is not None
+            and float(self.rl_min_pass_rate) > float(self.rl_max_pass_rate)
+        ):
+            raise ValueError(
+                f"rl_min_pass_rate ({self.rl_min_pass_rate}) must be <= rl_max_pass_rate ({self.rl_max_pass_rate})"
             )
         if self.grpo_grad_accum is not None and int(self.grpo_grad_accum) < 1:
             raise ValueError(
@@ -1481,6 +1578,537 @@ class ProxyTrainingConfig:
             raise ValueError(
                 f"save_total_limit must be >= 1, got {self.save_total_limit!r}"
             )
+
+
+def load_rl_pass_rate_manifest(manifest_path: Path) -> dict[str, float]:
+    """Load an offline `G=8` difficulty calibration manifest (`JSON` or `JSONL`) mapping `task_id -> pass_rate`."""
+    path = Path(manifest_path).resolve()
+    if not path.is_file():
+        raise FileNotFoundError(f"RL pass-rate manifest not found: {path}")
+    raw_text = read_text_bom_safe(path).strip()
+    if not raw_text:
+        return {}
+
+    out: dict[str, float] = {}
+    if path.suffix.lower() == ".jsonl":
+        for line_no, raw_ln in enumerate(raw_text.splitlines(), start=1):
+            ln = raw_ln.strip()
+            if not ln:
+                continue
+            obj = json.loads(ln)
+            if not isinstance(obj, Mapping):
+                raise ValueError(f"Expected JSON object at {path}:{line_no}")
+            tid = str(obj.get("id") or obj.get("task_id") or "").strip()
+            pr = obj.get("pass_rate")
+            if tid and pr is not None:
+                out[tid] = float(pr)
+        return out
+
+    data = json.loads(raw_text)
+    if isinstance(data, list):
+        for item in data:
+            if isinstance(item, Mapping):
+                tid = str(item.get("id") or item.get("task_id") or "").strip()
+                pr = item.get("pass_rate")
+                if tid and pr is not None:
+                    out[tid] = float(pr)
+        return out
+
+    if isinstance(data, Mapping):
+        nested = data.get("pass_rates") or data.get("tasks")
+        if isinstance(nested, Mapping):
+            for k, v in nested.items():
+                if isinstance(v, Mapping) and v.get("pass_rate") is not None:
+                    out[str(k)] = float(v["pass_rate"])
+                elif isinstance(v, (int, float)):
+                    out[str(k)] = float(v)
+            return out
+        if isinstance(nested, list):
+            for item in nested:
+                if isinstance(item, Mapping):
+                    tid = str(item.get("id") or item.get("task_id") or "").strip()
+                    pr = item.get("pass_rate")
+                    if tid and pr is not None:
+                        out[tid] = float(pr)
+            return out
+        for k, v in data.items():
+            if isinstance(v, (int, float)) and not isinstance(v, bool):
+                out[str(k)] = float(v)
+            elif isinstance(v, Mapping) and v.get("pass_rate") is not None:
+                out[str(k)] = float(v["pass_rate"])
+        return out
+
+    raise ValueError(f"Unsupported pass-rate manifest structure in {path}")
+
+
+def filter_rl_train_rows_by_pass_rate(
+    rl_train_rows: Sequence[Mapping[str, Any]],
+    *,
+    manifest_path: Path | None = None,
+    pass_rates: Mapping[str, float] | None = None,
+    min_pass_rate: float | None = None,
+    max_pass_rate: float | None = None,
+) -> tuple[list[dict[str, Any]], dict[str, int]]:
+    """Filter `rl_train` rows to the informative difficulty band `[min_pass_rate, max_pass_rate]`.
+
+    Supports an external JSON/JSONL manifest (`manifest_path`), an in-memory `pass_rates` dict,
+    and/or inline `row["pass_rate"]` fields. Fails closed (`ValueError`) if active filtering leaves
+    0 tasks so training never proceeds on an empty dataset.
+    """
+    rows_list = [dict(r) for r in rl_train_rows]
+    total = len(rows_list)
+    filtering_active = (
+        manifest_path is not None
+        or pass_rates is not None
+        or min_pass_rate is not None
+        or max_pass_rate is not None
+    )
+    if not filtering_active:
+        return rows_list, {
+            "total_rl_train": total,
+            "kept_after_difficulty_filter": total,
+            "dropped_too_hard": 0,
+            "dropped_too_easy": 0,
+            "missing_manifest_count": 0,
+        }
+
+    rate_map: dict[str, float] = {}
+    if manifest_path is not None:
+        rate_map.update(load_rl_pass_rate_manifest(manifest_path))
+    if pass_rates is not None:
+        for k, v in pass_rates.items():
+            rate_map[str(k)] = float(v)
+
+    lo = 0.0 if min_pass_rate is None else float(min_pass_rate)
+    hi = 1.0 if max_pass_rate is None else float(max_pass_rate)
+    if lo > hi:
+        raise ValueError(f"min_pass_rate ({lo}) must be <= max_pass_rate ({hi})")
+
+    kept: list[dict[str, Any]] = []
+    dropped_hard = 0
+    dropped_easy = 0
+    missing_cnt = 0
+
+    for row in rows_list:
+        tid = str(row.get("id") or row.get("task_id") or "").strip()
+        pr_val: float | None = None
+        if tid and tid in rate_map:
+            pr_val = float(rate_map[tid])
+        elif row.get("pass_rate") is not None:
+            pr_val = float(row["pass_rate"])
+
+        if pr_val is None:
+            missing_cnt += 1
+            continue
+        if pr_val < lo - 1e-12:
+            dropped_hard += 1
+            continue
+        if pr_val > hi + 1e-12:
+            dropped_easy += 1
+            continue
+        kept.append(row)
+
+    summary = {
+        "total_rl_train": total,
+        "kept_after_difficulty_filter": len(kept),
+        "dropped_too_hard": dropped_hard,
+        "dropped_too_easy": dropped_easy,
+        "missing_manifest_count": missing_cnt,
+    }
+    if not kept:
+        raise ValueError(
+            "Difficulty band filter left 0 rl_train tasks "
+            f"(total={total}, band=[{lo}, {hi}], dropped_too_hard={dropped_hard}, "
+            f"dropped_too_easy={dropped_easy}, missing_manifest_count={missing_cnt})."
+        )
+    return kept, summary
+
+
+def resolve_grpo_scale_rewards(
+    scale_rewards: str | None,
+    grpo_config_cls: Any,
+) -> str | bool | None:
+    """Dynamically adapt `scale_rewards` to TRL's `GRPOConfig.__dataclass_fields__` (str vs legacy bool)."""
+    if scale_rewards is None:
+        return None
+    norm = str(scale_rewards).strip().lower()
+    if norm not in VALID_GRPO_SCALE_REWARDS:
+        raise ValueError(
+            f"Invalid grpo_scale_rewards={scale_rewards!r}; expected one of {sorted(VALID_GRPO_SCALE_REWARDS)!r}"
+        )
+
+    dc_fields = getattr(grpo_config_cls, "__dataclass_fields__", None)
+    field_obj = dc_fields.get("scale_rewards") if isinstance(dc_fields, Mapping) else None
+    expects_bool_only = False
+    if field_obj is not None:
+        ann = field_obj.type
+        default_val = field_obj.default
+        if ann is bool:
+            expects_bool_only = True
+        elif isinstance(ann, str):
+            ann_clean = ann.strip().lower()
+            if ann_clean in ("bool", "bool | none", "optional[bool]"):
+                expects_bool_only = True
+        elif isinstance(default_val, bool) and "str" not in str(ann).lower():
+            expects_bool_only = True
+
+    if expects_bool_only:
+        return norm in ("group", "batch", "true")
+    if norm == "true":
+        return True
+    if norm == "false":
+        return False
+    return norm
+
+
+def _has_lm_head_in_lora_targets(
+    lora_target_modules: Sequence[str] | str | None,
+    model: Any = None,
+) -> bool:
+    if isinstance(lora_target_modules, str):
+        if "lm_head" in lora_target_modules:
+            return True
+    elif isinstance(lora_target_modules, Iterable):
+        if any(str(m).strip() == "lm_head" for m in lora_target_modules):
+            return True
+
+    peft_cfgs = getattr(model, "peft_config", None) if model is not None else None
+    if isinstance(peft_cfgs, Mapping):
+        for cfg_obj in peft_cfgs.values():
+            tm = getattr(cfg_obj, "target_modules", None)
+            if isinstance(tm, str) and "lm_head" in tm:
+                return True
+            if isinstance(tm, Iterable) and not isinstance(tm, (str, bytes)):
+                if any(str(m).strip() == "lm_head" for m in tm):
+                    return True
+    return False
+
+
+def configure_grpo_loss_and_args(
+    config: ProxyTrainingConfig,
+    grpo_config_cls: Any,
+    base_kwargs: Mapping[str, Any],
+    *,
+    lora_target_modules: Sequence[str] | str | None = None,
+    model: Any = None,
+) -> tuple[dict[str, Any], list[str]]:
+    """Populate `GRPOConfig` kwargs for GRPO/CISPO/DAPO/Dr.GRPO/BNPO with strict TRL safety guards.
+
+    Enforces 3 critical TRL source-code guardrails:
+      1. TRL #7916/#7917 5x gradient-drop guard: if `grpo_loss_type == "cispo"` and
+         `grpo_epsilon_high is None`, automatically injects `epsilon_high = 5.0` and emits a notice.
+      2. Zero silent downgrade: if `grpo_loss_type != "grpo"` and the installed TRL `GRPOConfig`
+         lacks `loss_type` (or `epsilon_high` for CISPO), raises `RuntimeError` immediately.
+      3. `cast_lm_head_to_fp32` mutual exclusion with `"lm_head"` in LoRA `target_modules`.
+    """
+    kwargs = dict(base_kwargs)
+    notices: list[str] = []
+    grpo_sig_params = inspect.signature(grpo_config_cls.__init__).parameters
+
+    if config.grpo_cast_lm_head_to_fp32:
+        if _has_lm_head_in_lora_targets(
+            lora_target_modules if lora_target_modules is not None else config.lora_target_modules,
+            model=model,
+        ):
+            raise ValueError(
+                "Invalid configuration: --grpo-cast-lm-head-to-fp32 cannot be combined with "
+                "'lm_head' in LoRA target_modules."
+            )
+        if "cast_lm_head_to_fp32" in grpo_sig_params:
+            kwargs["cast_lm_head_to_fp32"] = True
+        else:
+            notices.append(
+                "[P4 GRPO] Installed TRL GRPOConfig has no `cast_lm_head_to_fp32` parameter; "
+                "casting model lm_head to fp32 directly if available."
+            )
+
+    loss_type = str(config.grpo_loss_type or "grpo").strip().lower()
+    if loss_type != "grpo":
+        if "loss_type" not in grpo_sig_params:
+            raise RuntimeError(
+                f"Requested --grpo-loss-type={loss_type!r}, but the installed TRL GRPOConfig does "
+                "not support `loss_type`. Refusing to silently downgrade to vanilla GRPO. "
+                "Upgrade TRL (`pip install 'trl>=1.18.0'`)."
+            )
+        kwargs["loss_type"] = loss_type
+    elif "loss_type" in grpo_sig_params:
+        kwargs["loss_type"] = "grpo"
+
+    eff_epsilon_high = config.grpo_epsilon_high
+    if loss_type == "cispo":
+        if eff_epsilon_high is None:
+            eff_epsilon_high = CISPO_DEFAULT_EPSILON_HIGH
+            notices.append(
+                "[P4 CISPO] Auto-setting epsilon_high=5.0 because grpo_epsilon_high was None "
+                "(guards against TRL #7916/#7917 5x gradient drop in trl 0.26.0-1.17.1; "
+                "Colab production recommends trl>=1.18.0)."
+            )
+        if "epsilon_high" not in grpo_sig_params:
+            raise RuntimeError(
+                "Requested --grpo-loss-type='cispo', but the installed TRL GRPOConfig lacks "
+                "`epsilon_high`. Refusing to silently downgrade. Upgrade TRL (`pip install 'trl>=1.18.0'`)."
+            )
+        if int(config.grpo_num_iterations) < 2:
+            notices.append(
+                "[P4 CISPO] Warning: grpo_num_iterations=1 makes coef_1==1.0 on every step "
+                "(CISPO degenerates to DAPO). Recommend --grpo-num-iterations 2."
+            )
+
+    if config.grpo_beta is not None:
+        if "beta" in grpo_sig_params:
+            kwargs["beta"] = float(config.grpo_beta)
+        else:
+            raise RuntimeError(
+                f"Requested --grpo-beta={config.grpo_beta}, but installed TRL GRPOConfig lacks `beta`."
+            )
+
+    if int(config.grpo_num_iterations) > 1:
+        if "num_iterations" not in grpo_sig_params:
+            raise RuntimeError(
+                f"Requested --grpo-num-iterations={config.grpo_num_iterations}, but installed "
+                "TRL GRPOConfig lacks `num_iterations`."
+            )
+        kwargs["num_iterations"] = int(config.grpo_num_iterations)
+    elif "num_iterations" in grpo_sig_params:
+        kwargs["num_iterations"] = int(config.grpo_num_iterations)
+
+    if config.grpo_epsilon is not None:
+        if "epsilon" not in grpo_sig_params:
+            raise RuntimeError(
+                f"Requested --grpo-epsilon={config.grpo_epsilon}, but installed TRL GRPOConfig lacks `epsilon`."
+            )
+        kwargs["epsilon"] = float(config.grpo_epsilon)
+
+    if eff_epsilon_high is not None and "epsilon_high" in grpo_sig_params:
+        kwargs["epsilon_high"] = float(eff_epsilon_high)
+
+    if config.grpo_scale_rewards is not None:
+        if "scale_rewards" not in grpo_sig_params:
+            raise RuntimeError(
+                f"Requested --grpo-scale-rewards={config.grpo_scale_rewards!r}, but installed "
+                "TRL GRPOConfig lacks `scale_rewards`."
+            )
+        kwargs["scale_rewards"] = resolve_grpo_scale_rewards(
+            config.grpo_scale_rewards, grpo_config_cls
+        )
+
+    if config.grpo_mask_truncated_completions:
+        if "mask_truncated_completions" not in grpo_sig_params:
+            raise RuntimeError(
+                "Requested --grpo-mask-truncated-completions, but installed TRL GRPOConfig lacks "
+                "`mask_truncated_completions`."
+            )
+        kwargs["mask_truncated_completions"] = True
+
+    return kwargs, notices
+
+
+def instantiate_grpo_config(
+    grpo_config_cls: Any,
+    grpo_kwargs: Mapping[str, Any],
+    *,
+    requested_loss_type: str = "grpo",
+) -> Any:
+    """Instantiate `GRPOConfig(**grpo_kwargs)` and raise `RuntimeError` if non-GRPO `loss_type` is rejected."""
+    try:
+        return grpo_config_cls(**dict(grpo_kwargs))
+    except (ValueError, TypeError) as exc:
+        if str(requested_loss_type).strip().lower() != "grpo":
+            raise RuntimeError(
+                f"Installed TRL GRPOConfig rejected --grpo-loss-type={requested_loss_type!r}: {exc}. "
+                "Refusing to silently downgrade to vanilla GRPO. Upgrade TRL (`pip install 'trl>=1.18.0'`)."
+            ) from exc
+        raise
+
+
+def extract_grpo_log_summary(
+    log_history: Sequence[Mapping[str, Any]],
+) -> dict[str, Any]:
+    """Extract reward mean, collapse flag, `cispo_clip_ratio`, and `frac_reward_zero_std` across TRL versions."""
+    reward_logs: list[float] = []
+    cispo_clip_logs: list[float] = []
+    zero_std_logs: list[float] = []
+
+    for entry in log_history:
+        if not isinstance(entry, Mapping):
+            continue
+        # Compatible with legacy `reward`, `rewards/trl_reward_func/mean`, and bound reward funcs
+        r_val: float | None = None
+        if "reward" in entry and entry["reward"] is not None:
+            r_val = float(entry["reward"])
+        elif "rewards/trl_reward_func/mean" in entry and entry["rewards/trl_reward_func/mean"] is not None:
+            r_val = float(entry["rewards/trl_reward_func/mean"])
+        else:
+            for k, v in entry.items():
+                if (
+                    isinstance(k, str)
+                    and k.startswith("rewards/")
+                    and k.endswith("/mean")
+                    and v is not None
+                ):
+                    r_val = float(v)
+                    break
+        if r_val is not None:
+            reward_logs.append(r_val)
+
+        for k, v in entry.items():
+            if not isinstance(k, str) or v is None:
+                continue
+            kl = k.lower()
+            if (
+                kl == "cispo_clip_ratio"
+                or kl == "clip_ratio/region_mean"
+                or ("cispo" in kl and "clip" in kl)
+                or kl == "clip_ratio"
+            ):
+                try:
+                    cispo_clip_logs.append(float(v))
+                except (TypeError, ValueError):
+                    pass
+            elif kl == "frac_reward_zero_std" or kl.endswith("/frac_reward_zero_std"):
+                try:
+                    zero_std_logs.append(float(v))
+                except (TypeError, ValueError):
+                    pass
+
+    rl_mean = (sum(reward_logs) / len(reward_logs)) if reward_logs else None
+    rl_collapsed = False
+    if len(reward_logs) >= 4:
+        half = len(reward_logs) // 2
+        early = sum(reward_logs[:half]) / half
+        late = sum(reward_logs[half:]) / (len(reward_logs) - half)
+        if math.isnan(late) or (early > 0.10 and late <= 0.01):
+            rl_collapsed = True
+
+    return {
+        "reward_logs": reward_logs,
+        "rl_train_reward_mean": rl_mean,
+        "rl_reward_collapsed": rl_collapsed,
+        "cispo_clip_ratio_mean": (
+            (sum(cispo_clip_logs) / len(cispo_clip_logs)) if cispo_clip_logs else None
+        ),
+        "cispo_clip_ratio_last": cispo_clip_logs[-1] if cispo_clip_logs else None,
+        "frac_reward_zero_std_mean": (
+            (sum(zero_std_logs) / len(zero_std_logs)) if zero_std_logs else None
+        ),
+        "frac_reward_zero_std_last": zero_std_logs[-1] if zero_std_logs else None,
+    }
+
+
+def mask_zero_std_groups_in_inputs(
+    inputs: Mapping[str, Any],
+    *,
+    num_generations: int,
+    eps: float = 1e-8,
+) -> tuple[dict[str, Any], int, int, bool]:
+    """Zero out `completion_mask` for zero-variance prompt groups and adjust `num_items_in_batch`.
+
+    Returns `(filtered_inputs, dead_group_count, total_groups, all_dead)`.
+    Works on both real `torch.Tensor` objects and lightweight test tensors exposing
+    `.shape`, `.clone()`, `.abs()`, `.sum()`, `.item()`, and row indexing.
+    """
+    out = dict(inputs)
+    advantages = out.get("advantages")
+    completion_mask = out.get("completion_mask")
+    if advantages is None or completion_mask is None:
+        return out, 0, 0, False
+
+    batch_size = int(completion_mask.shape[0])
+    if batch_size <= 0:
+        return out, 0, 0, True
+
+    g = max(1, int(num_generations))
+    if g >= 2 and batch_size % g == 0:
+        num_groups = batch_size // g
+        group_size = g
+    else:
+        num_groups = 1
+        group_size = batch_size
+
+    dead_groups: list[int] = []
+    for grp_idx in range(num_groups):
+        r0 = grp_idx * group_size
+        r1 = r0 + group_size
+        grp_adv = advantages[r0:r1]
+        max_abs = float(grp_adv.abs().max().item())
+        if max_abs <= eps:
+            dead_groups.append(grp_idx)
+
+    if not dead_groups:
+        return out, 0, num_groups, False
+
+    new_mask = completion_mask.clone()
+    dropped_tokens = 0.0
+    for grp_idx in dead_groups:
+        r0 = grp_idx * group_size
+        r1 = r0 + group_size
+        dropped_tokens += float(new_mask[r0:r1].sum().item())
+        new_mask[r0:r1] = 0
+
+    out["completion_mask"] = new_mask
+    if "num_items_in_batch" in out and out["num_items_in_batch"] is not None:
+        old_n = out["num_items_in_batch"]
+        if hasattr(old_n, "clamp"):
+            out["num_items_in_batch"] = (old_n - dropped_tokens).clamp(min=1.0)
+        elif hasattr(old_n, "item"):
+            new_val = max(1.0, float(old_n.item()) - dropped_tokens)
+            out["num_items_in_batch"] = old_n * 0 + new_val
+        else:
+            out["num_items_in_batch"] = max(1.0, float(old_n) - dropped_tokens)
+
+    remaining_tokens = float(new_mask.sum().item())
+    all_dead = len(dead_groups) >= num_groups or remaining_tokens <= 0.0
+    return out, len(dead_groups), num_groups, all_dead
+
+
+def _make_differentiable_zero_loss(model: Any, reference_tensor: Any = None) -> Any:
+    """Construct a differentiable 0.0 scalar loss attached to trainable parameters when a microbatch is all-dead."""
+    if model is not None and hasattr(model, "parameters"):
+        for param in model.parameters():
+            if getattr(param, "requires_grad", False):
+                return param.sum() * 0.0
+    if reference_tensor is not None and hasattr(reference_tensor, "sum"):
+        zero_t = reference_tensor.sum() * 0.0
+        if hasattr(zero_t, "float"):
+            zero_t = zero_t.float()
+        return zero_t
+    return 0.0
+
+
+def build_filtered_cispo_trainer_class(base_trainer_cls: type) -> type:
+    """Create `FilteredCISPOTrainer(base_trainer_cls)` masking dead zero-std groups before loss computation."""
+
+    class FilteredCISPOTrainer(base_trainer_cls):  # type: ignore[valid-type,misc]
+        """GRPOTrainer subclass that zeros dead (`std == 0`) prompt groups and adjusts `num_items_in_batch`."""
+
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            self.filtered_zero_std_groups: int = 0
+            self.filtered_zero_std_microbatches: int = 0
+            self.total_observed_groups: int = 0
+            super().__init__(*args, **kwargs)
+
+        def _compute_loss(self, model: Any, inputs: Any, *args: Any, **kwargs: Any) -> Any:
+            if isinstance(inputs, Mapping):
+                num_gen = int(
+                    getattr(self, "num_generations", None)
+                    or getattr(getattr(self, "args", None), "num_generations", 1)
+                    or 1
+                )
+                filtered_inputs, dead_grps, total_grps, all_dead = mask_zero_std_groups_in_inputs(
+                    inputs, num_generations=num_gen
+                )
+                self.total_observed_groups += total_grps
+                self.filtered_zero_std_groups += dead_grps
+                if all_dead:
+                    self.filtered_zero_std_microbatches += 1
+                    return _make_differentiable_zero_loss(
+                        model, reference_tensor=filtered_inputs.get("completion_mask")
+                    )
+                inputs = filtered_inputs
+            return super()._compute_loss(model, inputs, *args, **kwargs)
+
+    FilteredCISPOTrainer.__name__ = "FilteredCISPOTrainer"
+    return FilteredCISPOTrainer
 
 
 def _require_gpu_ml_stack(*, need_trl: bool = True) -> dict[str, Any]:
@@ -3461,6 +4089,8 @@ class HfPeftTrlProxyRunner:
 
         def _run_with_pool(active_pool: SnippetSandboxPool) -> ProxyAblationVerdict:
             stage_metrics: list[StageProxyMetrics] = []
+            rl_difficulty_filter_summary: dict[str, Any] = {}
+            rl_training_telemetry: dict[str, Any] = {}
 
             # Stage 1: Baseline (supports resuming from `--baseline-only` cache)
             cached_base = self._load_cached_stage_metrics(
@@ -3945,8 +4575,30 @@ class HfPeftTrlProxyRunner:
                     )
                     max_rl_prompt_chars = max(1024, max_rl_prompt_tokens * 4)
 
+                    filtered_rl_rows, rl_diff_summary = filter_rl_train_rows_by_pass_rate(
+                        splits.rl_train_rows,
+                        manifest_path=self.config.rl_pass_rate_manifest,
+                        min_pass_rate=self.config.rl_min_pass_rate,
+                        max_pass_rate=self.config.rl_max_pass_rate,
+                    )
+                    rl_difficulty_filter_summary.update(rl_diff_summary)
+                    if (
+                        self.config.rl_pass_rate_manifest is not None
+                        or self.config.rl_min_pass_rate is not None
+                        or self.config.rl_max_pass_rate is not None
+                    ):
+                        print(
+                            "[P4 RL Difficulty Filter] "
+                            f"kept={rl_diff_summary['kept_after_difficulty_filter']}/"
+                            f"{rl_diff_summary['total_rl_train']} "
+                            f"(dropped_too_hard={rl_diff_summary['dropped_too_hard']}, "
+                            f"dropped_too_easy={rl_diff_summary['dropped_too_easy']}, "
+                            f"missing={rl_diff_summary['missing_manifest_count']})",
+                            flush=True,
+                        )
+
                     rl_records: list[dict[str, Any]] = []
-                    for idx, r in enumerate(splits.rl_train_rows):
+                    for idx, r in enumerate(filtered_rl_rows):
                         coerced_sf = _coerce_scaffold_files(r.get("scaffold_files"))
                         raw_rl_prompt = (
                             _to_list(r["prompt"])
@@ -4087,8 +4739,36 @@ class HfPeftTrlProxyRunner:
                     else:
                         active_reward_funcs = [trl_reward_func]
 
-                    grpo_cfg = trl_mod.GRPOConfig(**grpo_kwargs)
-                    grpo_trainer = trl_mod.GRPOTrainer(
+                    grpo_kwargs, grpo_notices = configure_grpo_loss_and_args(
+                        self.config,
+                        trl_mod.GRPOConfig,
+                        grpo_kwargs,
+                        lora_target_modules=self.config.lora_target_modules,
+                        model=model_holder["model"],
+                    )
+                    for notice in grpo_notices:
+                        print(notice, flush=True)
+                    if (
+                        self.config.grpo_cast_lm_head_to_fp32
+                        and "cast_lm_head_to_fp32" not in grpo_sig_params
+                    ):
+                        lm_head_mod = getattr(model_holder["model"], "lm_head", None)
+                        if lm_head_mod is None and hasattr(model_holder["model"], "get_output_embeddings"):
+                            lm_head_mod = model_holder["model"].get_output_embeddings()
+                        if lm_head_mod is not None and hasattr(lm_head_mod, "to"):
+                            lm_head_mod.to(dtype=torch.float32)
+
+                    grpo_cfg = instantiate_grpo_config(
+                        trl_mod.GRPOConfig,
+                        grpo_kwargs,
+                        requested_loss_type=self.config.grpo_loss_type,
+                    )
+                    trainer_cls = (
+                        build_filtered_cispo_trainer_class(trl_mod.GRPOTrainer)
+                        if self.config.grpo_filter_zero_std_groups
+                        else trl_mod.GRPOTrainer
+                    )
+                    grpo_trainer = trainer_cls(
                         model=model_holder["model"],
                         reward_funcs=active_reward_funcs,
                         args=grpo_cfg,
@@ -4130,11 +4810,30 @@ class HfPeftTrlProxyRunner:
                         max_steps=self.config.rlvr_max_steps,
                     )
 
-                    reward_logs = [
-                        float(entry["reward"])
-                        for entry in getattr(grpo_trainer.state, "log_history", [])
-                        if isinstance(entry, Mapping) and "reward" in entry
-                    ]
+                    log_summary = extract_grpo_log_summary(
+                        getattr(grpo_trainer.state, "log_history", [])
+                    )
+                    rl_mean = log_summary["rl_train_reward_mean"]
+                    rl_collapsed = bool(log_summary["rl_reward_collapsed"])
+                    rl_training_telemetry.update(
+                        {
+                            "grpo_loss_type": self.config.grpo_loss_type,
+                            "effective_epsilon_high": grpo_kwargs.get("epsilon_high"),
+                            "grpo_beta": grpo_kwargs.get("beta"),
+                            "grpo_num_iterations": grpo_kwargs.get("num_iterations", self.config.grpo_num_iterations),
+                            "grpo_filter_zero_std_groups": bool(self.config.grpo_filter_zero_std_groups),
+                            "cispo_clip_ratio_mean": log_summary["cispo_clip_ratio_mean"],
+                            "cispo_clip_ratio_last": log_summary["cispo_clip_ratio_last"],
+                            "frac_reward_zero_std_mean": log_summary["frac_reward_zero_std_mean"],
+                            "frac_reward_zero_std_last": log_summary["frac_reward_zero_std_last"],
+                            "filtered_zero_std_groups": int(
+                                getattr(grpo_trainer, "filtered_zero_std_groups", 0)
+                            ),
+                            "filtered_zero_std_microbatches": int(
+                                getattr(grpo_trainer, "filtered_zero_std_microbatches", 0)
+                            ),
+                        }
+                    )
 
                     # Release colocated TRL vLLM engine VRAM cleanly before eval worker runs.
                     vllm_gen = getattr(grpo_trainer, "vllm_generation", None)
@@ -4161,16 +4860,6 @@ class HfPeftTrlProxyRunner:
                             bf16_eval_base, str(rl_ckpt_dir), is_trainable=False
                         )
                         del bf16_eval_base
-
-                    rl_mean = (sum(reward_logs) / len(reward_logs)) if reward_logs else None
-                    rl_collapsed = False
-                    if len(reward_logs) >= 4:
-                        early = sum(reward_logs[: len(reward_logs) // 2]) / (len(reward_logs) // 2)
-                        late = sum(reward_logs[len(reward_logs) // 2 :]) / (
-                            len(reward_logs) - len(reward_logs) // 2
-                        )
-                        if math.isnan(late) or (early > 0.10 and late <= 0.01):
-                            rl_collapsed = True
 
                     rl_ppl = self.compute_conditional_val_ppl(
                         model_holder["model"], tokenizer, val_pairs_chat
@@ -4219,6 +4908,8 @@ class HfPeftTrlProxyRunner:
                 holdout_tasks=active_tasks,
                 training_texts=all_training_texts,
                 paired_mcnemar=stage_mcnemar,
+                rl_difficulty_filter=rl_difficulty_filter_summary,
+                rl_training_telemetry=rl_training_telemetry,
             )
             write_proxy_ablation_reports(verdict, out_root)
             return verdict
