@@ -15,6 +15,7 @@ from mbcorpus.builders.rl_builder import (
     RlvrTaskRecord,
     _assert_no_bugfix_prompt_leakage,
     _extract_sanitized_public_failure_summary,
+    _sanitize_rl_moon_mod,
     build_bugfix_task_from_failed_candidate,
     build_rlvr_bugfix_prompt_messages,
     build_rlvr_bugfix_tasks_for_candidate,
@@ -22,6 +23,7 @@ from mbcorpus.builders.rl_builder import (
     compose_two_logic_bugs,
     extract_hollowed_package_candidates,
     run_two_sided_bugfix_oracle_probes,
+    run_two_sided_oracle_probes,
 )
 from mbcorpus.export.hf_exporter import coerce_rl_record_for_hf
 from mbcorpus.mbt_bridge import MbtCoreBridge
@@ -542,3 +544,179 @@ def test_mooncakes_deps_scandir_fast_lookup_and_batched_bridge_audit(tmp_path: P
     ops = [r["op"] for r in spy.batch_calls[0]]
     assert ops.count("inspect_mod") == 1
     assert ops.count("inspect_pkg") == 3
+
+
+def test_config_guard_multiline_moon_mod_sanitize_and_probe_alignment(
+    live_bridge: MbtCoreBridge,
+    live_pool: SnippetSandboxPool,
+) -> None:
+    warc_like_mod = (
+        'name = "XinOrigin/codec"\n'
+        'version = "0.8.3"\n'
+        'source = "src"\n'
+        'preferred_target = "wasm-gc"\n'
+        'supported_targets = [ "wasm", "wasm-gc", "js", "native" ]\n'
+        'readme = "README.mbt.md"\n'
+        'repository = "https://github.com/XinOrigin/moon-warc"\n'
+        'license = "Apache-2.0"\n'
+        "keywords = [\n"
+        '  "warc",\n'
+        '  "zip",\n'
+        "]\n"
+        'description = "Pure-MoonBit WARC codec"\n'
+        "import {\n"
+        '  "moonbitlang/x@0.4.41",\n'
+        "}\n"
+    )
+    rep = live_bridge.inspect_mod("moon.mod", warc_like_mod)
+    assert rep["has_dangerous_hooks"] is False
+    assert rep["parse_errors"] == []
+    assert rep["supported_targets"] == "wasm,wasm-gc,js,native"
+
+    # Malformed non-string element in supported_targets must still emit parse_errors
+    bad_mod = 'name = "demo/bad"\nsupported_targets = [ "wasm", 123 ]\n'
+    bad_rep = live_bridge.inspect_mod("moon.mod", bad_mod)
+    assert len(bad_rep["parse_errors"]) > 0
+
+    # `_sanitize_rl_moon_mod` strips non-compilation metadata (including legacy homepage)
+    sanitized = _sanitize_rl_moon_mod(warc_like_mod + 'homepage = "https://example.com"\n')
+    sanitized_rep = live_bridge.inspect_mod("moon.mod", sanitized)
+    assert sanitized_rep["parse_errors"] == []
+    assert 'name = "XinOrigin/codec"' in sanitized
+    assert 'version = "0.8.3"' in sanitized
+    assert 'source = "src"' in sanitized
+    assert 'preferred_target = "wasm-gc"' in sanitized
+    assert '"moonbitlang/x@0.4.41"' in sanitized
+    for stripped_key in (
+        "supported_targets",
+        "keywords",
+        "description",
+        "readme",
+        "homepage",
+        "repository",
+    ):
+        assert stripped_key not in sanitized
+
+    # Stage 5 oracle probes align with RlvrRewardVerifier by rejecting malformed moon.mod upfront
+    impl_probe = run_two_sided_oracle_probes(
+        live_pool,
+        task_id="bad_mod_impl",
+        reference_solution=_RICH_PKG_FILES["score.mbt"],
+        public_tests='test "p" { assert_eq(1, 1) }\n',
+        hidden_tests='test "h" { assert_eq(2, 2) }\n',
+        scaffold_files={"moon.mod": bad_mod, "moon.pkg": ""},
+        bridge=live_bridge,
+    )
+    assert impl_probe.passed is False
+    assert impl_probe.rejection_reason == "invalid_scaffold_moon_mod"
+
+    bf_probe = run_two_sided_bugfix_oracle_probes(
+        live_pool,
+        task_id="bad_mod_bf",
+        reference_solution=_RICH_PKG_FILES["score.mbt"],
+        buggy_code=_RICH_PKG_FILES["score.mbt"].replace("x < limit", "x <= limit"),
+        public_tests='test "p" { assert_eq(1, 1) }\n',
+        hidden_tests='test "h" { assert_eq(2, 2) }\n',
+        scaffold_files={"moon.mod": bad_mod, "moon.pkg": ""},
+        bridge=live_bridge,
+    )
+    assert bf_probe.passed is False
+    assert bf_probe.rejection_reason == "invalid_scaffold_moon_mod"
+
+
+def test_two_bug_composition_triggers_cleanly_at_cap_3(
+    live_bridge: MbtCoreBridge,
+    live_pool: SnippetSandboxPool,
+) -> None:
+    multi_fn_files: dict[str, str] = {
+        "moon.mod": 'name = "demo/cap3"\nversion = "0.1.0"\n',
+        "moon.pkg": "",
+        "calc.mbt": (
+            "///|\n"
+            "/// Compute bounded sum A with threshold.\n"
+            "pub fn score_a(xs : Array[Int], limit : Int, bonus : Bool) -> Int {\n"
+            "  let mut acc = 0\n"
+            "  for x in xs {\n"
+            "    if x < limit {\n"
+            "      acc = acc + x\n"
+            "    }\n"
+            "  }\n"
+            "  if bonus {\n"
+            "    acc + 5\n"
+            "  } else {\n"
+            "    acc\n"
+            "  }\n"
+            "}\n\n"
+            "///|\n"
+            "/// Compute bounded sum B with threshold and flag.\n"
+            "pub fn score_b(xs : Array[Int], limit : Int, bonus : Bool) -> Int {\n"
+            "  let mut acc = 1\n"
+            "  for x in xs {\n"
+            "    if x > limit {\n"
+            "      acc = acc + x\n"
+            "    }\n"
+            "  }\n"
+            "  if bonus {\n"
+            "    acc + 3\n"
+            "  } else {\n"
+            "    acc\n"
+            "  }\n"
+            "}\n\n"
+            "///|\n"
+            "/// Compute bounded sum C with threshold and multiplier.\n"
+            "pub fn score_c(xs : Array[Int], limit : Int, extra : Bool) -> Int {\n"
+            "  let mut acc = 2\n"
+            "  for x in xs {\n"
+            "    if x <= limit {\n"
+            "      acc = acc + x\n"
+            "    }\n"
+            "  }\n"
+            "  if extra {\n"
+            "    acc + 7\n"
+            "  } else {\n"
+            "    acc\n"
+            "  }\n"
+            "}\n"
+        ),
+        "calc_test.mbt": (
+            'test "pub_a" {\n'
+            "  assert_eq(@cap3.score_a([2, 3, 10], 5, true), 10)\n"
+            "  assert_eq(@cap3.score_a([1, 4], 4, false), 1)\n"
+            "}\n\n"
+            'test "hid_a" {\n'
+            "  assert_eq(@cap3.score_a([1, 2, 5], 5, true), 8)\n"
+            "  assert_eq(@cap3.score_a([3, 6], 4, false), 3)\n"
+            "}\n\n"
+            'test "pub_b" {\n'
+            "  assert_eq(@cap3.score_b([2, 6, 8], 5, true), 18)\n"
+            "  assert_eq(@cap3.score_b([1, 5], 5, false), 1)\n"
+            "}\n\n"
+            'test "hid_b" {\n'
+            "  assert_eq(@cap3.score_b([5, 7, 9], 5, true), 20)\n"
+            "  assert_eq(@cap3.score_b([3, 4], 5, false), 1)\n"
+            "}\n\n"
+            'test "pub_c" {\n'
+            "  assert_eq(@cap3.score_c([2, 5, 9], 5, true), 16)\n"
+            "  assert_eq(@cap3.score_c([1, 6], 5, false), 3)\n"
+            "}\n\n"
+            'test "hid_c" {\n'
+            "  assert_eq(@cap3.score_c([3, 5, 8], 5, true), 17)\n"
+            "  assert_eq(@cap3.score_c([4, 7], 5, false), 6)\n"
+            "}\n"
+        ),
+    }
+    routing = _make_routing(candidate_id="demo/cap3", cluster_id="cluster_p3_cap3", rl_subsplit="rl_train")
+    muts: dict[str, str] = {}
+    batch = build_rlvr_bugfix_tasks_for_candidate(
+        routing,
+        multi_fn_files,
+        pool=live_pool,
+        bridge=live_bridge,
+        max_bugfix_tasks_per_candidate=3,
+        enable_two_bug_composition=True,
+        out_task_mutations=muts,
+    )
+    assert len(batch.tasks) == 3
+    two_bug_muts = [m for m in muts.values() if m.startswith("composite_2bug:")]
+    assert len(two_bug_muts) >= 1
+
