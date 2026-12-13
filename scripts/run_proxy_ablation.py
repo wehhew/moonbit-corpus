@@ -73,6 +73,18 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--grpo-load-in-4bit", action="store_true", help="Enable BF16 SFT -> 4-bit NF4 QLoRA GRPO -> BF16 eval handoff (incompatible with --use-vllm-grpo)")
     parser.add_argument("--grpo-optim", default=None, help="Optional GRPO optimizer (e.g. paged_adamw_8bit; auto-selected when --grpo-load-in-4bit is enabled)")
     parser.add_argument("--grpo-grad-accum", type=int, default=None, help="Explicit GRPO gradient_accumulation_steps")
+    parser.add_argument("--grpo-loss-type", default="grpo", choices=["grpo", "cispo", "dr_grpo", "dapo", "bnpo"], help="TRL GRPO/CISPO loss objective (Colab production CISPO recommends trl>=1.18.0)")
+    parser.add_argument("--grpo-beta", type=float, default=None, help="KL penalty beta for GRPO/CISPO (0.0 recommended for CISPO/DAPO)")
+    parser.add_argument("--grpo-num-iterations", type=int, default=1, help="Policy optimization epochs per rollout batch (2 recommended for CISPO)")
+    parser.add_argument("--grpo-epsilon", type=float, default=None, help="Lower clipping epsilon for GRPO/CISPO")
+    parser.add_argument("--grpo-epsilon-high", type=float, default=None, help="Upper clipping epsilon (auto-set to 5.0 when --grpo-loss-type=cispo if omitted)")
+    parser.add_argument("--grpo-scale-rewards", default=None, choices=["group", "batch", "none", "true", "false"], help="TRL reward scaling mode")
+    parser.add_argument("--grpo-mask-truncated-completions", action="store_true", help="Mask truncated completions from RLVR policy loss")
+    parser.add_argument("--grpo-cast-lm-head-to-fp32", action="store_true", help="Cast lm_head logits to fp32 during RLVR")
+    parser.add_argument("--grpo-filter-zero-std-groups", action="store_true", help="Enable FilteredCISPOTrainer to mask dead zero-variance groups")
+    parser.add_argument("--rl-pass-rate-manifest", default=None, help="Optional JSON/JSONL difficulty calibration manifest mapping task_id -> pass_rate")
+    parser.add_argument("--rl-min-pass-rate", type=float, default=None, help="Minimum offline pass_rate to retain in rl_train (e.g. 0.125)")
+    parser.add_argument("--rl-max-pass-rate", type=float, default=None, help="Maximum offline pass_rate to retain in rl_train (e.g. 0.875)")
     parser.add_argument("--fim-rate", type=float, default=0.5, help="FIM formatting probability during CPT")
     parser.add_argument(
         "--replay-jsonl",
@@ -186,6 +198,18 @@ def main(argv: Sequence[str] | None = None) -> int:
             grpo_load_in_4bit=bool(args.grpo_load_in_4bit),
             grpo_optim=args.grpo_optim,
             grpo_grad_accum=args.grpo_grad_accum,
+            grpo_loss_type=args.grpo_loss_type,
+            grpo_beta=args.grpo_beta,
+            grpo_num_iterations=args.grpo_num_iterations,
+            grpo_epsilon=args.grpo_epsilon,
+            grpo_epsilon_high=args.grpo_epsilon_high,
+            grpo_scale_rewards=args.grpo_scale_rewards,
+            grpo_mask_truncated_completions=bool(args.grpo_mask_truncated_completions),
+            grpo_cast_lm_head_to_fp32=bool(args.grpo_cast_lm_head_to_fp32),
+            grpo_filter_zero_std_groups=bool(args.grpo_filter_zero_std_groups),
+            rl_pass_rate_manifest=Path(args.rl_pass_rate_manifest) if args.rl_pass_rate_manifest else None,
+            rl_min_pass_rate=args.rl_min_pass_rate,
+            rl_max_pass_rate=args.rl_max_pass_rate,
             gradient_checkpointing=bool(args.gradient_checkpointing),
             max_eval_tasks=args.max_eval_tasks,
             eval_batch_size=args.eval_batch_size,
