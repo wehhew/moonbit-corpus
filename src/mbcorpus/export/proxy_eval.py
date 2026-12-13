@@ -753,6 +753,7 @@ class ProxyAblationVerdict:
     paired_mcnemar: dict[str, dict[str, Any]] = field(default_factory=dict)
     rl_difficulty_filter: dict[str, Any] = field(default_factory=dict)
     rl_training_telemetry: dict[str, Any] = field(default_factory=dict)
+    cpt_annealing_telemetry: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -783,6 +784,8 @@ class ProxyAblationVerdict:
             out["rl_difficulty_filter"] = dict(self.rl_difficulty_filter)
         if self.rl_training_telemetry:
             out["rl_training_telemetry"] = dict(self.rl_training_telemetry)
+        if self.cpt_annealing_telemetry:
+            out["cpt_annealing_telemetry"] = dict(self.cpt_annealing_telemetry)
         return out
 
 
@@ -961,6 +964,7 @@ def evaluate_ablation_progression(
     paired_mcnemar: Mapping[str, Mapping[str, Any]] | None = None,
     rl_difficulty_filter: Mapping[str, Any] | None = None,
     rl_training_telemetry: Mapping[str, Any] | None = None,
+    cpt_annealing_telemetry: Mapping[str, Any] | None = None,
 ) -> ProxyAblationVerdict:
     """Verify `QUALITY_ASSURANCE.md` Layer 5 acceptance criteria and contamination anomalies."""
     if len(stages) < 2:
@@ -1116,6 +1120,7 @@ def evaluate_ablation_progression(
         paired_mcnemar={k: dict(v) for k, v in (paired_mcnemar or {}).items()},
         rl_difficulty_filter=dict(rl_difficulty_filter or {}),
         rl_training_telemetry=dict(rl_training_telemetry or {}),
+        cpt_annealing_telemetry=dict(cpt_annealing_telemetry or {}),
     )
 
 
@@ -1400,6 +1405,7 @@ VALID_GRPO_LOSS_TYPES: frozenset[str] = frozenset(
 VALID_GRPO_SCALE_REWARDS: frozenset[str] = frozenset(
     {"group", "batch", "none", "true", "false"}
 )
+VALID_CPT_ANNEAL_SCHEDULERS: frozenset[str] = frozenset({"linear", "cosine"})
 CISPO_DEFAULT_EPSILON_HIGH: float = 5.0
 
 
@@ -1413,6 +1419,13 @@ class ProxyTrainingConfig:
     lora_dropout: float = 0.05
     lora_target_modules: tuple[str, ...] | None = None
     cpt_max_steps: int = 200
+    cpt_anneal_steps: int = 0
+    cpt_anneal_learning_rate: float | None = None
+    cpt_anneal_scheduler: str = "linear"
+    cpt_anneal_tier: str = "tier1_verified"
+    cpt_anneal_include_docs: bool = False
+    cpt_anneal_replay_ratio: float | None = None
+    cpt_anneal_fim_rate: float | None = None
     sft_max_steps: int = 200
     rlvr_max_steps: int = 60
     learning_rate: float = 2e-4
@@ -1578,6 +1591,88 @@ class ProxyTrainingConfig:
             raise ValueError(
                 f"save_total_limit must be >= 1, got {self.save_total_limit!r}"
             )
+        if int(self.cpt_anneal_steps) < 0:
+            raise ValueError(
+                f"cpt_anneal_steps must be >= 0, got {self.cpt_anneal_steps!r}"
+            )
+        if self.cpt_anneal_learning_rate is not None and float(self.cpt_anneal_learning_rate) <= 0.0:
+            raise ValueError(
+                f"cpt_anneal_learning_rate must be > 0.0 when set, got {self.cpt_anneal_learning_rate!r}"
+            )
+        sched_norm = str(self.cpt_anneal_scheduler or "linear").strip().lower()
+        if sched_norm not in VALID_CPT_ANNEAL_SCHEDULERS:
+            raise ValueError(
+                f"Invalid cpt_anneal_scheduler={self.cpt_anneal_scheduler!r}; "
+                f"expected one of {sorted(VALID_CPT_ANNEAL_SCHEDULERS)!r}"
+            )
+        if sched_norm != self.cpt_anneal_scheduler:
+            object.__setattr__(self, "cpt_anneal_scheduler", sched_norm)
+        tier_norm = str(self.cpt_anneal_tier or "").strip()
+        if int(self.cpt_anneal_steps) > 0 and not tier_norm:
+            raise ValueError("cpt_anneal_tier must be non-empty when cpt_anneal_steps > 0")
+        if tier_norm != self.cpt_anneal_tier:
+            object.__setattr__(self, "cpt_anneal_tier", tier_norm)
+        if self.cpt_anneal_replay_ratio is not None and not (
+            0.0 <= float(self.cpt_anneal_replay_ratio) < 1.0
+        ):
+            raise ValueError(
+                f"cpt_anneal_replay_ratio must be in [0.0, 1.0), got {self.cpt_anneal_replay_ratio!r}"
+            )
+        if self.cpt_anneal_fim_rate is not None and not (
+            0.0 <= float(self.cpt_anneal_fim_rate) <= 1.0
+        ):
+            raise ValueError(
+                f"cpt_anneal_fim_rate must be in [0.0, 1.0], got {self.cpt_anneal_fim_rate!r}"
+            )
+
+
+def select_cpt_annealing_rows(
+    cpt_rows: Sequence[Mapping[str, Any]],
+    *,
+    target_tier: str = "tier1_verified",
+    cpt_docs_rows: Sequence[Mapping[str, Any]] = (),
+    include_docs: bool = False,
+) -> list[dict[str, Any]]:
+    """Select high-quality CPT Stage 2B annealing rows (`quality_tier == target_tier` + optional docs).
+
+    Fails closed (`ValueError`) if 0 rows match so annealing never silently runs on an empty set.
+    """
+    tier_clean = str(target_tier or "").strip()
+    selected: list[dict[str, Any]] = [
+        dict(r)
+        for r in cpt_rows
+        if str(r.get("quality_tier") or "").strip() == tier_clean and str(r.get("text") or "").strip()
+    ]
+    if include_docs:
+        for r in cpt_docs_rows:
+            if str(r.get("text") or "").strip():
+                selected.append(dict(r))
+    if not selected:
+        raise ValueError(
+            f"CPT annealing filter selected 0 rows for quality_tier={tier_clean!r} "
+            f"(include_docs={include_docs}, total_cpt_rows={len(cpt_rows)}, "
+            f"total_cpt_docs_rows={len(cpt_docs_rows)})."
+        )
+    return selected
+
+
+def estimate_cpt_anneal_epochs(
+    num_chunks: int,
+    *,
+    anneal_steps: int,
+    per_device_train_batch_size: int,
+    gradient_accumulation_steps: int,
+) -> float:
+    """Estimate annealing epochs over packed chunks to guard against small-subset overfitting."""
+    samples_per_step = max(1, int(per_device_train_batch_size) * int(gradient_accumulation_steps))
+    return (max(0, int(anneal_steps)) * samples_per_step) / float(max(1, int(num_chunks)))
+
+
+def resolve_cpt_main_scheduler(config: ProxyTrainingConfig) -> str:
+    """Use `constant_with_warmup` for Stage 2A WSD plateau when annealing is enabled and user kept default `cosine`."""
+    if int(config.cpt_anneal_steps) > 0 and config.lr_scheduler_type == "cosine":
+        return "constant_with_warmup"
+    return config.lr_scheduler_type
 
 
 def load_rl_pass_rate_manifest(manifest_path: Path) -> dict[str, float]:
@@ -2147,6 +2242,7 @@ class LoadedStagingSplits:
     sft_rows: list[dict[str, Any]]
     rl_train_rows: list[dict[str, Any]]
     rl_val_rows: list[dict[str, Any]]
+    cpt_docs_rows: tuple[dict[str, Any], ...] = ()
 
 
 def _collect_parquet_files(base_dir: Path, config_name: str) -> list[Path]:
@@ -2240,6 +2336,7 @@ def load_staging_corpus_splits(staging_dir: Path) -> LoadedStagingSplits:
         sft_rows=sft_rows,
         rl_train_rows=rl_train_rows,
         rl_val_rows=rl_val_rows,
+        cpt_docs_rows=tuple(cpt_docs_rows),
     )
 
 
@@ -3520,9 +3617,11 @@ class HfPeftTrlProxyRunner:
         sft_examples: Sequence[Mapping[str, Any]],
         rl_train_rows: Sequence[Mapping[str, Any]],
         rl_val_rows: Sequence[Mapping[str, Any]] = (),
+        cpt_docs_rows: Sequence[Mapping[str, Any]] = (),
     ) -> list[str]:
-        """Collect all texts across CPT, ALL SFT `user + assistant` turns, and ALL RL (`rl_train` + `rl_val`) fields."""
+        """Collect all texts across CPT (+ optional CPT docs), ALL SFT `user + assistant` turns, and ALL RL fields."""
         texts: list[str] = [str(r["text"]) for r in cpt_rows if r.get("text")]
+        texts.extend(str(r["text"]) for r in cpt_docs_rows if r.get("text"))
         for ex in sft_examples:
             for msg in ex.get("messages") or ():
                 if isinstance(msg, Mapping) and msg.get("role") in ("user", "assistant") and msg.get("content"):
@@ -3564,6 +3663,73 @@ class HfPeftTrlProxyRunner:
         for r in rl_val_rows:
             _append_rl_row(r)
         return texts
+
+    def _build_cpt_tokenized_dataset(
+        self,
+        rows: Sequence[Mapping[str, Any]],
+        *,
+        tokenizer: Any,
+        datasets_mod: Any,
+        fim_rate: float,
+        fim_prefix_tok: str,
+        fim_suffix_tok: str,
+        fim_middle_tok: str,
+        replay_texts: Sequence[str],
+        replay_ratio: float,
+        seed: int,
+    ) -> tuple[Any, int]:
+        """Build windowed FIM + replay-mixed + token-packed CPT dataset; returns `(dataset, chunk_count)`."""
+        rng = random.Random(seed)
+        max_win_bytes = max(2048, int(self.config.max_seq_length) * 3)
+        formatted_docs: list[str] = []
+        for row in rows:
+            raw_text = str(row["text"])
+            raw_spans = _to_list(row["fim_spans"] if row.get("fim_spans") is not None else [])
+            if self.config.pack_cpt_sequences:
+                doc_windows = slice_cpt_document_windows(
+                    raw_text, raw_spans, max_window_bytes=max_win_bytes
+                )
+            else:
+                doc_windows = [(raw_text, raw_spans)]
+            for win_text, win_spans in doc_windows:
+                formatted_docs.append(
+                    format_cpt_fim_example(
+                        win_text,
+                        win_spans,
+                        fim_rate=fim_rate,
+                        prefix_token=fim_prefix_tok,
+                        suffix_token=fim_suffix_tok,
+                        middle_token=fim_middle_tok,
+                        rng=rng,
+                    )
+                )
+        mixed_texts = mix_cpt_with_replay(
+            formatted_docs,
+            replay_texts,
+            replay_ratio=replay_ratio,
+            seed=seed,
+        )
+        if self.config.pack_cpt_sequences:
+            packed_chunks = pack_cpt_token_chunks(
+                mixed_texts,
+                tokenizer,
+                max_seq_length=self.config.max_seq_length,
+            )
+            return datasets_mod.Dataset.from_list(packed_chunks), len(packed_chunks)
+
+        def _tok_cpt(batch: Mapping[str, Sequence[str]]) -> dict[str, Any]:
+            enc = tokenizer(
+                list(batch["text"]),
+                truncation=True,
+                max_length=self.config.max_seq_length,
+            )
+            enc["labels"] = [list(ids) for ids in enc["input_ids"]]
+            return dict(enc)
+
+        ds = datasets_mod.Dataset.from_dict({"text": mixed_texts}).map(
+            _tok_cpt, batched=True, remove_columns=["text"]
+        )
+        return ds, len(mixed_texts)
 
     @staticmethod
     def _resolve_cuda_amp_and_dtype(
@@ -4091,6 +4257,7 @@ class HfPeftTrlProxyRunner:
             stage_metrics: list[StageProxyMetrics] = []
             rl_difficulty_filter_summary: dict[str, Any] = {}
             rl_training_telemetry: dict[str, Any] = {}
+            cpt_annealing_telemetry: dict[str, Any] = {}
 
             # Stage 1: Baseline (supports resuming from `--baseline-only` cache)
             cached_base = self._load_cached_stage_metrics(
@@ -4150,119 +4317,280 @@ class HfPeftTrlProxyRunner:
                             _reload_clean_base(), str(cpt_ckpt_dir), is_trainable=False
                         )
                     else:
-                        rng = random.Random(self.config.seed)
-                        max_win_bytes = max(2048, int(self.config.max_seq_length) * 3)
-                        formatted_cpt_docs: list[str] = []
-                        for row in splits.cpt_rows:
-                            raw_text = str(row["text"])
-                            raw_spans = _to_list(row["fim_spans"] if row.get("fim_spans") is not None else [])
-                            if self.config.pack_cpt_sequences:
-                                doc_windows = slice_cpt_document_windows(
-                                    raw_text, raw_spans, max_window_bytes=max_win_bytes
+                        use_wsd_anneal = int(self.config.cpt_anneal_steps) > 0
+                        cpt_save_every = self._resolve_stage_save_steps(self.config.cpt_save_steps)
+
+                        def _make_cpt_training_args(
+                            out_dir_path: Path,
+                            *,
+                            max_steps: int,
+                            lr: float,
+                            scheduler: str,
+                            warmup_steps: int,
+                            seed_val: int,
+                        ) -> Any:
+                            kw: dict[str, Any] = {
+                                "output_dir": str(out_dir_path),
+                                "max_steps": max_steps,
+                                "per_device_train_batch_size": self.config.per_device_train_batch_size,
+                                "gradient_accumulation_steps": self.config.gradient_accumulation_steps,
+                                "learning_rate": lr,
+                                "lr_scheduler_type": scheduler,
+                                "warmup_steps": warmup_steps,
+                                "bf16": use_bf16,
+                                "fp16": use_fp16,
+                                "gradient_checkpointing": self.config.gradient_checkpointing,
+                                "logging_steps": 10,
+                                "save_strategy": "steps" if cpt_save_every > 0 else "no",
+                                "report_to": [],
+                                "seed": seed_val,
+                            }
+                            if cpt_save_every > 0:
+                                kw["save_steps"] = cpt_save_every
+                                kw["save_total_limit"] = int(self.config.save_total_limit)
+                            if (
+                                self.config.gradient_checkpointing
+                                and "gradient_checkpointing_kwargs" in ta_sig_params
+                            ):
+                                kw["gradient_checkpointing_kwargs"] = {"use_reentrant": False}
+                            if has_liger and "use_liger_kernel" in ta_sig_params:
+                                kw["use_liger_kernel"] = True
+                            return transformers.TrainingArguments(**kw)
+
+                        if not use_wsd_anneal:
+                            cpt_ds, _ = self._build_cpt_tokenized_dataset(
+                                splits.cpt_rows,
+                                tokenizer=tokenizer,
+                                datasets_mod=datasets_mod,
+                                fim_rate=effective_fim_rate,
+                                fim_prefix_tok=fim_prefix_tok,
+                                fim_suffix_tok=fim_suffix_tok,
+                                fim_middle_tok=fim_middle_tok,
+                                replay_texts=replay_texts,
+                                replay_ratio=self.config.replay_ratio,
+                                seed=self.config.seed,
+                            )
+                            base_for_cpt = _ensure_base_loaded()
+                            lora_cfg = peft.LoraConfig(
+                                r=self.config.lora_r,
+                                lora_alpha=self.config.lora_alpha,
+                                lora_dropout=self.config.lora_dropout,
+                                bias="none",
+                                task_type="CAUSAL_LM",
+                                target_modules=self._resolve_lora_target_modules(base_for_cpt),
+                            )
+                            model_holder["model"] = _prepare_trainable_peft(
+                                peft.get_peft_model(base_for_cpt, lora_cfg)
+                            )
+                            del base_for_cpt
+
+                            cpt_args = _make_cpt_training_args(
+                                cpt_ckpt_dir,
+                                max_steps=self.config.cpt_max_steps,
+                                lr=self.config.learning_rate,
+                                scheduler=self.config.lr_scheduler_type,
+                                warmup_steps=self._compute_warmup_steps(self.config.cpt_max_steps),
+                                seed_val=self.config.seed,
+                            )
+                            cpt_trainer = transformers.Trainer(
+                                model=model_holder["model"],
+                                args=cpt_args,
+                                train_dataset=cpt_ds,
+                                data_collator=cpt_collator,
+                            )
+                            last_cpt_ckpt = self._find_last_checkpoint(cpt_ckpt_dir, transformers)
+                            self._call_trainer_train(cpt_trainer, last_cpt_ckpt)
+                            model_holder["model"].save_pretrained(str(cpt_ckpt_dir))
+                            self._write_stage_completed(
+                                cpt_ckpt_dir,
+                                stage="plus_cpt",
+                                base_model=self.config.base_model,
+                                max_steps=self.config.cpt_max_steps,
+                            )
+                            self._detach_trainer_refs(cpt_trainer)
+                            del cpt_trainer, cpt_ds
+                            gc.collect()
+                            if torch.cuda.is_available():
+                                torch.cuda.empty_cache()
+                        else:
+                            # Two-stage WSD CPT: Stage 2A (`plus_cpt_main` plateau) -> Stage 2B (`plus_cpt` decay)
+                            cpt_main_ckpt_dir = ckpt_root / "plus_cpt_main"
+                            cpt_main_completed = self._is_stage_completed(cpt_main_ckpt_dir)
+
+                            if self.config.resume and cpt_main_completed:
+                                print(
+                                    f"[proxy_eval] Resuming completed Stage 2A CPT plateau at {cpt_main_ckpt_dir}; "
+                                    "proceeding directly to Stage 2B WSD annealing.",
+                                    file=sys.stderr,
                                 )
-                            else:
-                                doc_windows = [(raw_text, raw_spans)]
-                            for win_text, win_spans in doc_windows:
-                                formatted_cpt_docs.append(
-                                    format_cpt_fim_example(
-                                        win_text,
-                                        win_spans,
-                                        fim_rate=effective_fim_rate,
-                                        prefix_token=fim_prefix_tok,
-                                        suffix_token=fim_suffix_tok,
-                                        middle_token=fim_middle_tok,
-                                        rng=rng,
+                                model_holder["model"] = _prepare_trainable_peft(
+                                    peft.PeftModel.from_pretrained(
+                                        _reload_clean_base(),
+                                        str(cpt_main_ckpt_dir),
+                                        is_trainable=True,
                                     )
                                 )
-                        mixed_cpt_texts = mix_cpt_with_replay(
-                            formatted_cpt_docs,
-                            replay_texts,
-                            replay_ratio=self.config.replay_ratio,
-                            seed=self.config.seed,
-                        )
-
-                        base_for_cpt = _ensure_base_loaded()
-                        lora_cfg = peft.LoraConfig(
-                            r=self.config.lora_r,
-                            lora_alpha=self.config.lora_alpha,
-                            lora_dropout=self.config.lora_dropout,
-                            bias="none",
-                            task_type="CAUSAL_LM",
-                            target_modules=self._resolve_lora_target_modules(base_for_cpt),
-                        )
-                        model_holder["model"] = _prepare_trainable_peft(
-                            peft.get_peft_model(base_for_cpt, lora_cfg)
-                        )
-                        del base_for_cpt
-
-                        if self.config.pack_cpt_sequences:
-                            packed_chunks = pack_cpt_token_chunks(
-                                mixed_cpt_texts,
-                                tokenizer,
-                                max_seq_length=self.config.max_seq_length,
-                            )
-                            cpt_ds = datasets_mod.Dataset.from_list(packed_chunks)
-                        else:
-                            def _tok_cpt(batch: Mapping[str, Sequence[str]]) -> dict[str, Any]:
-                                enc = tokenizer(
-                                    list(batch["text"]),
-                                    truncation=True,
-                                    max_length=self.config.max_seq_length,
+                            else:
+                                cpt_main_ds, _ = self._build_cpt_tokenized_dataset(
+                                    splits.cpt_rows,
+                                    tokenizer=tokenizer,
+                                    datasets_mod=datasets_mod,
+                                    fim_rate=effective_fim_rate,
+                                    fim_prefix_tok=fim_prefix_tok,
+                                    fim_suffix_tok=fim_suffix_tok,
+                                    fim_middle_tok=fim_middle_tok,
+                                    replay_texts=replay_texts,
+                                    replay_ratio=self.config.replay_ratio,
+                                    seed=self.config.seed,
                                 )
-                                enc["labels"] = [list(ids) for ids in enc["input_ids"]]
-                                return dict(enc)
+                                base_for_cpt = _ensure_base_loaded()
+                                lora_cfg = peft.LoraConfig(
+                                    r=self.config.lora_r,
+                                    lora_alpha=self.config.lora_alpha,
+                                    lora_dropout=self.config.lora_dropout,
+                                    bias="none",
+                                    task_type="CAUSAL_LM",
+                                    target_modules=self._resolve_lora_target_modules(base_for_cpt),
+                                )
+                                model_holder["model"] = _prepare_trainable_peft(
+                                    peft.get_peft_model(base_for_cpt, lora_cfg)
+                                )
+                                del base_for_cpt
 
-                            cpt_ds = datasets_mod.Dataset.from_dict({"text": mixed_cpt_texts}).map(
-                                _tok_cpt, batched=True, remove_columns=["text"]
+                                main_scheduler = resolve_cpt_main_scheduler(self.config)
+                                cpt_main_args = _make_cpt_training_args(
+                                    cpt_main_ckpt_dir,
+                                    max_steps=self.config.cpt_max_steps,
+                                    lr=self.config.learning_rate,
+                                    scheduler=main_scheduler,
+                                    warmup_steps=self._compute_warmup_steps(self.config.cpt_max_steps),
+                                    seed_val=self.config.seed,
+                                )
+                                cpt_main_trainer = transformers.Trainer(
+                                    model=model_holder["model"],
+                                    args=cpt_main_args,
+                                    train_dataset=cpt_main_ds,
+                                    data_collator=cpt_collator,
+                                )
+                                last_main_ckpt = self._find_last_checkpoint(
+                                    cpt_main_ckpt_dir, transformers
+                                )
+                                self._call_trainer_train(cpt_main_trainer, last_main_ckpt)
+                                model_holder["model"].save_pretrained(str(cpt_main_ckpt_dir))
+                                self._write_stage_completed(
+                                    cpt_main_ckpt_dir,
+                                    stage="plus_cpt_main",
+                                    base_model=self.config.base_model,
+                                    max_steps=self.config.cpt_max_steps,
+                                )
+                                self._detach_trainer_refs(cpt_main_trainer)
+                                del cpt_main_trainer, cpt_main_ds
+                                gc.collect()
+                                if torch.cuda.is_available():
+                                    torch.cuda.empty_cache()
+
+                            # Stage 2B: High-quality WSD annealing on the SAME trainable LoRA adapter
+                            anneal_rows = select_cpt_annealing_rows(
+                                splits.cpt_rows,
+                                target_tier=self.config.cpt_anneal_tier,
+                                cpt_docs_rows=splits.cpt_docs_rows,
+                                include_docs=self.config.cpt_anneal_include_docs,
                             )
+                            eff_anneal_fim = (
+                                float(self.config.cpt_anneal_fim_rate)
+                                if self.config.cpt_anneal_fim_rate is not None
+                                else effective_fim_rate
+                            )
+                            eff_anneal_replay = (
+                                float(self.config.cpt_anneal_replay_ratio)
+                                if self.config.cpt_anneal_replay_ratio is not None
+                                else self.config.replay_ratio
+                            )
+                            eff_anneal_lr = (
+                                float(self.config.cpt_anneal_learning_rate)
+                                if self.config.cpt_anneal_learning_rate is not None
+                                else float(self.config.learning_rate)
+                            )
+                            anneal_ds, anneal_chunks = self._build_cpt_tokenized_dataset(
+                                anneal_rows,
+                                tokenizer=tokenizer,
+                                datasets_mod=datasets_mod,
+                                fim_rate=eff_anneal_fim,
+                                fim_prefix_tok=fim_prefix_tok,
+                                fim_suffix_tok=fim_suffix_tok,
+                                fim_middle_tok=fim_middle_tok,
+                                replay_texts=replay_texts,
+                                replay_ratio=eff_anneal_replay,
+                                seed=self.config.seed + 1009,
+                            )
+                            est_anneal_epochs = estimate_cpt_anneal_epochs(
+                                anneal_chunks,
+                                anneal_steps=self.config.cpt_anneal_steps,
+                                per_device_train_batch_size=self.config.per_device_train_batch_size,
+                                gradient_accumulation_steps=self.config.gradient_accumulation_steps,
+                            )
+                            print(
+                                f"[P5 CPT WSD Anneal] tier={self.config.cpt_anneal_tier!r} "
+                                f"include_docs={self.config.cpt_anneal_include_docs} "
+                                f"rows={len(anneal_rows)} chunks={anneal_chunks} "
+                                f"steps={self.config.cpt_anneal_steps} lr={eff_anneal_lr} "
+                                f"scheduler={self.config.cpt_anneal_scheduler} "
+                                f"estimated_anneal_epochs={est_anneal_epochs:.2f}",
+                                flush=True,
+                            )
+                            if est_anneal_epochs > 2.5:
+                                print(
+                                    f"[P5 CPT WSD Anneal WARNING] estimated_anneal_epochs="
+                                    f"{est_anneal_epochs:.2f} > 2.5 on tier={self.config.cpt_anneal_tier!r}; "
+                                    "risk of overfitting small annealing subset!",
+                                    file=sys.stderr,
+                                    flush=True,
+                                )
 
-                        cpt_save_every = self._resolve_stage_save_steps(self.config.cpt_save_steps)
-                        cpt_args_kwargs: dict[str, Any] = {
-                            "output_dir": str(cpt_ckpt_dir),
-                            "max_steps": self.config.cpt_max_steps,
-                            "per_device_train_batch_size": self.config.per_device_train_batch_size,
-                            "gradient_accumulation_steps": self.config.gradient_accumulation_steps,
-                            "learning_rate": self.config.learning_rate,
-                            "lr_scheduler_type": self.config.lr_scheduler_type,
-                            "warmup_steps": self._compute_warmup_steps(self.config.cpt_max_steps),
-                            "bf16": use_bf16,
-                            "fp16": use_fp16,
-                            "gradient_checkpointing": self.config.gradient_checkpointing,
-                            "logging_steps": 10,
-                            "save_strategy": "steps" if cpt_save_every > 0 else "no",
-                            "report_to": [],
-                            "seed": self.config.seed,
-                        }
-                        if cpt_save_every > 0:
-                            cpt_args_kwargs["save_steps"] = cpt_save_every
-                            cpt_args_kwargs["save_total_limit"] = int(self.config.save_total_limit)
-                        if self.config.gradient_checkpointing and "gradient_checkpointing_kwargs" in ta_sig_params:
-                            cpt_args_kwargs["gradient_checkpointing_kwargs"] = {"use_reentrant": False}
-                        if has_liger and "use_liger_kernel" in ta_sig_params:
-                            cpt_args_kwargs["use_liger_kernel"] = True
-                        cpt_args = transformers.TrainingArguments(**cpt_args_kwargs)
-                        cpt_trainer = transformers.Trainer(
-                            model=model_holder["model"],
-                            args=cpt_args,
-                            train_dataset=cpt_ds,
-                            data_collator=cpt_collator,
-                        )
-                        last_cpt_ckpt = self._find_last_checkpoint(cpt_ckpt_dir, transformers)
-                        self._call_trainer_train(cpt_trainer, last_cpt_ckpt)
-                        model_holder["model"].save_pretrained(str(cpt_ckpt_dir))
-                        self._write_stage_completed(
-                            cpt_ckpt_dir,
-                            stage="plus_cpt",
-                            base_model=self.config.base_model,
-                            max_steps=self.config.cpt_max_steps,
-                        )
-                        self._detach_trainer_refs(cpt_trainer)
-                        del cpt_trainer, cpt_ds, mixed_cpt_texts, formatted_cpt_docs
-                        if "packed_chunks" in locals():
-                            del packed_chunks
-                        gc.collect()
-                        if torch.cuda.is_available():
-                            torch.cuda.empty_cache()
+                            cpt_anneal_args = _make_cpt_training_args(
+                                cpt_ckpt_dir,
+                                max_steps=self.config.cpt_anneal_steps,
+                                lr=eff_anneal_lr,
+                                scheduler=self.config.cpt_anneal_scheduler,
+                                warmup_steps=0,
+                                seed_val=self.config.seed + 1009,
+                            )
+                            cpt_anneal_trainer = transformers.Trainer(
+                                model=model_holder["model"],
+                                args=cpt_anneal_args,
+                                train_dataset=anneal_ds,
+                                data_collator=cpt_collator,
+                            )
+                            last_anneal_ckpt = self._find_last_checkpoint(
+                                cpt_ckpt_dir, transformers
+                            )
+                            self._call_trainer_train(cpt_anneal_trainer, last_anneal_ckpt)
+                            model_holder["model"].save_pretrained(str(cpt_ckpt_dir))
+                            self._write_stage_completed(
+                                cpt_ckpt_dir,
+                                stage="plus_cpt",
+                                base_model=self.config.base_model,
+                                max_steps=self.config.cpt_anneal_steps,
+                            )
+                            cpt_annealing_telemetry.update(
+                                {
+                                    "cpt_anneal_steps": int(self.config.cpt_anneal_steps),
+                                    "cpt_anneal_tier": self.config.cpt_anneal_tier,
+                                    "cpt_anneal_include_docs": bool(
+                                        self.config.cpt_anneal_include_docs
+                                    ),
+                                    "cpt_anneal_source_rows": len(anneal_rows),
+                                    "cpt_anneal_packed_chunks": anneal_chunks,
+                                    "cpt_anneal_learning_rate": eff_anneal_lr,
+                                    "cpt_anneal_scheduler": self.config.cpt_anneal_scheduler,
+                                    "estimated_anneal_epochs": round(est_anneal_epochs, 4),
+                                }
+                            )
+                            self._detach_trainer_refs(cpt_anneal_trainer)
+                            del cpt_anneal_trainer, anneal_ds, anneal_rows
+                            gc.collect()
+                            if torch.cuda.is_available():
+                                torch.cuda.empty_cache()
 
                     cpt_ppl = self.compute_conditional_val_ppl(
                         model_holder["model"], tokenizer, val_pairs_base
@@ -4893,11 +5221,17 @@ class HfPeftTrlProxyRunner:
 
             all_training_texts: list[str] = []
             if not self.config.skip_post_train_decontam:
+                include_cpt_docs_decontam = (
+                    not self.config.skip_cpt
+                    and int(self.config.cpt_anneal_steps) > 0
+                    and bool(self.config.cpt_anneal_include_docs)
+                )
                 all_training_texts = self._collect_post_train_decontam_texts(
                     splits.cpt_rows,
                     sft_examples,
                     splits.rl_train_rows,
                     splits.rl_val_rows,
+                    cpt_docs_rows=splits.cpt_docs_rows if include_cpt_docs_decontam else (),
                 )
 
             stage_mcnemar = compute_stage_paired_mcnemar_from_dir(
@@ -4910,6 +5244,7 @@ class HfPeftTrlProxyRunner:
                 paired_mcnemar=stage_mcnemar,
                 rl_difficulty_filter=rl_difficulty_filter_summary,
                 rl_training_telemetry=rl_training_telemetry,
+                cpt_annealing_telemetry=cpt_annealing_telemetry,
             )
             write_proxy_ablation_reports(verdict, out_root)
             return verdict

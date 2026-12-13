@@ -169,6 +169,13 @@ def _cmd_proxy_eval(args: argparse.Namespace) -> int:
             lora_r=int(getattr(args, "lora_r", 16)),
             lora_alpha=int(getattr(args, "lora_alpha", 32)),
             cpt_max_steps=args.cpt_max_steps,
+            cpt_anneal_steps=int(getattr(args, "cpt_anneal_steps", 0)),
+            cpt_anneal_learning_rate=getattr(args, "cpt_anneal_learning_rate", None),
+            cpt_anneal_scheduler=str(getattr(args, "cpt_anneal_scheduler", "linear")),
+            cpt_anneal_tier=str(getattr(args, "cpt_anneal_tier", "tier1_verified")),
+            cpt_anneal_include_docs=bool(getattr(args, "cpt_anneal_include_docs", False)),
+            cpt_anneal_replay_ratio=getattr(args, "cpt_anneal_replay_ratio", None),
+            cpt_anneal_fim_rate=getattr(args, "cpt_anneal_fim_rate", None),
             sft_max_steps=args.sft_max_steps,
             rlvr_max_steps=args.rlvr_max_steps,
             learning_rate=float(getattr(args, "learning_rate", 2e-4)),
@@ -703,6 +710,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_prx.add_argument("--sandbox-pool-size", type=int, default=0, help="Parallel MoonBit Wasm sandbox worker count (0 = auto)")
     p_prx.add_argument("--baseline-only", action="store_true", help="Evaluate ONLY the untouched base model on holdouts and rl_val")
     p_prx.add_argument("--cpt-max-steps", type=int, default=200, help="LoRA CPT steps")
+    p_prx.add_argument("--cpt-anneal-steps", type=int, default=0, help="Stage 2B WSD CPT annealing steps on high-quality tier (0 = disabled)")
+    p_prx.add_argument("--cpt-anneal-learning-rate", type=float, default=None, help="Starting LR for Stage 2B CPT annealing (defaults to --learning-rate)")
+    p_prx.add_argument("--cpt-anneal-scheduler", default="linear", choices=["linear", "cosine"], help="LR decay schedule for Stage 2B CPT annealing")
+    p_prx.add_argument("--cpt-anneal-tier", default="tier1_verified", help="quality_tier filter for Stage 2B CPT annealing")
+    p_prx.add_argument("--cpt-anneal-include-docs", action="store_true", help="Include cpt_docs_cc_by_sa official docs in Stage 2B CPT annealing")
+    p_prx.add_argument("--cpt-anneal-replay-ratio", type=float, default=None, help="Optional replay_ratio override for Stage 2B CPT annealing")
+    p_prx.add_argument("--cpt-anneal-fim-rate", type=float, default=None, help="Optional FIM rate override for Stage 2B CPT annealing")
     p_prx.add_argument("--sft-max-steps", type=int, default=200, help="LoRA SFT steps")
     p_prx.add_argument("--rlvr-max-steps", type=int, default=60, help="TRL GRPO steps")
     p_prx.add_argument("--seed", type=int, default=42, help="Random seed")
