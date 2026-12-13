@@ -458,21 +458,34 @@ def _load_json_lenient(raw_text: str) -> Any:
         return None
 
 
+_RL_MOON_MOD_STRIP_META_KEYS: str = (
+    r"exclude|keywords|description|readme|homepage|repository|"
+    r"supported_targets|supported-targets"
+)
+
+
 def _sanitize_rl_moon_mod(
     mod_text: str,
     *,
     allowed_external_deps: frozenset[str] | Iterable[str] | None = None,
 ) -> str:
-    """Sanitize `moon.mod` for MoonBit 1.0 RC1:
-    - Strip obsolete `exclude: [...]` / `exclude = [...]` (single-line or multiline).
-    - Strip obsolete `max_line_width: ...` keys inside `options(...)` that emit RC1 warnings.
+    """Sanitize `moon.mod` for MoonBit 1.0 RC1 RLVR sandboxes:
+    - Strip metadata fields irrelevant to Wasm compilation (`keywords`, `description`,
+      `readme`, `homepage`, `repository`, `supported_targets`/`supported-targets`,
+      `exclude`, `max_line_width`) in either string or single/multi-line array form.
     - Drop empty `options( )` blocks left behind after stripping.
-    - Preserve whitelisted `import { ... }` external registry dependency blocks intact.
+    - Preserve clean `name`, `version`, `source`, `preferred_target`, and whitelisted
+      `import { ... }` external registry dependency blocks intact.
     """
     _ = allowed_external_deps
     cleaned = _normalize_lf(mod_text)
     cleaned = re.sub(
-        r'(?ms)^[ \t]*"?exclude"?[ \t]*[:=][ \t]*\[[^\]]*\][ \t]*,?[ \t]*\n?',
+        rf'(?ms)^[ \t]*"?(?:{_RL_MOON_MOD_STRIP_META_KEYS})"?[ \t]*[:=][ \t]*\[[^\]]*\][ \t]*,?[ \t]*\n?',
+        "",
+        cleaned,
+    )
+    cleaned = re.sub(
+        rf'(?m)^[ \t]*"?(?:{_RL_MOON_MOD_STRIP_META_KEYS})"?[ \t]*[:=][ \t]*"(?:\\.|[^"\\\r\n])*"[ \t]*,?[ \t]*\n?',
         "",
         cleaned,
     )
@@ -482,7 +495,36 @@ def _sanitize_rl_moon_mod(
         cleaned,
     )
     cleaned = re.sub(r"(?ms)^[ \t]*options\([ \t\r\n,]*\)[ \t]*\n?", "", cleaned)
-    return cleaned
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip()
+    return (cleaned + "\n") if cleaned else ""
+
+
+def _validate_scaffold_moon_mod_with_bridge(
+    clean_scaffold: Mapping[str, str],
+    bridge: MbtCoreBridge | None,
+) -> str | None:
+    """Align Stage 5 construction with `RlvrRewardVerifier` by validating scaffold `moon.mod`
+    via `bridge.inspect_mod` (`has_dangerous_hooks == False` and `parse_errors == []`).
+    """
+    if bridge is None or not hasattr(bridge, "inspect_mod"):
+        return None
+    for sc_rel, sc_content in clean_scaffold.items():
+        sc_name = sc_rel.rsplit("/", 1)[-1].lower()
+        if sc_name not in ("moon.mod", "moon.mod.json"):
+            continue
+        rep = bridge.inspect_mod(sc_name, sc_content)
+        if not isinstance(rep, Mapping):
+            return "invalid_scaffold_moon_mod"
+        if (
+            rep.get("has_dangerous_hooks")
+            or rep.get("dangerous_reasons")
+            or rep.get("has_prebuild")
+            or rep.get("quarantine_reasons")
+        ):
+            return "quarantined_scaffold_build_hook"
+        if rep.get("parse_errors"):
+            return "invalid_scaffold_moon_mod"
+    return None
 
 
 def _migrate_moon_mod_json(
@@ -514,10 +556,6 @@ def _migrate_moon_mod_json(
         pref_t = str(obj.get("preferred-target") or obj.get("preferred_target") or "").strip()
         if pref_t:
             lines.append(f'preferred_target = "{pref_t}"')
-
-        supp_t = str(obj.get("supported-targets") or obj.get("supported_targets") or "").strip()
-        if supp_t:
-            lines.append(f'supported_targets = "{supp_t}"')
 
         raw_deps = obj.get("deps")
         if isinstance(raw_deps, Mapping) and raw_deps:
@@ -4459,6 +4497,14 @@ def run_two_sided_bugfix_oracle_probes(
             expected_test_count=expected_test_count or 0,
         )
 
+    mod_err = _validate_scaffold_moon_mod_with_bridge(clean_scaffold, active_bridge)
+    if mod_err is not None:
+        return BugFixProbeReport(
+            passed=False,
+            rejection_reason=mod_err,
+            expected_test_count=expected_test_count or 0,
+        )
+
     if not norm_buggy.strip() or norm_buggy.strip() == norm_ref.strip():
         return BugFixProbeReport(
             passed=False,
@@ -6115,6 +6161,14 @@ def run_two_sided_oracle_probes(
             expected_test_count=expected_test_count or 0,
         )
 
+    mod_err = _validate_scaffold_moon_mod_with_bridge(clean_scaffold, active_bridge)
+    if mod_err is not None:
+        return TwoSidedProbeReport(
+            passed=False,
+            rejection_reason=mod_err,
+            expected_test_count=expected_test_count or 0,
+        )
+
     if expected_test_count is not None and expected_test_count < 2:
         return TwoSidedProbeReport(
             passed=False,
@@ -6743,7 +6797,7 @@ def build_rlvr_bugfix_tasks_for_candidate(
     max_bugfix_per_spec: int = 1,
     max_seeds_per_spec: int = 12,
     enable_two_bug_composition: bool = True,
-    two_bug_share: float = 0.25,
+    two_bug_share: float = 0.34,
     single_fn_mode: bool = True,
     require_semantic_spec: bool = True,
     max_prompt_tokens: int = MAX_RLVR_PROMPT_TOKENS,
@@ -6939,12 +6993,11 @@ def build_rlvr_bugfix_tasks_for_candidate(
         single_candidates.sort(key=lambda m: (category_counts.get(m.mutation_kind, 0), m.mutation_kind))
 
         candidate_queue: list[LogicBugMutation] = []
+        target_two_bug = int((len(admitted) + 1) * two_bug_share + 0.5) if two_bug_share > 0.0 else 0
         want_two_bug = (
             enable_two_bug_composition
             and two_bug_share > 0.0
-            and (
-                (len(admitted) + 1) * two_bug_share >= (two_bug_admitted + 1) - 1e-9
-            )
+            and target_two_bug > two_bug_admitted
         )
         if want_two_bug:
             comp_mut = compose_two_logic_bugs(
