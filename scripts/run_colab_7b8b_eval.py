@@ -255,7 +255,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--merged-cache-dir", default=None, help="Optional fast local disk directory for large BF16 merged checkpoints (cpt_merged, sft_merged)")
     parser.add_argument("--merge-lora-scale", type=float, default=1.0, help="WiSE-FT LoRA delta scaling multiplier applied before merge_and_unload (default: 1.0)")
     parser.add_argument("--disable-liger", action="store_true", help="Force-disable Liger fused kernels (auto-disabled for qwen3_5, qwen3_5_moe, gemma4, and ForConditionalGeneration models)")
-    parser.add_argument("--enable-thinking", action="store_true", help="Enable thinking mode in chat templates / eval / RLVR prompts (default: False)")
+    parser.add_argument("--enable-thinking", action=argparse.BooleanOptionalAction, default=None, help="Explicitly set enable_thinking in chat templates / eval / RLVR (omit by default for backward compatibility)")
     parser.add_argument("--sft-replay-jsonl", default=None, help="Optional ChatML JSONL of general/self-distilled SFT replay examples (preserves <think> blocks)")
     parser.add_argument("--sft-replay-ratio", type=float, default=0.0, help="Target general/self-distilled replay fraction in [0.0, 1.0) during Stage 3 SFT")
     parser.add_argument("--eval-batch-size", type=int, default=16, help="HF fallback eval batch size")
@@ -332,7 +332,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 vllm_gpu_memory_utilization=args.vllm_gpu_memory_utilization,
                 vllm_enforce_eager=bool(args.vllm_enforce_eager),
                 load_in_4bit=bool(args.load_in_4bit),
-                enable_thinking=bool(args.enable_thinking),
+                enable_thinking=args.enable_thinking,
                 disable_liger=bool(args.disable_liger),
                 resume=not bool(args.no_resume),
                 sandbox_pool_size=args.sandbox_pool_size,
@@ -442,7 +442,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             merged_cache_dir=Path(args.merged_cache_dir) if args.merged_cache_dir else None,
             merge_lora_scale=args.merge_lora_scale,
             disable_liger=bool(args.disable_liger),
-            enable_thinking=bool(args.enable_thinking),
+            enable_thinking=args.enable_thinking,
             sft_replay_jsonl=Path(args.sft_replay_jsonl) if args.sft_replay_jsonl else None,
             sft_replay_ratio=args.sft_replay_ratio,
             gradient_checkpointing=True,

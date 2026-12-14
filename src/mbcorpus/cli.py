@@ -239,7 +239,7 @@ def _cmd_proxy_eval(args: argparse.Namespace) -> int:
             ),
             merge_lora_scale=float(getattr(args, "merge_lora_scale", 1.0)),
             disable_liger=bool(getattr(args, "disable_liger", False)),
-            enable_thinking=bool(getattr(args, "enable_thinking", False)),
+            enable_thinking=getattr(args, "enable_thinking", None),
             sft_replay_jsonl=(
                 Path(args.sft_replay_jsonl)
                 if getattr(args, "sft_replay_jsonl", None)
@@ -717,7 +717,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_prx.add_argument("--merged-cache-dir", default=None, help="Optional fast local disk directory for large BF16 merged checkpoints (cpt_merged, sft_merged) so they are kept out of Drive/output_dir")
     p_prx.add_argument("--merge-lora-scale", type=float, default=1.0, help="WiSE-FT LoRA delta scaling multiplier applied before merge_and_unload (e.g. 0.7 / 0.85 / 1.0)")
     p_prx.add_argument("--disable-liger", action="store_true", help="Force-disable Liger fused kernels (auto-disabled for qwen3_5, qwen3_5_moe, gemma4, and ForConditionalGeneration models)")
-    p_prx.add_argument("--enable-thinking", action="store_true", help="Enable thinking mode in chat templates / eval / RLVR prompts (default: False)")
+    p_prx.add_argument("--enable-thinking", action=argparse.BooleanOptionalAction, default=None, help="Explicitly set enable_thinking in chat templates / eval / RLVR (omit by default for backward compatibility)")
     p_prx.add_argument("--cpt-filter-tier", default=None, help="Optional quality_tier filter for Stage 2A main CPT (e.g. tier1_verified)")
     p_prx.add_argument("--sft-replay-jsonl", default=None, help="Optional ChatML JSONL of general/self-distilled SFT replay examples (preserves <think> blocks)")
     p_prx.add_argument("--sft-replay-ratio", type=float, default=0.0, help="Target general/self-distilled replay fraction in [0.0, 1.0) during Stage 3 SFT")

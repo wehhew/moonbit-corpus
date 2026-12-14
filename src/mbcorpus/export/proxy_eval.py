@@ -482,7 +482,7 @@ def _format_rl_prompt_conditioning(
     *,
     tokenizer: Any = None,
     use_chat_template: bool = False,
-    enable_thinking: bool = False,
+    enable_thinking: bool | None = None,
 ) -> str:
     if isinstance(raw_prompt, str):
         clean = _normalize_lf(raw_prompt).strip()
@@ -534,7 +534,7 @@ def prepare_rl_val_perplexity_pairs(
     use_chat_template: bool = False,
     max_prompt_tokens: int | None = None,
     max_prompt_chars: int | None = None,
-    enable_thinking: bool = False,
+    enable_thinking: bool | None = None,
 ) -> list[tuple[str, str]]:
     """Extract `(prompt_text, reference_solution_code)` pairs from isolated `rl_val` rows.
 
@@ -1459,10 +1459,14 @@ def _safe_apply_chat_template(
     *,
     tokenize: bool = False,
     add_generation_prompt: bool = True,
-    enable_thinking: bool = False,
+    enable_thinking: bool | None = None,
 ) -> str:
-    """Safely invoke `tokenizer.apply_chat_template(..., enable_thinking=enable_thinking)` with
-    graceful `TypeError` fallback for older/custom tokenizers that do not accept `enable_thinking`.
+    """Safely invoke `tokenizer.apply_chat_template(...)`.
+
+    - When `enable_thinking is None` (default), omits the `enable_thinking` kwarg completely so
+      existing chat templates (including Qwen3 default behavior) remain 100% backward-compatible.
+    - When `enable_thinking` is explicitly `True` or `False`, passes `enable_thinking=<bool>`
+      with graceful `TypeError` fallback for older/custom tokenizers that reject the kwarg.
     """
     norm_msgs = [
         {
@@ -1471,13 +1475,21 @@ def _safe_apply_chat_template(
         }
         for m in messages
     ]
+    if enable_thinking is None:
+        return str(
+            tokenizer.apply_chat_template(
+                norm_msgs,
+                tokenize=tokenize,
+                add_generation_prompt=add_generation_prompt,
+            )
+        )
     try:
         return str(
             tokenizer.apply_chat_template(
                 norm_msgs,
                 tokenize=tokenize,
                 add_generation_prompt=add_generation_prompt,
-                enable_thinking=enable_thinking,
+                enable_thinking=bool(enable_thinking),
             )
         )
     except TypeError:
@@ -1809,7 +1821,7 @@ class ProxyTrainingConfig:
     merged_cache_dir: Path | None = None
     merge_lora_scale: float = 1.0
     disable_liger: bool = False
-    enable_thinking: bool = False
+    enable_thinking: bool | None = None
     sft_replay_jsonl: Path | None = None
     sft_replay_ratio: float = 0.0
     save_steps: int = 0
@@ -2050,7 +2062,7 @@ def load_sft_replay_examples(replay_path: Path) -> list[dict[str, Any]]:
 
         raw_think = row.get("enable_thinking")
         if raw_think is None:
-            row_enable_thinking = True if has_inline_think else False
+            row_enable_thinking: bool | None = True if has_inline_think else None
         else:
             row_enable_thinking = bool(raw_think)
 
@@ -2076,7 +2088,8 @@ def mix_sft_with_replay(
     """Deterministically interleave general/self-distilled SFT replay examples with MoonBit SFT.
 
     Preserves per-record `enable_thinking` flags and any `<think>...</think>` blocks verbatim.
-    When `replay_ratio <= 0.0` or `sft_replay_examples` is empty, returns MoonBit SFT unchanged.
+    When `replay_ratio <= 0.0`, returns MoonBit SFT unchanged. Fails closed (`ValueError`) if
+    `replay_ratio > 0.0` but 0 valid replay examples were supplied.
     """
     if not (0.0 <= float(replay_ratio) < 1.0):
         raise ValueError(f"replay_ratio must be in [0.0, 1.0), got {replay_ratio!r}")
@@ -2085,8 +2098,13 @@ def mix_sft_with_replay(
     rep_items = [dict(ex) for ex in sft_replay_examples]
     if not mb_items:
         return [], {}
-    if float(replay_ratio) <= 0.0 or not rep_items:
+    if float(replay_ratio) <= 0.0:
         return mb_items, {}
+    if not rep_items:
+        raise ValueError(
+            f"sft_replay_ratio={replay_ratio!r} > 0.0 requires at least 1 valid SFT replay "
+            "example, but 0 were loaded."
+        )
 
     rng = random.Random(seed)
     mb_shuffled = list(mb_items)
@@ -2143,7 +2161,9 @@ def scale_peft_lora_adapters(peft_model: Any, scale: float) -> int:
     """Apply WiSE-FT LoRA delta scaling (`theta_merged = theta_0 + scale * delta_theta`) before merge.
 
     Prefers scaling each PEFT `LoraLayer.scaling` entry in-place (zero precision loss / zero extra
-    allocation); falls back to scaling `lora_B` weights in-place for lightweight/mock adapters.
+    allocation); falls back to scaling `lora_B` weights in-place ONLY when no `scaling` dict is
+    present on any submodule (never swallows partial updates). Fails closed (`RuntimeError`) when
+    `scale != 1.0` and 0 adapter scaling entries or `lora_B` weights were scaled.
     """
     scale_f = float(scale)
     if scale_f <= 0.0:
@@ -2151,22 +2171,21 @@ def scale_peft_lora_adapters(peft_model: Any, scale: float) -> int:
     if math.isclose(scale_f, 1.0, rel_tol=1e-9, abs_tol=1e-9):
         return 0
 
-    scaled_count = 0
+    scaling_targets: list[tuple[dict[Any, Any], Any, float]] = []
     if hasattr(peft_model, "modules") and callable(peft_model.modules):
-        try:
-            for mod in peft_model.modules():
-                sc_map = getattr(mod, "scaling", None)
-                if isinstance(sc_map, dict) and sc_map:
-                    for adapter_name, val in list(sc_map.items()):
-                        if isinstance(val, (int, float)) and not isinstance(val, bool):
-                            sc_map[adapter_name] = float(val) * scale_f
-                            scaled_count += 1
-        except Exception:
-            scaled_count = 0
+        for mod in peft_model.modules():
+            sc_map = getattr(mod, "scaling", None)
+            if isinstance(sc_map, dict) and sc_map:
+                for adapter_name, val in list(sc_map.items()):
+                    if isinstance(val, (int, float)) and not isinstance(val, bool):
+                        scaling_targets.append((sc_map, adapter_name, float(val)))
 
-    if scaled_count > 0:
-        return scaled_count
+    if scaling_targets:
+        for sc_map, adapter_name, orig_val in scaling_targets:
+            sc_map[adapter_name] = orig_val * scale_f
+        return len(scaling_targets)
 
+    scaled_count = 0
     if hasattr(peft_model, "named_parameters") and callable(peft_model.named_parameters):
         for name, param in peft_model.named_parameters():
             if "lora_b" in str(name).lower():
@@ -2179,6 +2198,12 @@ def scale_peft_lora_adapters(peft_model: Any, scale: float) -> int:
                 elif hasattr(param, "data"):
                     param.data = param.data * scale_f
                     scaled_count += 1
+
+    if scaled_count == 0:
+        raise RuntimeError(
+            f"WiSE-FT merge scaling requested (merge_lora_scale={scale_f}) but 0 PEFT LoRA "
+            "scaling entries or lora_B parameters were found to scale; aborting merge fail-closed."
+        )
     return scaled_count
 
 
@@ -3357,7 +3382,7 @@ class HfPeftTrlProxyRunner:
         messages: Sequence[Mapping[str, Any]],
         *,
         add_generation_prompt: bool = True,
-        enable_thinking: bool = False,
+        enable_thinking: bool | None = None,
     ) -> str:
         """Format chat messages using `tokenizer.chat_template` when available, or deterministic fallback."""
         norm_msgs = [
@@ -3386,12 +3411,14 @@ class HfPeftTrlProxyRunner:
         tokenizer: Any,
         prompt_obj: Any,
         *,
-        enable_thinking: bool = False,
+        enable_thinking: bool | None = None,
     ) -> Any:
         """Prepare RLVR prompts for TRL `GRPOTrainer`:
-        - For thinking-capable chat templates (containing `enable_thinking`, e.g. Qwen3/Qwen3.5),
-          pre-render with `enable_thinking` so completions honor the exact thinking toggle.
-        - For standard non-thinking chat templates (e.g. Qwen2.5), keep conversational `list[dict]`.
+        - When `enable_thinking` is explicitly `True` or `False` on a thinking-capable chat template
+          (containing `enable_thinking`, e.g. Qwen3/Qwen3.5), pre-render with `enable_thinking` so
+          completions honor the exact thinking toggle across TRL versions.
+        - Otherwise, when `tokenizer.chat_template` is defined, keep conversational `list[dict]`
+          untouched (100% backward compatible).
         - For base checkpoints without `chat_template` (`Seed-Coder-8B-Base`, `Gemma-4-12B`),
           flatten deterministically to match Stage 3 SFT fallback.
         """
@@ -3400,7 +3427,11 @@ class HfPeftTrlProxyRunner:
             prompt_obj, (str, bytes, bytearray)
         )
         if chat_tpl:
-            if is_msg_seq and "enable_thinking" in str(chat_tpl):
+            if (
+                enable_thinking is not None
+                and is_msg_seq
+                and "enable_thinking" in str(chat_tpl)
+            ):
                 turns = [m for m in prompt_obj if isinstance(m, Mapping)]
                 if turns:
                     return cls._render_chat_messages(
@@ -3428,7 +3459,7 @@ class HfPeftTrlProxyRunner:
         task: HoldoutBenchmarkTask,
         *,
         use_chat_template: bool,
-        enable_thinking: bool = False,
+        enable_thinking: bool | None = None,
     ) -> str:
         if not use_chat_template:
             return task.raw_prompt
@@ -3861,8 +3892,10 @@ class HfPeftTrlProxyRunner:
                 cmd.extend(["--lora-path", str(Path(lora_adapter_dir).resolve())])
             if self.config.vllm_enforce_eager:
                 cmd.append("--enforce-eager")
-            if self.config.enable_thinking:
+            if self.config.enable_thinking is True:
                 cmd.append("--enable-thinking")
+            elif self.config.enable_thinking is False:
+                cmd.append("--no-enable-thinking")
 
             proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
             if proc.returncode != 0 or not out_jsonl.is_file():
@@ -4229,7 +4262,7 @@ class HfPeftTrlProxyRunner:
         messages: Sequence[Mapping[str, str]],
         max_seq_length: int,
         *,
-        enable_thinking: bool = False,
+        enable_thinking: bool | None = None,
     ) -> dict[str, list[int]] | None:
         """Tokenize single- or multi-turn SFT messages while masking prompt tokens with `-100`.
 
@@ -4316,7 +4349,7 @@ class HfPeftTrlProxyRunner:
         sft_examples: Sequence[Mapping[str, Any]],
         max_seq_length: int,
         *,
-        default_enable_thinking: bool = False,
+        default_enable_thinking: bool | None = None,
     ) -> tuple[list[dict[str, list[int]]], int]:
         """Encode SFT examples (honoring per-example `enable_thinking` flags) while filtering out
         any over-length multi-turn trajectories.
@@ -4325,8 +4358,8 @@ class HfPeftTrlProxyRunner:
         skipped_over_length = 0
         for ex in sft_examples:
             raw_th = ex.get("enable_thinking")
-            row_thinking = (
-                bool(raw_th) if raw_th is not None else bool(default_enable_thinking)
+            row_thinking: bool | None = (
+                bool(raw_th) if raw_th is not None else default_enable_thinking
             )
             enc = cls._encode_sft_masked_chat(
                 tokenizer,
@@ -4977,6 +5010,11 @@ class HfPeftTrlProxyRunner:
             )
             if not math.isclose(target_scale, 1.0, rel_tol=1e-9, abs_tol=1e-9):
                 scaled_n = scale_peft_lora_adapters(peft_loaded, target_scale)
+                if scaled_n <= 0:
+                    raise RuntimeError(
+                        f"WiSE-FT merge scaling failed: merge_lora_scale={target_scale} "
+                        f"affected {scaled_n} adapter entries; refusing to merge."
+                    )
                 print(
                     f"[proxy_eval] WiSE-FT LoRA merge scaling: scale={target_scale} "
                     f"(scaled {scaled_n} adapter layer/param entries before merge_and_unload).",
@@ -5827,7 +5865,7 @@ class HfPeftTrlProxyRunner:
                         grpo_kwargs["gradient_checkpointing_kwargs"] = {"use_reentrant": False}
                     if _effective_use_liger(model_holder.get("model")) and "use_liger_kernel" in grpo_sig_params:
                         grpo_kwargs["use_liger_kernel"] = True
-                    if "chat_template_kwargs" in grpo_sig_params:
+                    if self.config.enable_thinking is not None and "chat_template_kwargs" in grpo_sig_params:
                         ct_kw = dict(grpo_kwargs.get("chat_template_kwargs") or {})
                         ct_kw.setdefault("enable_thinking", bool(self.config.enable_thinking))
                         grpo_kwargs["chat_template_kwargs"] = ct_kw

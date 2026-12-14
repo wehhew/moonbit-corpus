@@ -34,10 +34,11 @@ def _render_worker_prompt(
     row: Mapping[str, Any],
     tokenizer: Any,
     *,
-    enable_thinking: bool = False,
+    enable_thinking: bool | None = None,
 ) -> str:
     """Render conversational `{messages}` or list-valued `prompt` via `apply_chat_template`
-    (passing `enable_thinking` with `TypeError` fallback), or return pre-rendered string verbatim.
+    (omitting `enable_thinking` when `None`, passing `<bool>` with `TypeError` fallback when
+    explicitly set), or return pre-rendered string verbatim.
     """
     raw_msgs = row.get("messages")
     if raw_msgs is None and isinstance(row.get("prompt"), list):
@@ -55,13 +56,21 @@ def _render_worker_prompt(
         if tok_for_tpl is not None and not getattr(tok_for_tpl, "chat_template", None) and hasattr(tok_for_tpl, "tokenizer"):
             tok_for_tpl = getattr(tok_for_tpl, "tokenizer")
         if norm_msgs and tok_for_tpl is not None and getattr(tok_for_tpl, "chat_template", None):
+            if enable_thinking is None:
+                return str(
+                    tok_for_tpl.apply_chat_template(
+                        norm_msgs,
+                        tokenize=False,
+                        add_generation_prompt=True,
+                    )
+                )
             try:
                 return str(
                     tok_for_tpl.apply_chat_template(
                         norm_msgs,
                         tokenize=False,
                         add_generation_prompt=True,
-                        enable_thinking=enable_thinking,
+                        enable_thinking=bool(enable_thinking),
                     )
                 )
             except TypeError:
@@ -137,8 +146,9 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--enable-thinking",
-        action="store_true",
-        help="Allow thinking blocks when rendering conversational chat inputs (default: False)",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Explicitly set chat-template enable_thinking (omit by default for backward compatibility)",
     )
     args = parser.parse_args(argv)
 
@@ -195,7 +205,7 @@ def main(argv: list[str] | None = None) -> int:
     except Exception:
         tok = None
     prompts = [
-        _render_worker_prompt(row, tok, enable_thinking=bool(args.enable_thinking))
+        _render_worker_prompt(row, tok, enable_thinking=args.enable_thinking)
         for row in raw_rows
     ]
     safe_prompts = _truncate_prompts_to_budget(prompts, tok, max_prompt_tokens)

@@ -153,12 +153,15 @@ class _Qwen35Tokenizer:
         *,
         tokenize: bool = False,
         add_generation_prompt: bool = False,
-        enable_thinking: bool = True,
+        **kwargs: Any,
     ) -> str:
+        kw_present = "enable_thinking" in kwargs
+        enable_thinking = bool(kwargs["enable_thinking"]) if kw_present else True
         self.calls.append(
             {
                 "add_generation_prompt": add_generation_prompt,
-                "enable_thinking": enable_thinking,
+                "kw_present": kw_present,
+                "enable_thinking": kwargs.get("enable_thinking"),
             }
         )
         out = ""
@@ -402,16 +405,37 @@ def test_enable_thinking_dual_mode_passthrough_and_legacy_fallback(
         adapted_1_0_tests="test { assert_eq(add(1, 2), 3) }",
         expected_test_count=1,
     )
+    # 0. Default (enable_thinking=None) MUST OMIT `enable_thinking` kwarg for 100% Qwen3 BC!
+    p_default = HfPeftTrlProxyRunner._build_holdout_prompt_text(
+        q35_tok, task, use_chat_template=True
+    )
+    assert p_default.endswith("<|im_start|>assistant\n")
+    assert q35_tok.calls[-1]["kw_present"] is False
+
+    enc_default = HfPeftTrlProxyRunner._encode_sft_masked_chat(
+        q35_tok,
+        [
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": "ok"},
+        ],
+        max_seq_length=128,
+    )
+    assert enc_default is not None
+    assert q35_tok.calls[-2]["kw_present"] is False
+    assert q35_tok.calls[-1]["kw_present"] is False
+
     p_off = HfPeftTrlProxyRunner._build_holdout_prompt_text(
         q35_tok, task, use_chat_template=True, enable_thinking=False
     )
     assert p_off.endswith("<|im_start|>assistant\n<think>\n\n</think>\n\n")
+    assert q35_tok.calls[-1]["kw_present"] is True
     assert q35_tok.calls[-1]["enable_thinking"] is False
 
     p_on = HfPeftTrlProxyRunner._build_holdout_prompt_text(
         q35_tok, task, use_chat_template=True, enable_thinking=True
     )
     assert p_on.endswith("<|im_start|>assistant\n")
+    assert q35_tok.calls[-1]["kw_present"] is True
     assert q35_tok.calls[-1]["enable_thinking"] is True
 
     p_legacy = HfPeftTrlProxyRunner._build_holdout_prompt_text(
@@ -419,7 +443,7 @@ def test_enable_thinking_dual_mode_passthrough_and_legacy_fallback(
     )
     assert p_legacy.endswith("<assistant>")
 
-    # val_ppl + GRPO prompt pre-rendering honor both modes
+    # val_ppl + GRPO prompt pre-rendering honor tri-state (None=omit, False, True)
     rl_val_rows = [
         {
             "id": "rl_val_1",
@@ -429,6 +453,11 @@ def test_enable_thinking_dual_mode_passthrough_and_legacy_fallback(
             "reference_solution": "pub fn f() -> Int { 1 }",
         }
     ]
+    pairs_default = prepare_rl_val_perplexity_pairs(
+        rl_val_rows, tokenizer=q35_tok, use_chat_template=True
+    )
+    assert q35_tok.calls[-1]["kw_present"] is False
+    assert pairs_default[0][0].endswith("<|im_start|>assistant\n")
     pairs_off = prepare_rl_val_perplexity_pairs(
         rl_val_rows, tokenizer=q35_tok, use_chat_template=True, enable_thinking=False
     )
@@ -438,6 +467,10 @@ def test_enable_thinking_dual_mode_passthrough_and_legacy_fallback(
     assert pairs_off[0][0].endswith("<think>\n\n</think>\n\n")
     assert pairs_on[0][0].endswith("<|im_start|>assistant\n")
 
+    grpo_default = HfPeftTrlProxyRunner._prepare_rl_prompt_for_grpo(
+        q35_tok, [{"role": "user", "content": "solve"}]
+    )
+    assert isinstance(grpo_default, list)
     grpo_off = HfPeftTrlProxyRunner._prepare_rl_prompt_for_grpo(
         q35_tok, [{"role": "user", "content": "solve"}], enable_thinking=False
     )
@@ -451,8 +484,13 @@ def test_enable_thinking_dual_mode_passthrough_and_legacy_fallback(
         list,
     )
 
-    # vllm_eval_worker dual-mode + processor unwrap
+    # vllm_eval_worker tri-state + processor unwrap
     wrapped_proc = SimpleNamespace(tokenizer=q35_tok)
+    _render_worker_prompt(
+        {"task_id": "t0", "messages": [{"role": "user", "content": "hi"}]},
+        wrapped_proc,
+    )
+    assert q35_tok.calls[-1]["kw_present"] is False
     assert _render_worker_prompt(
         {"task_id": "t1", "messages": [{"role": "user", "content": "hi"}]},
         wrapped_proc,
@@ -465,22 +503,28 @@ def test_enable_thinking_dual_mode_passthrough_and_legacy_fallback(
     ).endswith("<|im_start|>assistant\n")
     assert _truncate_prompts_to_budget(["hello"], wrapped_proc, 128) == ["hello"]
 
-    # OpenAICompatibleEvalClient passes chat_template_kwargs.enable_thinking for both False and True + HTTP 400 fallback
+    # OpenAICompatibleEvalClient: default omits chat_template_kwargs; explicit reasoning_budget / enable_thinking injects it; HTTP 400 retries ONLY on kwargs error
     seen_eval_payloads: list[dict[str, Any]] = []
 
     def _eval_handler(request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content.decode("utf-8"))
         seen_eval_payloads.append(body)
-        if len(seen_eval_payloads) == 3 and "chat_template_kwargs" in body:
+        if len(seen_eval_payloads) == 4 and "chat_template_kwargs" in body:
             return httpx.Response(
                 400,
                 text='{"error": "Unrecognized request argument supplied: chat_template_kwargs"}',
             )
         return httpx.Response(200, json={"choices": [{"message": {"content": "ok"}}]})
 
+    c_default = OpenAICompatibleEvalClient(
+        model="Qwen/Qwen3.5-27B",
+        base_url="http://127.0.0.1:8000/v1",
+        transport=httpx.MockTransport(_eval_handler),
+    )
     c_off = OpenAICompatibleEvalClient(
         model="Qwen/Qwen3.5-27B",
         base_url="http://127.0.0.1:8000/v1",
+        reasoning_budget="0",
         transport=httpx.MockTransport(_eval_handler),
     )
     c_on = OpenAICompatibleEvalClient(
@@ -490,18 +534,21 @@ def test_enable_thinking_dual_mode_passthrough_and_legacy_fallback(
         transport=httpx.MockTransport(_eval_handler),
     )
     try:
+        assert c_default.generate_chat([{"role": "user", "content": "hi"}], max_new_tokens=32, temperature=0.0) == "ok"
         assert c_off.generate_chat([{"role": "user", "content": "hi"}], max_new_tokens=32, temperature=0.0) == "ok"
         assert c_on.generate_chat([{"role": "user", "content": "hi"}], max_new_tokens=32, temperature=0.0) == "ok"
         assert c_off.generate_chat([{"role": "user", "content": "hi"}], max_new_tokens=32, temperature=0.0) == "ok"
     finally:
+        c_default.close()
         c_off.close()
         c_on.close()
-    assert seen_eval_payloads[0]["chat_template_kwargs"] == {"enable_thinking": False}
-    assert seen_eval_payloads[1]["chat_template_kwargs"] == {"enable_thinking": True}
-    assert "chat_template_kwargs" in seen_eval_payloads[2]
-    assert "chat_template_kwargs" not in seen_eval_payloads[3]
+    assert "chat_template_kwargs" not in seen_eval_payloads[0]
+    assert seen_eval_payloads[1]["chat_template_kwargs"] == {"enable_thinking": False}
+    assert seen_eval_payloads[2]["chat_template_kwargs"] == {"enable_thinking": True}
+    assert "chat_template_kwargs" in seen_eval_payloads[3]
+    assert "chat_template_kwargs" not in seen_eval_payloads[4]
 
-    # scripts/calibrate_rl_difficulty.py dual-mode + HTTP 400 fallback
+    # scripts/calibrate_rl_difficulty.py tri-state + strict kwargs-only HTTP 400 fallback
     cal_mod = _load_script_module("scripts/calibrate_rl_difficulty.py", "cal_qwen35_af_test")
     cal_payloads: list[dict[str, Any]] = []
 
@@ -518,13 +565,33 @@ def test_enable_thinking_dual_mode_passthrough_and_legacy_fallback(
     def _fake_urlopen(req: Any, timeout: float = 120.0) -> _FakeHttpResp:
         body = json.loads(req.data.decode("utf-8"))
         cal_payloads.append(body)
-        if len(cal_payloads) == 3 and "chat_template_kwargs" in body:
+        if len(cal_payloads) == 4 and "chat_template_kwargs" in body:
             raise urllib.error.HTTPError(
-                req.full_url, 400, "Bad Request", hdrs=None, fp=io.BytesIO(b"unknown chat_template_kwargs")  # type: ignore[arg-type]
+                req.full_url,
+                400,
+                "Bad Request",
+                hdrs=None,  # type: ignore[arg-type]
+                fp=io.BytesIO(b'{"error": "Unrecognized request argument: chat_template_kwargs"}'),
+            )
+        if len(cal_payloads) == 6 and "chat_template_kwargs" in body:
+            raise urllib.error.HTTPError(
+                req.full_url,
+                400,
+                "Bad Request",
+                hdrs=None,  # type: ignore[arg-type]
+                fp=io.BytesIO(b'{"error": "context_length_exceeded"}'),
             )
         return _FakeHttpResp()
 
     monkeypatch.setattr(cal_mod.urllib.request, "urlopen", _fake_urlopen)
+    cal_mod.sample_openai_chat_completions(
+        [{"role": "user", "content": "hi"}],
+        base_url="http://127.0.0.1:8000/v1",
+        model="Qwen/Qwen3.5-27B",
+        num_samples=1,
+        temperature=0.7,
+        max_new_tokens=64,
+    )
     cal_mod.sample_openai_chat_completions(
         [{"role": "user", "content": "hi"}],
         base_url="http://127.0.0.1:8000/v1",
@@ -552,10 +619,23 @@ def test_enable_thinking_dual_mode_passthrough_and_legacy_fallback(
         max_new_tokens=64,
         enable_thinking=False,
     )
-    assert cal_payloads[0]["chat_template_kwargs"] == {"enable_thinking": False}
-    assert cal_payloads[1]["chat_template_kwargs"] == {"enable_thinking": True}
-    assert "chat_template_kwargs" in cal_payloads[2]
-    assert "chat_template_kwargs" not in cal_payloads[3]
+    # Non-kwargs HTTP 400 must NOT be retried silently
+    with pytest.raises(urllib.error.HTTPError):
+        cal_mod.sample_openai_chat_completions(
+            [{"role": "user", "content": "hi"}],
+            base_url="http://127.0.0.1:8000/v1",
+            model="Qwen/Qwen3.5-27B",
+            num_samples=1,
+            temperature=0.7,
+            max_new_tokens=64,
+            enable_thinking=False,
+        )
+    assert "chat_template_kwargs" not in cal_payloads[0]
+    assert cal_payloads[1]["chat_template_kwargs"] == {"enable_thinking": False}
+    assert cal_payloads[2]["chat_template_kwargs"] == {"enable_thinking": True}
+    assert "chat_template_kwargs" in cal_payloads[3]
+    assert "chat_template_kwargs" not in cal_payloads[4]
+    assert len(cal_payloads) == 6
 
 
 def test_liger_kernel_auto_disable_guardrail() -> None:
@@ -678,9 +758,11 @@ def test_sft_replay_mixing_preserves_think_blocks_and_decontam(tmp_path: Path) -
         for i in range(13)
     ]
 
-    # Ratio 0.0 leaves MoonBit SFT untouched
+    # Ratio 0.0 leaves MoonBit SFT untouched; ratio > 0 with empty replay fails closed!
     unmixed, tel_empty = mix_sft_with_replay(moonbit_sft, loaded, replay_ratio=0.0, seed=42)
     assert len(unmixed) == 13 and tel_empty == {}
+    with pytest.raises(ValueError, match="requires at least 1 valid SFT replay"):
+        mix_sft_with_replay(moonbit_sft, [], replay_ratio=0.35, seed=42)
 
     # Ratio 0.35 -> 13 * (0.35 / 0.65) = 7 replay rows -> 20 total (35.0% exact)
     mixed, tel = mix_sft_with_replay(moonbit_sft, loaded, replay_ratio=0.35, seed=42)
@@ -745,6 +827,12 @@ def test_wise_ft_merge_lora_scale_numerical_scaling() -> None:
 
     with pytest.raises(ValueError, match="merge_lora_scale must be > 0.0"):
         scale_peft_lora_adapters(peft_with_scaling, 0.0)
+
+    # 3. Fail-closed: scale != 1.0 with 0 matching scaling dicts or lora_B params MUST raise RuntimeError!
+    empty_peft = SimpleNamespace(modules=lambda: [], named_parameters=lambda: [("weight", _FakeParam(value=1.0))])
+    assert scale_peft_lora_adapters(empty_peft, 1.0) == 0
+    with pytest.raises(RuntimeError, match="0 PEFT LoRA scaling entries"):
+        scale_peft_lora_adapters(empty_peft, 0.7)
 
 
 def test_merged_cache_dir_cpu_bf16_merge_wise_ft_and_cli_parity(
@@ -1076,7 +1164,42 @@ def test_merged_cache_dir_cpu_bf16_merge_wise_ft_and_cli_parity(
     assert verdict.sft_replay_telemetry["replay_selected_count"] == 1
     assert verdict.sft_replay_telemetry["replay_thinking_true_count"] == 1
 
-    # 3. _mirror_to_drive ignores cpt_merged/sft_merged & 3-CLI flag parity
+    # Fail-closed E2E check: merge_lora_scale != 1.0 with 0 scalable LoRA entries must raise and NOT write merged_complete.json
+    unscalable_cache = tmp_path / "unscalable_merged_cache"
+    unscalable_out = tmp_path / "unscalable_out"
+    (unscalable_out / "checkpoints" / "plus_cpt").mkdir(parents=True)
+    (unscalable_out / "checkpoints" / "plus_cpt" / "adapter_config.json").write_text('{"peft_type": "LORA"}\n', encoding="utf-8")
+    (unscalable_out / "checkpoints" / "plus_cpt" / "stage_completed.json").write_text('{"completed": true}\n', encoding="utf-8")
+
+    class _EmptyAdapterPeft(_FakePeft):
+        def modules(self) -> list[Any]:
+            return []
+
+        def named_parameters(self) -> list[Any]:
+            return []
+
+    fake_peft.PeftModel = SimpleNamespace(
+        from_pretrained=lambda base, d, is_trainable=False: _EmptyAdapterPeft(base, d)
+    )
+    runner_fail_merge = HfPeftTrlProxyRunner(
+        ProxyTrainingConfig(
+            base_model="Qwen/Qwen3.5-27B",
+            load_in_4bit=True,
+            merge_cpt_before_sft=True,
+            merged_cache_dir=unscalable_cache,
+            merge_lora_scale=0.75,
+            cpt_max_steps=2,
+            sft_max_steps=2,
+            rlvr_max_steps=0,
+            use_vllm_eval=False,
+            skip_post_train_decontam=True,
+        )
+    )
+    with pytest.raises(RuntimeError, match="0 PEFT LoRA scaling entries"):
+        runner_fail_merge.run(staging, unscalable_out, holdout_tasks=[dummy_task], pool=SimpleNamespace())  # type: ignore[arg-type]
+    assert not (unscalable_cache / "cpt_merged" / "merged_complete.json").exists()
+
+    # 3. _mirror_to_drive ignores cpt_merged/sft_merged & 3-CLI tri-state flag parity
     colab_mod = _load_script_module("scripts/run_colab_7b8b_eval.py", "run_colab_qwen35_af_test")
     proxy_script = _load_script_module("scripts/run_proxy_ablation.py", "run_proxy_qwen35_af_test")
     run_src = tmp_path / "run_out"
@@ -1114,6 +1237,14 @@ def test_merged_cache_dir_cpu_bf16_merge_wise_ft_and_cli_parity(
         assert parsed.cpt_filter_tier == "tier1_verified"
         assert parsed.sft_replay_jsonl == str(replay_jsonl)
         assert math.isclose(parsed.sft_replay_ratio, 0.35)
+
+    # Verify tri-state default (None) and explicit --no-enable-thinking (False) across all 3 CLIs
+    assert build_cli_parser().parse_args(["proxy-eval"]).enable_thinking is None
+    assert proxy_script.build_parser().parse_args([]).enable_thinking is None
+    assert colab_mod.build_parser().parse_args([]).enable_thinking is None
+    assert build_cli_parser().parse_args(["proxy-eval", "--no-enable-thinking"]).enable_thinking is False
+    assert proxy_script.build_parser().parse_args(["--no-enable-thinking"]).enable_thinking is False
+    assert colab_mod.build_parser().parse_args(["--no-enable-thinking"]).enable_thinking is False
 
 
 def test_eval_general_retention_mock_e2e_and_drop_gate(
@@ -1254,13 +1385,27 @@ def test_eval_general_retention_mock_e2e_and_drop_gate(
     def _fake_open(req: Any, timeout: float = 120.0) -> _FakeResp:
         body = json.loads(req.data.decode("utf-8"))
         seen_req.append(body)
-        if len(seen_req) == 1 and "chat_template_kwargs" in body:
+        if len(seen_req) == 2 and "chat_template_kwargs" in body:
             raise urllib.error.HTTPError(
-                req.full_url, 400, "Bad Request", hdrs=None, fp=io.BytesIO(b"unknown")  # type: ignore[arg-type]
+                req.full_url,
+                400,
+                "Bad Request",
+                hdrs=None,  # type: ignore[arg-type]
+                fp=io.BytesIO(b'{"error": "Unrecognized request argument: chat_template_kwargs"}'),
             )
         return _FakeResp()
 
     monkeypatch.setattr(ret_mod.urllib.request, "urlopen", _fake_open)
+    # Default omits chat_template_kwargs
+    out_def = ret_mod.query_openai_chat(
+        [{"role": "user", "content": "2^8?"}],
+        base_url="http://127.0.0.1:8000/v1",
+        model="Qwen/Qwen3.5-27B",
+    )
+    assert "<think>\nstep1\n</think>\n\nANSWER: 256" == out_def
+    assert "chat_template_kwargs" not in seen_req[0]
+
+    # Explicit enable_thinking=True injects chat_template_kwargs and retries on kwargs-related HTTP 400
     out = ret_mod.query_openai_chat(
         [{"role": "user", "content": "2^8?"}],
         base_url="http://127.0.0.1:8000/v1",
@@ -1268,5 +1413,5 @@ def test_eval_general_retention_mock_e2e_and_drop_gate(
         enable_thinking=True,
     )
     assert "<think>\nstep1\n</think>\n\nANSWER: 256" == out
-    assert seen_req[0]["chat_template_kwargs"] == {"enable_thinking": True}
-    assert "chat_template_kwargs" not in seen_req[1]
+    assert seen_req[1]["chat_template_kwargs"] == {"enable_thinking": True}
+    assert "chat_template_kwargs" not in seen_req[2]

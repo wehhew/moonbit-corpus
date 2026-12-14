@@ -2,7 +2,8 @@
 """Lightweight general capability retention evaluator (`scripts/eval_general_retention.py`).
 
 Prevents catastrophic forgetting on flagship models (e.g. `Qwen/Qwen3.5-27B`) by measuring:
-  1. Python HumanEval (164 tasks `pass@1`) executed inside bounded-timeout isolated subprocesses.
+  1. Python HumanEval (164 tasks `pass@1`) executed inside bounded-timeout `python -I`
+     subprocesses (note: isolated interpreter mode with wall-clock timeout, not an OS jail).
   2. 20 built-in deterministic general retention probes (7 JSON tool-calling, 7 reasoning/math/logic,
      6 multi-language coding & thinking-format retention checks).
 
@@ -51,9 +52,9 @@ def query_openai_chat(
     max_new_tokens: int = 1024,
     api_key: str = "EMPTY",
     timeout_sec: float = 120.0,
-    enable_thinking: bool = False,
+    enable_thinking: bool | None = None,
 ) -> str:
-    """Query an OpenAI-compatible `/v1/chat/completions` endpoint with `enable_thinking` toggle."""
+    """Query an OpenAI-compatible `/v1/chat/completions` endpoint with tri-state `enable_thinking`."""
     endpoint = base_url.rstrip("/")
     if not endpoint.endswith("/chat/completions"):
         if endpoint.endswith("/v1"):
@@ -66,8 +67,9 @@ def query_openai_chat(
         "messages": [{"role": str(m["role"]), "content": str(m["content"])} for m in messages],
         "temperature": float(temperature),
         "max_tokens": int(max_new_tokens),
-        "chat_template_kwargs": {"enable_thinking": bool(enable_thinking)},
     }
+    if enable_thinking is not None:
+        payload["chat_template_kwargs"] = {"enable_thinking": bool(enable_thinking)}
     headers = {
         "Content-Type": "application/json",
         "Authorization": f"Bearer {api_key or 'EMPTY'}",
@@ -82,7 +84,21 @@ def query_openai_chat(
     try:
         raw = _send(payload)
     except urllib.error.HTTPError as exc:
-        if "chat_template_kwargs" in payload and exc.code == 400:
+        err_body = ""
+        try:
+            err_body = exc.read().decode("utf-8", errors="replace")
+        except Exception:
+            err_body = ""
+        err_text = f"{exc} {err_body}"
+        if (
+            "chat_template_kwargs" in payload
+            and exc.code == 400
+            and (
+                "chat_template_kwargs" in err_text
+                or "Unrecognized request argument" in err_text
+                or "Extra inputs are not permitted" in err_text
+            )
+        ):
             fallback_payload = dict(payload)
             fallback_payload.pop("chat_template_kwargs", None)
             raw = _send(fallback_payload)
@@ -133,7 +149,7 @@ def execute_python_code_sandboxed(
     *,
     timeout_sec: float = 5.0,
 ) -> tuple[bool, bool, str]:
-    """Execute Python code in an isolated, bounded-timeout subprocess (`python -I`)."""
+    """Execute Python code in a bounded-timeout `python -I` subprocess (not an OS jail)."""
     with tempfile.TemporaryDirectory(prefix="mbcorpus_py_eval_") as tmp_dir:
         script_path = Path(tmp_dir) / "eval_solution.py"
         script_path.write_text(code, encoding="utf-8", newline="\n")
@@ -632,7 +648,7 @@ def evaluate_general_retention(
     sample_fn: Callable[[list[dict[str, str]]], str],
     humaneval_tasks: Sequence[Mapping[str, str]] = (),
     probes: Sequence[Mapping[str, Any]] | None = None,
-    enable_thinking: bool = False,
+    enable_thinking: bool | None = None,
     concurrency: int = 4,
     exec_timeout_sec: float = 5.0,
     baseline_report_path: Path | None = None,
@@ -729,7 +745,7 @@ def evaluate_general_retention(
 
     report: dict[str, Any] = {
         "model": model_label,
-        "enable_thinking": bool(enable_thinking),
+        "enable_thinking": enable_thinking,
         "python_humaneval": {
             "total": he_total,
             "passed": he_passed,
@@ -792,8 +808,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--exec-timeout-sec", type=float, default=5.0, help="Per-task Python execution timeout")
     parser.add_argument(
         "--enable-thinking",
-        action="store_true",
-        help="Enable thinking mode (default: False; passes chat_template_kwargs.enable_thinking)",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Explicitly set chat_template_kwargs.enable_thinking (omit by default for backward compatibility)",
     )
     parser.add_argument("--baseline-report", default=None, help="Optional baseline general_retention_report.json for <=1.5pp drop gate")
     parser.add_argument("--max-drop-pp", type=float, default=1.5, help="Maximum allowed drop in percentage points vs baseline (default: 1.5)")
@@ -821,13 +838,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             max_new_tokens=args.max_new_tokens,
             api_key=args.api_key,
             timeout_sec=args.timeout_sec,
-            enable_thinking=bool(args.enable_thinking),
+            enable_thinking=args.enable_thinking,
         )
 
     report, details = evaluate_general_retention(
         sample_fn=_sample,
         humaneval_tasks=he_tasks,
-        enable_thinking=bool(args.enable_thinking),
+        enable_thinking=args.enable_thinking,
         concurrency=args.concurrency,
         exec_timeout_sec=args.exec_timeout_sec,
         baseline_report_path=Path(args.baseline_report) if args.baseline_report else None,
