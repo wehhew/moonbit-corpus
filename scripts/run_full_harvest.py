@@ -48,6 +48,7 @@ if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
 from mbcorpus.builders.cpt_builder import (  # noqa: E402
+    DEFAULT_CPT_CHECK_TIMEOUT_SEC,
     CptCorpusBuilder,
     CptCorpusRecord,
     load_cpt_builder_config,
@@ -1015,6 +1016,24 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Anti-dominance per-repository CPT byte cap in bytes (default: 2097152 = 2 MiB; 0 = unlimited).",
     )
     p.add_argument(
+        "--cpt-check-timeout",
+        type=float,
+        default=DEFAULT_CPT_CHECK_TIMEOUT_SEC,
+        help="Per-module static `moon check --frozen` timeout in seconds during Stage 3 CPT (default: 90.0).",
+    )
+    p.add_argument(
+        "--cpt-mooncakes-cache-dir",
+        type=Path,
+        default=None,
+        help="Optional audited read-only `.mooncakes/` dependency cache directory mounted during Stage 3 CPT static check.",
+    )
+    p.add_argument(
+        "--cpt-allowed-external-deps",
+        type=str,
+        default=None,
+        help="Optional comma-separated module names or path to a JSON allowlist (`safe_allowed_external_deps` / list) for Stage 3 CPT read-only dep mounting.",
+    )
+    p.add_argument(
         "--pinned-clusters-manifest",
         type=Path,
         default=None,
@@ -1764,16 +1783,49 @@ def run_full_harvest(args: argparse.Namespace) -> dict[str, Any]:
     s3_lock = threading.Lock()
     tls = threading.local()
 
+    cpt_check_timeout = float(getattr(args, "cpt_check_timeout", DEFAULT_CPT_CHECK_TIMEOUT_SEC))
+    cpt_mooncakes_cache_dir = getattr(args, "cpt_mooncakes_cache_dir", None)
+    raw_cpt_allowed_deps = getattr(args, "cpt_allowed_external_deps", None)
+    cpt_allowed_external_deps: frozenset[str] | None = None
+    if raw_cpt_allowed_deps:
+        raw_str = str(raw_cpt_allowed_deps).strip()
+        cand_path = Path(raw_str)
+        if cand_path.is_file():
+            loaded_wl = json.loads(read_text_bom_safe(cand_path))
+            if isinstance(loaded_wl, Mapping):
+                wl_items = (
+                    loaded_wl.get("safe_allowed_external_deps")
+                    or loaded_wl.get("allowed_external_deps")
+                    or loaded_wl.get("modules")
+                    or ()
+                )
+            elif isinstance(loaded_wl, list):
+                wl_items = loaded_wl
+            else:
+                wl_items = ()
+            cpt_allowed_external_deps = frozenset(
+                str(item.get("module") if isinstance(item, Mapping) else item).strip()
+                for item in wl_items
+                if (isinstance(item, Mapping) and item.get("module")) or (isinstance(item, str) and item.strip())
+            )
+        else:
+            cpt_allowed_external_deps = frozenset(
+                tok.strip() for tok in raw_str.split(",") if tok.strip()
+            )
+
     cpt_cfg = replace(
         load_cpt_builder_config(),
         max_repo_bytes=max(0, int(getattr(args, "max_repo_bytes", 2_097_152))),
+        check_timeout_sec=cpt_check_timeout,
+        mooncakes_cache_dir=Path(cpt_mooncakes_cache_dir).resolve() if cpt_mooncakes_cache_dir else None,
+        allowed_external_deps=cpt_allowed_external_deps,
     )
 
     def _get_thread_cpt_builder() -> CptCorpusBuilder:
         b = getattr(tls, "cpt_builder", None)
         if b is None:
             t_bridge = MbtCoreBridge(repo_root=REPO_ROOT)
-            t_runner = ModuleWorkspaceRunner(bridge=t_bridge, timeout_sec=60.0)
+            t_runner = ModuleWorkspaceRunner(bridge=t_bridge, timeout_sec=cpt_cfg.check_timeout_sec)
             t_migrator = SafeSyntaxMigrator(bridge=t_bridge)
             b = CptCorpusBuilder(
                 config=cpt_cfg, bridge=t_bridge, runner=t_runner, migrator=t_migrator
