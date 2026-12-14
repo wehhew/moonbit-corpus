@@ -169,6 +169,7 @@ def _cmd_proxy_eval(args: argparse.Namespace) -> int:
             lora_r=int(getattr(args, "lora_r", 16)),
             lora_alpha=int(getattr(args, "lora_alpha", 32)),
             cpt_max_steps=args.cpt_max_steps,
+            cpt_filter_tier=getattr(args, "cpt_filter_tier", None),
             cpt_anneal_steps=int(getattr(args, "cpt_anneal_steps", 0)),
             cpt_anneal_learning_rate=getattr(args, "cpt_anneal_learning_rate", None),
             cpt_anneal_scheduler=str(getattr(args, "cpt_anneal_scheduler", "linear")),
@@ -231,6 +232,20 @@ def _cmd_proxy_eval(args: argparse.Namespace) -> int:
             skip_cpt=bool(getattr(args, "skip_cpt", False)),
             baseline_use_chat_template=bool(getattr(args, "baseline_use_chat_template", False)),
             merge_cpt_before_sft=bool(getattr(args, "merge_cpt_before_sft", False)),
+            merged_cache_dir=(
+                Path(args.merged_cache_dir)
+                if getattr(args, "merged_cache_dir", None)
+                else None
+            ),
+            merge_lora_scale=float(getattr(args, "merge_lora_scale", 1.0)),
+            disable_liger=bool(getattr(args, "disable_liger", False)),
+            enable_thinking=bool(getattr(args, "enable_thinking", False)),
+            sft_replay_jsonl=(
+                Path(args.sft_replay_jsonl)
+                if getattr(args, "sft_replay_jsonl", None)
+                else None
+            ),
+            sft_replay_ratio=float(getattr(args, "sft_replay_ratio", 0.0)),
             save_steps=int(getattr(args, "save_steps", 0)),
             cpt_save_steps=getattr(args, "cpt_save_steps", None),
             sft_save_steps=getattr(args, "sft_save_steps", None),
@@ -699,6 +714,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_prx.add_argument("--skip-cpt", action="store_true", help="Skip Stage 2 CPT cleanly for SFT-only ablation (never runs Trainer with max_steps=0)")
     p_prx.add_argument("--baseline-use-chat-template", action="store_true", help="Evaluate baseline with chat template and chat-aligned val_ppl")
     p_prx.add_argument("--merge-cpt-before-sft", action="store_true", help="Merge CPT LoRA into a persisted BF16 base directory before attaching a fresh SFT LoRA")
+    p_prx.add_argument("--merged-cache-dir", default=None, help="Optional fast local disk directory for large BF16 merged checkpoints (cpt_merged, sft_merged) so they are kept out of Drive/output_dir")
+    p_prx.add_argument("--merge-lora-scale", type=float, default=1.0, help="WiSE-FT LoRA delta scaling multiplier applied before merge_and_unload (e.g. 0.7 / 0.85 / 1.0)")
+    p_prx.add_argument("--disable-liger", action="store_true", help="Force-disable Liger fused kernels (auto-disabled for qwen3_5, qwen3_5_moe, gemma4, and ForConditionalGeneration models)")
+    p_prx.add_argument("--enable-thinking", action="store_true", help="Enable thinking mode in chat templates / eval / RLVR prompts (default: False)")
+    p_prx.add_argument("--cpt-filter-tier", default=None, help="Optional quality_tier filter for Stage 2A main CPT (e.g. tier1_verified)")
+    p_prx.add_argument("--sft-replay-jsonl", default=None, help="Optional ChatML JSONL of general/self-distilled SFT replay examples (preserves <think> blocks)")
+    p_prx.add_argument("--sft-replay-ratio", type=float, default=0.0, help="Target general/self-distilled replay fraction in [0.0, 1.0) during Stage 3 SFT")
     p_prx.add_argument("--save-steps", type=int, default=0, help="Default step checkpoint interval across stages (0 = disable step checkpoints)")
     p_prx.add_argument("--cpt-save-steps", type=int, default=None, help="Optional CPT step checkpoint interval override (e.g. 100)")
     p_prx.add_argument("--sft-save-steps", type=int, default=None, help="Optional SFT step checkpoint interval override (e.g. 50)")

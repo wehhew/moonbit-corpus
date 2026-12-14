@@ -1498,8 +1498,26 @@ class OpenAICompatibleEvalClient:
             payload["reasoning_effort"] = self.reasoning_budget
         elif isinstance(self.reasoning_budget, int) and self.reasoning_budget > 0:
             payload["reasoning"] = {"max_tokens": int(self.reasoning_budget)}
+        payload["chat_template_kwargs"] = {"enable_thinking": bool(self.thinking_enabled)}
 
-        data = self._post_json(url, payload)
+        try:
+            data = self._post_json(url, payload)
+        except RuntimeError as exc:
+            err_text = str(exc)
+            if (
+                "chat_template_kwargs" in payload
+                and "HTTP 400" in err_text
+                and (
+                    "chat_template_kwargs" in err_text
+                    or "Unrecognized request argument" in err_text
+                    or "Extra inputs are not permitted" in err_text
+                )
+            ):
+                fallback_payload = dict(payload)
+                fallback_payload.pop("chat_template_kwargs", None)
+                data = self._post_json(url, fallback_payload)
+            else:
+                raise
         choices = data.get("choices") or []
         if not choices or not isinstance(choices[0], Mapping):
             return ""

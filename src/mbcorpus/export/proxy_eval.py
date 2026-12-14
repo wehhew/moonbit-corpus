@@ -31,6 +31,7 @@ import os
 from pathlib import Path
 import random
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -481,6 +482,7 @@ def _format_rl_prompt_conditioning(
     *,
     tokenizer: Any = None,
     use_chat_template: bool = False,
+    enable_thinking: bool = False,
 ) -> str:
     if isinstance(raw_prompt, str):
         clean = _normalize_lf(raw_prompt).strip()
@@ -491,6 +493,7 @@ def _format_rl_prompt_conditioning(
                 tokenizer,
                 [{"role": "user", "content": clean}],
                 add_generation_prompt=True,
+                enable_thinking=enable_thinking,
             )
         return clean + "\n\n"
 
@@ -513,6 +516,7 @@ def _format_rl_prompt_conditioning(
                 tokenizer,
                 norm_turns,
                 add_generation_prompt=True,
+                enable_thinking=enable_thinking,
             )
         parts.append("### Assistant:\n")
         return "\n\n".join(parts)
@@ -530,6 +534,7 @@ def prepare_rl_val_perplexity_pairs(
     use_chat_template: bool = False,
     max_prompt_tokens: int | None = None,
     max_prompt_chars: int | None = None,
+    enable_thinking: bool = False,
 ) -> list[tuple[str, str]]:
     """Extract `(prompt_text, reference_solution_code)` pairs from isolated `rl_val` rows.
 
@@ -589,6 +594,7 @@ def prepare_rl_val_perplexity_pairs(
             row_idx,
             tokenizer=tokenizer,
             use_chat_template=use_chat_template,
+            enable_thinking=enable_thinking,
         )
         ref_code_raw = _normalize_lf(str(row["reference_solution"] or "")).strip("\n")
         if not ref_code_raw.strip():
@@ -754,6 +760,7 @@ class ProxyAblationVerdict:
     rl_difficulty_filter: dict[str, Any] = field(default_factory=dict)
     rl_training_telemetry: dict[str, Any] = field(default_factory=dict)
     cpt_annealing_telemetry: dict[str, Any] = field(default_factory=dict)
+    sft_replay_telemetry: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -786,6 +793,8 @@ class ProxyAblationVerdict:
             out["rl_training_telemetry"] = dict(self.rl_training_telemetry)
         if self.cpt_annealing_telemetry:
             out["cpt_annealing_telemetry"] = dict(self.cpt_annealing_telemetry)
+        if self.sft_replay_telemetry:
+            out["sft_replay_telemetry"] = dict(self.sft_replay_telemetry)
         return out
 
 
@@ -965,6 +974,7 @@ def evaluate_ablation_progression(
     rl_difficulty_filter: Mapping[str, Any] | None = None,
     rl_training_telemetry: Mapping[str, Any] | None = None,
     cpt_annealing_telemetry: Mapping[str, Any] | None = None,
+    sft_replay_telemetry: Mapping[str, Any] | None = None,
 ) -> ProxyAblationVerdict:
     """Verify `QUALITY_ASSURANCE.md` Layer 5 acceptance criteria and contamination anomalies."""
     if len(stages) < 2:
@@ -1121,6 +1131,7 @@ def evaluate_ablation_progression(
         rl_difficulty_filter=dict(rl_difficulty_filter or {}),
         rl_training_telemetry=dict(rl_training_telemetry or {}),
         cpt_annealing_telemetry=dict(cpt_annealing_telemetry or {}),
+        sft_replay_telemetry=dict(sft_replay_telemetry or {}),
     )
 
 
@@ -1407,6 +1418,326 @@ VALID_GRPO_SCALE_REWARDS: frozenset[str] = frozenset(
 )
 VALID_CPT_ANNEAL_SCHEDULERS: frozenset[str] = frozenset({"linear", "cosine"})
 CISPO_DEFAULT_EPSILON_HIGH: float = 5.0
+LIGER_INCOMPATIBLE_MODEL_TYPES: frozenset[str] = frozenset(
+    {"qwen3_5", "qwen3_5_moe", "gemma4"}
+)
+_FROZEN_AUX_SUBMODULE_NAMES: frozenset[str] = frozenset(
+    {
+        "visual",
+        "vision_tower",
+        "vision_model",
+        "audio_tower",
+        "multi_modal_projector",
+        "mtp",
+    }
+)
+_STANDARD_LORA_PROJECTIONS: tuple[str, ...] = (
+    "q_proj",
+    "k_proj",
+    "v_proj",
+    "o_proj",
+    "gate_proj",
+    "up_proj",
+    "down_proj",
+)
+_GATED_DELTANET_LORA_PROJECTIONS: tuple[str, ...] = (
+    "in_proj_qkv",
+    "in_proj_z",
+    "in_proj_a",
+    "in_proj_b",
+    "out_proj",
+)
+_ALL_LANGUAGE_LORA_PROJECTIONS: tuple[str, ...] = (
+    _STANDARD_LORA_PROJECTIONS + _GATED_DELTANET_LORA_PROJECTIONS
+)
+_FORBIDDEN_LORA_LEAVES: frozenset[str] = frozenset({"lm_head", "embed_tokens"})
+
+
+def _safe_apply_chat_template(
+    tokenizer: Any,
+    messages: Sequence[Mapping[str, Any]],
+    *,
+    tokenize: bool = False,
+    add_generation_prompt: bool = True,
+    enable_thinking: bool = False,
+) -> str:
+    """Safely invoke `tokenizer.apply_chat_template(..., enable_thinking=enable_thinking)` with
+    graceful `TypeError` fallback for older/custom tokenizers that do not accept `enable_thinking`.
+    """
+    norm_msgs = [
+        {
+            "role": str(m.get("role", "user")).strip().lower(),
+            "content": str(m.get("content", "")),
+        }
+        for m in messages
+    ]
+    try:
+        return str(
+            tokenizer.apply_chat_template(
+                norm_msgs,
+                tokenize=tokenize,
+                add_generation_prompt=add_generation_prompt,
+                enable_thinking=enable_thinking,
+            )
+        )
+    except TypeError:
+        return str(
+            tokenizer.apply_chat_template(
+                norm_msgs,
+                tokenize=tokenize,
+                add_generation_prompt=add_generation_prompt,
+            )
+        )
+
+
+def _extract_model_types_and_archs(cfg: Any, model: Any = None) -> tuple[set[str], list[str]]:
+    model_types: set[str] = set()
+    archs: list[str] = []
+    configs: list[Any] = []
+    if cfg is not None:
+        configs.append(cfg)
+    if model is not None:
+        m_cfg = getattr(model, "config", None)
+        if m_cfg is not None:
+            configs.append(m_cfg)
+        base_m = getattr(model, "base_model", None)
+        if base_m is not None:
+            bm_cfg = getattr(base_m, "config", None)
+            if bm_cfg is not None:
+                configs.append(bm_cfg)
+    for c in configs:
+        mt = getattr(c, "model_type", None)
+        if isinstance(mt, str) and mt.strip():
+            model_types.add(mt.strip().lower())
+        text_cfg = getattr(c, "text_config", None)
+        if text_cfg is not None:
+            t_mt = getattr(text_cfg, "model_type", None)
+            if isinstance(t_mt, str) and t_mt.strip():
+                model_types.add(t_mt.strip().lower())
+        raw_archs = getattr(c, "architectures", None)
+        if isinstance(raw_archs, (list, tuple)):
+            for a in raw_archs:
+                if a:
+                    archs.append(str(a))
+    if model is not None:
+        cls_name = type(model).__name__
+        if cls_name:
+            archs.append(cls_name)
+    return model_types, archs
+
+
+def _is_vlm_or_conditional_generation_config(cfg: Any) -> bool:
+    model_types, archs = _extract_model_types_and_archs(cfg)
+    if any("ForConditionalGeneration" in a for a in archs):
+        return True
+    if any(
+        mt in LIGER_INCOMPATIBLE_MODEL_TYPES or mt.startswith("qwen3_5")
+        for mt in model_types
+    ):
+        return True
+    return False
+
+
+def _freeze_non_language_submodules(model: Any) -> int:
+    """Freeze all parameters inside multimodal / auxiliary subtrees (`visual`, `vision_tower`,
+    `vision_model`, `audio_tower`, `multi_modal_projector`, `mtp`) immediately after loading.
+    """
+    frozen_ids: set[int] = set()
+
+    def _freeze_param(p: Any) -> None:
+        pid = id(p)
+        if pid in frozen_ids:
+            return
+        if hasattr(p, "requires_grad_") and callable(p.requires_grad_):
+            p.requires_grad_(False)
+            frozen_ids.add(pid)
+        elif hasattr(p, "requires_grad"):
+            try:
+                p.requires_grad = False
+                frozen_ids.add(pid)
+            except Exception:
+                pass
+
+    if hasattr(model, "named_parameters") and callable(model.named_parameters):
+        try:
+            for name, param in model.named_parameters():
+                parts = str(name).split(".")
+                if any(part in _FROZEN_AUX_SUBMODULE_NAMES for part in parts):
+                    _freeze_param(param)
+        except Exception:
+            pass
+
+    roots = [model]
+    inner = getattr(model, "model", None)
+    if inner is not None:
+        roots.append(inner)
+    for root in roots:
+        for attr in _FROZEN_AUX_SUBMODULE_NAMES:
+            sub = getattr(root, attr, None)
+            if sub is None:
+                continue
+            if hasattr(sub, "requires_grad_") and callable(sub.requires_grad_):
+                try:
+                    sub.requires_grad_(False)
+                except Exception:
+                    pass
+            if hasattr(sub, "parameters") and callable(sub.parameters):
+                try:
+                    for param in sub.parameters():
+                        _freeze_param(param)
+                except Exception:
+                    pass
+    return len(frozen_ids)
+
+
+def _load_pretrained_text_or_vlm_model(
+    model_path: str,
+    transformers: Any,
+    **kwargs: Any,
+) -> Any:
+    """Load a causal LM or multimodal `ForConditionalGeneration` shell (`Qwen3.5`, `Gemma 4`),
+    routing `ForConditionalGeneration` architectures to `AutoModelForImageTextToText` (with
+    `AutoModelForVision2Seq` / `AutoModelForCausalLM` fallbacks) and immediately freezing any
+    non-language submodules (`visual`, `vision_tower`, `mtp`, etc.).
+    """
+    cfg = None
+    auto_cfg_cls = getattr(transformers, "AutoConfig", None)
+    if auto_cfg_cls is not None and hasattr(auto_cfg_cls, "from_pretrained"):
+        try:
+            cfg = auto_cfg_cls.from_pretrained(
+                model_path,
+                trust_remote_code=bool(kwargs.get("trust_remote_code", True)),
+            )
+        except Exception:
+            cfg = None
+
+    is_vlm = _is_vlm_or_conditional_generation_config(cfg)
+    if is_vlm:
+        loader_names = (
+            "AutoModelForImageTextToText",
+            "AutoModelForVision2Seq",
+            "AutoModelForCausalLM",
+        )
+    else:
+        loader_names = (
+            "AutoModelForCausalLM",
+            "AutoModelForImageTextToText",
+            "AutoModelForVision2Seq",
+        )
+
+    loaders = [
+        getattr(transformers, name)
+        for name in loader_names
+        if hasattr(transformers, name) and getattr(transformers, name) is not None
+    ]
+    if not loaders:
+        raise RuntimeError(
+            "No supported transformers AutoModel loader found "
+            f"(checked {loader_names!r})."
+        )
+
+    model = None
+    last_val_err: Exception | None = None
+    for idx, loader_cls in enumerate(loaders):
+        try:
+            model = loader_cls.from_pretrained(model_path, **kwargs)
+            break
+        except ValueError as exc:
+            last_val_err = exc
+            if idx + 1 < len(loaders):
+                continue
+            raise
+    if model is None:
+        if last_val_err is not None:
+            raise last_val_err
+        raise RuntimeError(f"Failed to load pretrained model from {model_path!r}")
+
+    _freeze_non_language_submodules(model)
+    return model
+
+
+def should_enable_liger_kernel(
+    *,
+    has_liger: bool,
+    disable_liger: bool = False,
+    model_config: Any = None,
+    model: Any = None,
+) -> tuple[bool, str | None]:
+    """Return `(enable_liger, skip_reason)` enforcing safety guardrails for hybrid/VLM models."""
+    if not has_liger:
+        return False, None
+    if disable_liger:
+        return False, "explicitly disabled via --disable-liger"
+    model_types, archs = _extract_model_types_and_archs(model_config, model=model)
+    bad_types = sorted(
+        mt
+        for mt in model_types
+        if mt in LIGER_INCOMPATIBLE_MODEL_TYPES or mt.startswith("qwen3_5")
+    )
+    if bad_types:
+        return (
+            False,
+            f"model_type={bad_types!r} uses hybrid/multimodal layers incompatible with Liger fused kernels",
+        )
+    bad_archs = [a for a in archs if "ForConditionalGeneration" in a]
+    if bad_archs:
+        return (
+            False,
+            f"architecture {bad_archs[0]!r} (ForConditionalGeneration) is incompatible with Liger fused kernels",
+        )
+    return True, None
+
+
+def _copy_auxiliary_model_files(
+    base_model_path: str,
+    merged_dir: Path,
+    transformers: Any = None,
+    *,
+    is_multimodal: bool = False,
+) -> list[str]:
+    """Ensure `merged_dir` contains `config.json`, `tokenizer*`, `*processor*`, `chat_template*`,
+    and `generation_config.json` so vLLM / HF load the merged directory cleanly.
+    """
+    copied: list[str] = []
+    base_dir = Path(base_model_path)
+    if base_dir.is_dir():
+        patterns = (
+            "config.json",
+            "generation_config.json",
+            "tokenizer*",
+            "*processor*.json",
+            "chat_template*",
+            "vocab.*",
+            "merges.txt",
+            "special_tokens_map.json",
+            "added_tokens.json",
+        )
+        for pat in patterns:
+            for src_file in sorted(base_dir.glob(pat)):
+                if not src_file.is_file():
+                    continue
+                dst_file = merged_dir / src_file.name
+                if not dst_file.exists():
+                    shutil.copy2(src_file, dst_file)
+                    copied.append(src_file.name)
+
+    has_processor_json = any(merged_dir.glob("*processor*.json"))
+    if (
+        is_multimodal
+        and not has_processor_json
+        and transformers is not None
+        and hasattr(transformers, "AutoProcessor")
+    ):
+        try:
+            proc = transformers.AutoProcessor.from_pretrained(
+                base_model_path, trust_remote_code=True
+            )
+            if hasattr(proc, "save_pretrained"):
+                proc.save_pretrained(str(merged_dir))
+                copied.append("AutoProcessor")
+        except Exception:
+            pass
+    return copied
 
 
 @dataclass(frozen=True)
@@ -1419,6 +1750,7 @@ class ProxyTrainingConfig:
     lora_dropout: float = 0.05
     lora_target_modules: tuple[str, ...] | None = None
     cpt_max_steps: int = 200
+    cpt_filter_tier: str | None = None
     cpt_anneal_steps: int = 0
     cpt_anneal_learning_rate: float | None = None
     cpt_anneal_scheduler: str = "linear"
@@ -1474,6 +1806,12 @@ class ProxyTrainingConfig:
     skip_cpt: bool = False
     baseline_use_chat_template: bool = False
     merge_cpt_before_sft: bool = False
+    merged_cache_dir: Path | None = None
+    merge_lora_scale: float = 1.0
+    disable_liger: bool = False
+    enable_thinking: bool = False
+    sft_replay_jsonl: Path | None = None
+    sft_replay_ratio: float = 0.0
     save_steps: int = 0
     cpt_save_steps: int | None = None
     sft_save_steps: int | None = None
@@ -1491,6 +1829,29 @@ class ProxyTrainingConfig:
                 self,
                 "mooncakes_cache_dir",
                 Path(str(self.mooncakes_cache_dir)),
+            )
+        if self.merged_cache_dir is not None and not isinstance(self.merged_cache_dir, Path):
+            object.__setattr__(
+                self,
+                "merged_cache_dir",
+                Path(str(self.merged_cache_dir)),
+            )
+        if self.sft_replay_jsonl is not None and not isinstance(self.sft_replay_jsonl, Path):
+            object.__setattr__(
+                self,
+                "sft_replay_jsonl",
+                Path(str(self.sft_replay_jsonl)),
+            )
+        if self.cpt_filter_tier is not None:
+            filt_clean = str(self.cpt_filter_tier).strip()
+            object.__setattr__(self, "cpt_filter_tier", filt_clean or None)
+        if not (0.0 <= float(self.sft_replay_ratio) < 1.0):
+            raise ValueError(
+                f"sft_replay_ratio must be in [0.0, 1.0), got {self.sft_replay_ratio!r}"
+            )
+        if float(self.merge_lora_scale) <= 0.0:
+            raise ValueError(
+                f"merge_lora_scale must be > 0.0, got {self.merge_lora_scale!r}"
             )
         if self.rl_pass_rate_manifest is not None and not isinstance(
             self.rl_pass_rate_manifest, Path
@@ -1624,6 +1985,201 @@ class ProxyTrainingConfig:
             raise ValueError(
                 f"cpt_anneal_fim_rate must be in [0.0, 1.0], got {self.cpt_anneal_fim_rate!r}"
             )
+
+
+def select_cpt_main_rows(
+    cpt_rows: Sequence[Mapping[str, Any]],
+    *,
+    filter_tier: str | None = None,
+) -> list[dict[str, Any]]:
+    """Optionally filter Stage 2A main CPT rows by `quality_tier` (e.g. `'tier1_verified'`).
+
+    When `filter_tier` is `None` or empty, returns all rows unchanged for 100% backward compatibility.
+    Fails closed (`ValueError`) if an explicit `filter_tier` selects 0 rows.
+    """
+    tier_clean = str(filter_tier or "").strip()
+    if not tier_clean:
+        return [dict(r) for r in cpt_rows]
+    selected = [
+        dict(r)
+        for r in cpt_rows
+        if str(r.get("quality_tier") or "").strip() == tier_clean
+        and str(r.get("text") or "").strip()
+    ]
+    if not selected:
+        raise ValueError(
+            f"CPT main filter selected 0 rows for cpt_filter_tier={tier_clean!r} "
+            f"(total_cpt_rows={len(cpt_rows)})."
+        )
+    return selected
+
+
+def load_sft_replay_examples(replay_path: Path) -> list[dict[str, Any]]:
+    """Load ChatML SFT self-distillation / general replay JSONL while preserving `<think>...</think>` verbatim.
+
+    Each JSONL record must contain `"messages"` (`list[{role, content}]`) ending in a non-empty
+    `"assistant"` turn and may optionally specify `"enable_thinking": true | false`.
+    If an assistant message carries `"reasoning_content"` without an inline `<think>` block, it is
+    wrapped into `<think>\\n{reasoning_content}\\n</think>\\n\\n{content}` without stripping reasoning.
+    """
+    path = Path(replay_path).resolve()
+    if not path.is_file():
+        raise FileNotFoundError(f"SFT replay JSONL not found: {path}")
+
+    examples: list[dict[str, Any]] = []
+    for row_idx, row in enumerate(read_jsonl(path)):
+        raw_msgs = row.get("messages")
+        if not isinstance(raw_msgs, Sequence) or isinstance(raw_msgs, (str, bytes)):
+            raise ValueError(f"SFT replay row {row_idx} missing list 'messages'")
+        norm_msgs: list[dict[str, str]] = []
+        has_inline_think = False
+        for m in raw_msgs:
+            if not isinstance(m, Mapping):
+                continue
+            role = str(m.get("role") or "").strip().lower()
+            content = _normalize_lf(str(m.get("content") or ""))
+            reasoning = _normalize_lf(str(m.get("reasoning_content") or "")).strip()
+            if role == "assistant" and reasoning and "<think>" not in content:
+                content = f"<think>\n{reasoning}\n</think>\n\n{content.lstrip()}"
+            if role == "assistant" and ("<think>" in content or "</think>" in content):
+                has_inline_think = True
+            if role and content.strip():
+                norm_msgs.append({"role": role, "content": content})
+        if len(norm_msgs) < 2 or norm_msgs[-1]["role"] != "assistant":
+            continue
+
+        raw_think = row.get("enable_thinking")
+        if raw_think is None:
+            row_enable_thinking = True if has_inline_think else False
+        else:
+            row_enable_thinking = bool(raw_think)
+
+        examples.append(
+            {
+                "id": str(row.get("id") or f"sft_replay_{row_idx}"),
+                "task_type": str(row.get("task_type") or "general_replay"),
+                "messages": norm_msgs,
+                "enable_thinking": row_enable_thinking,
+                "is_replay": True,
+            }
+        )
+    return examples
+
+
+def mix_sft_with_replay(
+    moonbit_sft_examples: Sequence[Mapping[str, Any]],
+    sft_replay_examples: Sequence[Mapping[str, Any]],
+    *,
+    replay_ratio: float = 0.0,
+    seed: int = 42,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Deterministically interleave general/self-distilled SFT replay examples with MoonBit SFT.
+
+    Preserves per-record `enable_thinking` flags and any `<think>...</think>` blocks verbatim.
+    When `replay_ratio <= 0.0` or `sft_replay_examples` is empty, returns MoonBit SFT unchanged.
+    """
+    if not (0.0 <= float(replay_ratio) < 1.0):
+        raise ValueError(f"replay_ratio must be in [0.0, 1.0), got {replay_ratio!r}")
+
+    mb_items = [dict(ex) for ex in moonbit_sft_examples]
+    rep_items = [dict(ex) for ex in sft_replay_examples]
+    if not mb_items:
+        return [], {}
+    if float(replay_ratio) <= 0.0 or not rep_items:
+        return mb_items, {}
+
+    rng = random.Random(seed)
+    mb_shuffled = list(mb_items)
+    rng.shuffle(mb_shuffled)
+
+    n_mb = len(mb_shuffled)
+    n_rep = max(1, int(round(n_mb * (float(replay_ratio) / (1.0 - float(replay_ratio))))))
+
+    rep_pool = list(rep_items)
+    rng.shuffle(rep_pool)
+    selected_replay: list[dict[str, Any]] = []
+    while len(selected_replay) < n_rep:
+        rem = n_rep - len(selected_replay)
+        if rem >= len(rep_pool):
+            selected_replay.extend(dict(x) for x in rep_pool)
+            rng.shuffle(rep_pool)
+        else:
+            selected_replay.extend(dict(x) for x in rep_pool[:rem])
+
+    total_slots = n_mb + n_rep
+    mixed: list[dict[str, Any]] = []
+    mb_idx = 0
+    rep_idx = 0
+    rep_acc = 0
+    for _ in range(total_slots):
+        rep_acc += n_rep
+        if rep_acc >= total_slots and rep_idx < n_rep:
+            rep_acc -= total_slots
+            mixed.append(selected_replay[rep_idx])
+            rep_idx += 1
+        elif mb_idx < n_mb:
+            mixed.append(mb_shuffled[mb_idx])
+            mb_idx += 1
+        elif rep_idx < n_rep:
+            mixed.append(selected_replay[rep_idx])
+            rep_idx += 1
+
+    think_true = sum(1 for x in selected_replay if bool(x.get("enable_thinking", False)))
+    think_false = len(selected_replay) - think_true
+    telemetry: dict[str, Any] = {
+        "sft_replay_ratio_requested": round(float(replay_ratio), 4),
+        "moonbit_sft_count": n_mb,
+        "replay_pool_count": len(rep_items),
+        "replay_selected_count": len(selected_replay),
+        "replay_thinking_true_count": think_true,
+        "replay_thinking_false_count": think_false,
+        "mixed_total_count": len(mixed),
+        "effective_replay_ratio": round(len(selected_replay) / float(len(mixed)), 4),
+    }
+    return mixed, telemetry
+
+
+def scale_peft_lora_adapters(peft_model: Any, scale: float) -> int:
+    """Apply WiSE-FT LoRA delta scaling (`theta_merged = theta_0 + scale * delta_theta`) before merge.
+
+    Prefers scaling each PEFT `LoraLayer.scaling` entry in-place (zero precision loss / zero extra
+    allocation); falls back to scaling `lora_B` weights in-place for lightweight/mock adapters.
+    """
+    scale_f = float(scale)
+    if scale_f <= 0.0:
+        raise ValueError(f"merge_lora_scale must be > 0.0, got {scale!r}")
+    if math.isclose(scale_f, 1.0, rel_tol=1e-9, abs_tol=1e-9):
+        return 0
+
+    scaled_count = 0
+    if hasattr(peft_model, "modules") and callable(peft_model.modules):
+        try:
+            for mod in peft_model.modules():
+                sc_map = getattr(mod, "scaling", None)
+                if isinstance(sc_map, dict) and sc_map:
+                    for adapter_name, val in list(sc_map.items()):
+                        if isinstance(val, (int, float)) and not isinstance(val, bool):
+                            sc_map[adapter_name] = float(val) * scale_f
+                            scaled_count += 1
+        except Exception:
+            scaled_count = 0
+
+    if scaled_count > 0:
+        return scaled_count
+
+    if hasattr(peft_model, "named_parameters") and callable(peft_model.named_parameters):
+        for name, param in peft_model.named_parameters():
+            if "lora_b" in str(name).lower():
+                if hasattr(param, "data") and hasattr(param.data, "mul_"):
+                    param.data.mul_(scale_f)
+                    scaled_count += 1
+                elif hasattr(param, "mul_"):
+                    param.mul_(scale_f)
+                    scaled_count += 1
+                elif hasattr(param, "data"):
+                    param.data = param.data * scale_f
+                    scaled_count += 1
+    return scaled_count
 
 
 def select_cpt_annealing_rows(
@@ -2801,6 +3357,7 @@ class HfPeftTrlProxyRunner:
         messages: Sequence[Mapping[str, Any]],
         *,
         add_generation_prompt: bool = True,
+        enable_thinking: bool = False,
     ) -> str:
         """Format chat messages using `tokenizer.chat_template` when available, or deterministic fallback."""
         norm_msgs = [
@@ -2811,12 +3368,12 @@ class HfPeftTrlProxyRunner:
             for m in messages
         ]
         if getattr(tokenizer, "chat_template", None):
-            return str(
-                tokenizer.apply_chat_template(
-                    norm_msgs,
-                    tokenize=False,
-                    add_generation_prompt=add_generation_prompt,
-                )
+            return _safe_apply_chat_template(
+                tokenizer,
+                norm_msgs,
+                tokenize=False,
+                add_generation_prompt=add_generation_prompt,
+                enable_thinking=enable_thinking,
             )
         chunks = [f"### {m['role'].capitalize()}:\n{m['content']}" for m in norm_msgs]
         if add_generation_prompt:
@@ -2824,17 +3381,44 @@ class HfPeftTrlProxyRunner:
         return "\n\n".join(chunks)
 
     @classmethod
-    def _prepare_rl_prompt_for_grpo(cls, tokenizer: Any, prompt_obj: Any) -> Any:
-        """Keep conversational `list[dict]` prompts when `tokenizer.chat_template` is defined;
-        otherwise flatten to a deterministic string matching Stage 3 SFT fallback so TRL
-        `GRPOTrainer` never crashes on base checkpoints (`Seed-Coder-8B-Base`, `Gemma-4-12B`).
+    def _prepare_rl_prompt_for_grpo(
+        cls,
+        tokenizer: Any,
+        prompt_obj: Any,
+        *,
+        enable_thinking: bool = False,
+    ) -> Any:
+        """Prepare RLVR prompts for TRL `GRPOTrainer`:
+        - For thinking-capable chat templates (containing `enable_thinking`, e.g. Qwen3/Qwen3.5),
+          pre-render with `enable_thinking` so completions honor the exact thinking toggle.
+        - For standard non-thinking chat templates (e.g. Qwen2.5), keep conversational `list[dict]`.
+        - For base checkpoints without `chat_template` (`Seed-Coder-8B-Base`, `Gemma-4-12B`),
+          flatten deterministically to match Stage 3 SFT fallback.
         """
-        if getattr(tokenizer, "chat_template", None):
+        chat_tpl = getattr(tokenizer, "chat_template", None)
+        is_msg_seq = isinstance(prompt_obj, Sequence) and not isinstance(
+            prompt_obj, (str, bytes, bytearray)
+        )
+        if chat_tpl:
+            if is_msg_seq and "enable_thinking" in str(chat_tpl):
+                turns = [m for m in prompt_obj if isinstance(m, Mapping)]
+                if turns:
+                    return cls._render_chat_messages(
+                        tokenizer,
+                        turns,
+                        add_generation_prompt=True,
+                        enable_thinking=enable_thinking,
+                    )
             return prompt_obj
-        if isinstance(prompt_obj, Sequence) and not isinstance(prompt_obj, (str, bytes, bytearray)):
+        if is_msg_seq:
             turns = [m for m in prompt_obj if isinstance(m, Mapping)]
             if turns:
-                return cls._render_chat_messages(tokenizer, turns, add_generation_prompt=True)
+                return cls._render_chat_messages(
+                    tokenizer,
+                    turns,
+                    add_generation_prompt=True,
+                    enable_thinking=enable_thinking,
+                )
         return str(prompt_obj)
 
     @classmethod
@@ -2844,6 +3428,7 @@ class HfPeftTrlProxyRunner:
         task: HoldoutBenchmarkTask,
         *,
         use_chat_template: bool,
+        enable_thinking: bool = False,
     ) -> str:
         if not use_chat_template:
             return task.raw_prompt
@@ -2858,7 +3443,12 @@ class HfPeftTrlProxyRunner:
             },
             {"role": "user", "content": user_msg},
         ]
-        return cls._render_chat_messages(tokenizer, messages, add_generation_prompt=True)
+        return cls._render_chat_messages(
+            tokenizer,
+            messages,
+            add_generation_prompt=True,
+            enable_thinking=enable_thinking,
+        )
 
     @staticmethod
     def _bound_rl_prompt_scaffold_preview(
@@ -3007,6 +3597,7 @@ class HfPeftTrlProxyRunner:
 
         if isinstance(prompt_obj, str):
             gen_suffixes = (
+                "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
                 "<|im_end|>\n<|im_start|>assistant\n",
                 "<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n",
                 "<end_of_turn>\n<start_of_turn>model\n",
@@ -3090,7 +3681,10 @@ class HfPeftTrlProxyRunner:
 
         def _generate(task: HoldoutBenchmarkTask) -> str:
             prompt_str = self._build_holdout_prompt_text(
-                tokenizer, task, use_chat_template=use_chat_template
+                tokenizer,
+                task,
+                use_chat_template=use_chat_template,
+                enable_thinking=self.config.enable_thinking,
             )
             enc = tokenizer(
                 prompt_str,
@@ -3162,7 +3756,10 @@ class HfPeftTrlProxyRunner:
                         chunk = tasks[start : start + batch_size]
                         prompts = [
                             self._build_holdout_prompt_text(
-                                tokenizer, t, use_chat_template=use_chat_template
+                                tokenizer,
+                                t,
+                                use_chat_template=use_chat_template,
+                                enable_thinking=self.config.enable_thinking,
                             )
                             for t in chunk
                         ]
@@ -3221,7 +3818,10 @@ class HfPeftTrlProxyRunner:
                 {
                     "task_id": task.task_id,
                     "prompt": self._build_holdout_prompt_text(
-                        tokenizer, task, use_chat_template=use_chat_template
+                        tokenizer,
+                        task,
+                        use_chat_template=use_chat_template,
+                        enable_thinking=self.config.enable_thinking,
                     ),
                 }
                 for task in tasks
@@ -3261,6 +3861,8 @@ class HfPeftTrlProxyRunner:
                 cmd.extend(["--lora-path", str(Path(lora_adapter_dir).resolve())])
             if self.config.vllm_enforce_eager:
                 cmd.append("--enforce-eager")
+            if self.config.enable_thinking:
+                cmd.append("--enable-thinking")
 
             proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
             if proc.returncode != 0 or not out_jsonl.is_file():
@@ -3280,23 +3882,137 @@ class HfPeftTrlProxyRunner:
             return results
 
     @staticmethod
-    def _resolve_lora_target_modules(base_model: Any) -> list[str] | str:
-        """Return text-only regex target_modules for multimodal unified models (e.g. Gemma 4)
-        so LoRA never attaches unused adapters to vision/audio towers; standard list for CausalLMs.
+    def _inspect_model_tower_structure(
+        base_model: Any,
+    ) -> tuple[bool, bool, list[str]]:
+        """Inspect `base_model` via `named_modules()` and attributes to detect:
+        `(has_language_model_subtree, has_aux_towers, discovered_language_projections)`.
         """
-        proj_names = (
-            "q_proj",
-            "k_proj",
-            "v_proj",
-            "o_proj",
-            "gate_proj",
-            "up_proj",
-            "down_proj",
-        )
         inner_model = getattr(base_model, "model", None)
-        if hasattr(inner_model, "language_model") or hasattr(base_model, "language_model"):
-            return rf".*language_model.*\.({'|'.join(proj_names)})$"
-        return list(proj_names)
+        module_names: list[str] = []
+        if hasattr(base_model, "named_modules") and callable(base_model.named_modules):
+            try:
+                module_names = [str(n) for n, _ in base_model.named_modules() if n]
+            except Exception:
+                module_names = []
+
+        has_language_model_subtree = bool(
+            hasattr(inner_model, "language_model")
+            or hasattr(base_model, "language_model")
+            or any("language_model" in n.split(".") for n in module_names)
+        )
+        has_aux_towers = bool(
+            any(
+                hasattr(inner_model, aux) or hasattr(base_model, aux)
+                for aux in _FROZEN_AUX_SUBMODULE_NAMES
+            )
+            or any(
+                any(part in _FROZEN_AUX_SUBMODULE_NAMES for part in n.split("."))
+                for n in module_names
+            )
+        )
+
+        found_leaves: set[str] = set()
+        for mod_name in module_names:
+            parts = mod_name.split(".")
+            leaf = parts[-1]
+            if leaf in _FORBIDDEN_LORA_LEAVES:
+                continue
+            if any(part in _FROZEN_AUX_SUBMODULE_NAMES for part in parts):
+                continue
+            if has_language_model_subtree and "language_model" not in parts:
+                continue
+            if leaf in _ALL_LANGUAGE_LORA_PROJECTIONS:
+                found_leaves.add(leaf)
+
+        if found_leaves:
+            selected = [p for p in _ALL_LANGUAGE_LORA_PROJECTIONS if p in found_leaves]
+        else:
+            mtypes, _ = _extract_model_types_and_archs(None, model=base_model)
+            if any(mt.startswith("qwen3_5") for mt in mtypes):
+                selected = list(_ALL_LANGUAGE_LORA_PROJECTIONS)
+            else:
+                selected = list(_STANDARD_LORA_PROJECTIONS)
+        return has_language_model_subtree, has_aux_towers, selected
+
+    @classmethod
+    def _resolve_lora_target_modules(
+        cls,
+        base_model: Any,
+        *,
+        override: Sequence[str] | None = None,
+    ) -> list[str] | str:
+        """Return language-tower-only LoRA `target_modules` covering both full-attention/MLP
+        projections (`q/k/v/o/gate/up/down_proj`) and Gated DeltaNet projections
+        (`in_proj_qkv/in_proj_z/in_proj_a/in_proj_b/out_proj`), while strictly excluding
+        `model.visual.*`, `vision_tower.*`, `audio_tower.*`, `mtp.*`, `lm_head`, and `embed_tokens`.
+        """
+        if override:
+            return [str(x).strip() for x in override if str(x).strip()]
+        has_lang, has_aux, selected = cls._inspect_model_tower_structure(base_model)
+        proj_alt = "|".join(selected)
+        if has_lang:
+            return rf"^(?:.*\.)?language_model\..*\.({proj_alt})$"
+        if has_aux:
+            aux_alt = "|".join(sorted(_FROZEN_AUX_SUBMODULE_NAMES))
+            return rf"^(?!.*(?:^|\.)(?:{aux_alt})(?:\.|$)).*\.({proj_alt})$"
+        return list(selected)
+
+    @classmethod
+    def _resolve_lora_exclude_modules(cls, base_model: Any) -> str | None:
+        """Return a PEFT `exclude_modules` regex shielding auxiliary towers (`visual`, `mtp`, etc.),
+        `lm_head`, and `embed_tokens` on multimodal/hybrid architectures.
+        """
+        has_lang, has_aux, _ = cls._inspect_model_tower_structure(base_model)
+        if not (has_lang or has_aux):
+            return None
+        aux_alt = "|".join(sorted(_FROZEN_AUX_SUBMODULE_NAMES))
+        leaf_alt = "|".join(sorted(_FORBIDDEN_LORA_LEAVES))
+        return rf"^(?:.*\.)?(?:{aux_alt})(?:\..*|$)|^(?:.*\.)?(?:{leaf_alt})$"
+
+    @classmethod
+    def _build_lora_config(
+        cls,
+        peft_mod: Any,
+        base_model: Any,
+        config: ProxyTrainingConfig,
+    ) -> Any:
+        """Construct `peft.LoraConfig` with language-only `target_modules` and `exclude_modules`."""
+        kwargs: dict[str, Any] = {
+            "r": config.lora_r,
+            "lora_alpha": config.lora_alpha,
+            "lora_dropout": config.lora_dropout,
+            "bias": "none",
+            "task_type": "CAUSAL_LM",
+            "target_modules": cls._resolve_lora_target_modules(
+                base_model, override=config.lora_target_modules
+            ),
+        }
+        exclude_pat = cls._resolve_lora_exclude_modules(base_model)
+        if exclude_pat is not None:
+            supports_exclude = False
+            try:
+                sig_params = inspect.signature(peft_mod.LoraConfig.__init__).parameters
+                supports_exclude = "exclude_modules" in sig_params or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig_params.values()
+                )
+            except Exception:
+                dc_fields = getattr(peft_mod.LoraConfig, "__dataclass_fields__", None)
+                supports_exclude = isinstance(dc_fields, Mapping) and "exclude_modules" in dc_fields
+            if supports_exclude:
+                kwargs["exclude_modules"] = exclude_pat
+        return peft_mod.LoraConfig(**kwargs)
+
+    @staticmethod
+    def _resolve_merged_dir(
+        ckpt_root: Path,
+        merged_cache_dir: Path | None,
+        name: str,
+    ) -> Path:
+        """Resolve local merged weight directory (`merged_cache_dir / name` when configured, else `ckpt_root / name`)."""
+        if merged_cache_dir is not None:
+            return Path(merged_cache_dir).resolve() / name
+        return ckpt_root / name
 
     def _load_base_model(
         self,
@@ -3308,7 +4024,7 @@ class HfPeftTrlProxyRunner:
         model_path_override: str | None = None,
         load_in_4bit_override: bool | None = None,
     ) -> Any:
-        """Load causal LM (or multimodal unified LM like Gemma 4) with optional 4-bit QLoRA quantization."""
+        """Load causal LM or multimodal unified LM (`Qwen3.5`, `Gemma 4`) with optional 4-bit QLoRA quantization."""
         target_model = model_path_override or self.config.base_model
         effective_4bit = (
             self.config.load_in_4bit
@@ -3338,18 +4054,7 @@ class HfPeftTrlProxyRunner:
             else:
                 load_kwargs["torch_dtype"] = torch_dtype
 
-        try:
-            return transformers.AutoModelForCausalLM.from_pretrained(
-                target_model,
-                **load_kwargs,
-            )
-        except ValueError:
-            if hasattr(transformers, "AutoModelForImageTextToText"):
-                return transformers.AutoModelForImageTextToText.from_pretrained(
-                    target_model,
-                    **load_kwargs,
-                )
-            raise
+        return _load_pretrained_text_or_vlm_model(target_model, transformers, **load_kwargs)
 
     def _resolve_sandbox_pool_size(self) -> int:
         if int(self.config.sandbox_pool_size) > 0:
@@ -3523,13 +4228,16 @@ class HfPeftTrlProxyRunner:
         tokenizer: Any,
         messages: Sequence[Mapping[str, str]],
         max_seq_length: int,
+        *,
+        enable_thinking: bool = False,
     ) -> dict[str, list[int]] | None:
         """Tokenize single- or multi-turn SFT messages while masking prompt tokens with `-100`.
 
-        For multi-turn SFT samples (`len(messages) >= 5` or `>= 2` assistant turns), returns
-        `None` whenever the total token length exceeds `max_seq_length` so the caller filters
-        out the whole sample rather than mid-truncating away `system + user[0]` or `user[-1]`
-        compiler diagnostics.
+        Preserves `<think>...</think>` blocks verbatim when `enable_thinking=True` (e.g. for
+        self-distilled reasoning replay samples). For multi-turn SFT samples (`len(messages) >= 5`
+        or `>= 2` assistant turns), returns `None` whenever the total token length exceeds
+        `max_seq_length` so the caller filters out the whole sample rather than mid-truncating away
+        `system + user[0]` or `user[-1]` compiler diagnostics.
         """
         prefix_msgs = list(messages[:-1])
         assistant_content = messages[-1]["content"]
@@ -3539,11 +4247,19 @@ class HfPeftTrlProxyRunner:
         )
 
         if getattr(tokenizer, "chat_template", None):
-            prefix_text = tokenizer.apply_chat_template(
-                prefix_msgs, tokenize=False, add_generation_prompt=True
+            prefix_text = _safe_apply_chat_template(
+                tokenizer,
+                prefix_msgs,
+                tokenize=False,
+                add_generation_prompt=True,
+                enable_thinking=enable_thinking,
             )
-            full_text = tokenizer.apply_chat_template(
-                list(messages), tokenize=False, add_generation_prompt=False
+            full_text = _safe_apply_chat_template(
+                tokenizer,
+                list(messages),
+                tokenize=False,
+                add_generation_prompt=False,
+                enable_thinking=enable_thinking,
             )
             raw_prompt_ids = list(tokenizer.encode(prefix_text, add_special_tokens=False))
             full_ids = list(tokenizer.encode(full_text, add_special_tokens=False))
@@ -3599,12 +4315,25 @@ class HfPeftTrlProxyRunner:
         tokenizer: Any,
         sft_examples: Sequence[Mapping[str, Any]],
         max_seq_length: int,
+        *,
+        default_enable_thinking: bool = False,
     ) -> tuple[list[dict[str, list[int]]], int]:
-        """Encode SFT examples while filtering out any over-length multi-turn trajectories."""
+        """Encode SFT examples (honoring per-example `enable_thinking` flags) while filtering out
+        any over-length multi-turn trajectories.
+        """
         encoded_rows: list[dict[str, list[int]]] = []
         skipped_over_length = 0
         for ex in sft_examples:
-            enc = cls._encode_sft_masked_chat(tokenizer, ex["messages"], max_seq_length)
+            raw_th = ex.get("enable_thinking")
+            row_thinking = (
+                bool(raw_th) if raw_th is not None else bool(default_enable_thinking)
+            )
+            enc = cls._encode_sft_masked_chat(
+                tokenizer,
+                ex["messages"],
+                max_seq_length,
+                enable_thinking=row_thinking,
+            )
             if enc is None:
                 skipped_over_length += 1
                 continue
@@ -4004,6 +4733,7 @@ class HfPeftTrlProxyRunner:
             tokenizer=tokenizer,
             use_chat_template=self.config.baseline_use_chat_template,
             max_prompt_tokens=val_prompt_budget,
+            enable_thinking=self.config.enable_thinking,
         )
 
         use_bf16, use_fp16, torch_dtype = self._resolve_cuda_amp_and_dtype(self.config, torch)
@@ -4069,6 +4799,7 @@ class HfPeftTrlProxyRunner:
         holdout_tasks: Sequence[HoldoutBenchmarkTask] | None = None,
         holdout_config_path: Path | None = None,
         replay_texts: Sequence[str] = (),
+        sft_replay_examples: Sequence[Mapping[str, Any]] = (),
         pool: SnippetSandboxPool | None = None,
     ) -> ProxyAblationVerdict:
         """Execute full 4-stage proxy ablation (`Baseline` -> `+CPT` -> `+SFT` -> `+RLVR`) on GPU."""
@@ -4084,7 +4815,22 @@ class HfPeftTrlProxyRunner:
             os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 
         splits = load_staging_corpus_splits(staging_dir)
-        sft_examples = prepare_sft_chat_examples(splits.sft_rows)
+        moonbit_sft_examples = prepare_sft_chat_examples(splits.sft_rows)
+        loaded_sft_replay: list[dict[str, Any]] = [dict(x) for x in sft_replay_examples]
+        if self.config.sft_replay_jsonl is not None:
+            loaded_sft_replay.extend(load_sft_replay_examples(self.config.sft_replay_jsonl))
+        sft_examples, sft_replay_telemetry = mix_sft_with_replay(
+            moonbit_sft_examples,
+            loaded_sft_replay,
+            replay_ratio=self.config.sft_replay_ratio,
+            seed=self.config.seed,
+        )
+        if sft_replay_telemetry:
+            print(
+                f"[proxy_eval] Mixed SFT replay: {sft_replay_telemetry}",
+                file=sys.stderr,
+                flush=True,
+            )
 
         tokenizer = transformers.AutoTokenizer.from_pretrained(
             self.config.base_model, trust_remote_code=True
@@ -4098,12 +4844,14 @@ class HfPeftTrlProxyRunner:
             tokenizer=tokenizer,
             use_chat_template=False,
             max_prompt_tokens=val_prompt_budget,
+            enable_thinking=self.config.enable_thinking,
         )
         val_pairs_chat = prepare_rl_val_perplexity_pairs(
             splits.rl_val_rows,
             tokenizer=tokenizer,
             use_chat_template=True,
             max_prompt_tokens=val_prompt_budget,
+            enable_thinking=self.config.enable_thinking,
         )
         val_pairs_base = (
             val_pairs_chat if self.config.baseline_use_chat_template else val_pairs_raw
@@ -4189,39 +4937,79 @@ class HfPeftTrlProxyRunner:
             merged_dir: Path,
         ) -> Path:
             stop_ids = self._collect_stop_token_ids(tokenizer)
-            if (merged_dir / "config.json").is_file() or (merged_dir / "merged_complete.json").is_file():
+            target_scale = float(self.config.merge_lora_scale)
+            complete_marker = merged_dir / "merged_complete.json"
+            if complete_marker.is_file():
+                try:
+                    prev_meta = json.loads(complete_marker.read_text(encoding="utf-8-sig"))
+                    prev_scale = float(prev_meta.get("merge_lora_scale", 1.0))
+                except Exception:
+                    prev_scale = 1.0
+                if math.isclose(prev_scale, target_scale, rel_tol=1e-6, abs_tol=1e-6):
+                    self._sync_generation_config_eos_token_ids(merged_dir, stop_ids)
+                    return merged_dir
+            elif (merged_dir / "config.json").is_file() and math.isclose(
+                target_scale, 1.0, rel_tol=1e-6, abs_tol=1e-6
+            ):
                 self._sync_generation_config_eos_token_ids(merged_dir, stop_ids)
                 return merged_dir
             self._release_cuda_vram(model_holder, torch)
+            # Always reload clean unquantized BF16 base on CPU before merging (never merge into NF4!)
+            merge_dev_map: Any = (
+                "cpu"
+                if (
+                    self.config.load_in_4bit
+                    or self.config.grpo_load_in_4bit
+                    or dev_map is not None
+                )
+                else dev_map
+            )
             bf16_base = self._load_base_model(
                 transformers,
                 torch,
                 torch_dtype,
-                dev_map,
+                merge_dev_map,
                 model_path_override=base_model_path,
                 load_in_4bit_override=False,
             )
             peft_loaded = peft.PeftModel.from_pretrained(
                 bf16_base, str(adapter_dir), is_trainable=False
             )
+            if not math.isclose(target_scale, 1.0, rel_tol=1e-9, abs_tol=1e-9):
+                scaled_n = scale_peft_lora_adapters(peft_loaded, target_scale)
+                print(
+                    f"[proxy_eval] WiSE-FT LoRA merge scaling: scale={target_scale} "
+                    f"(scaled {scaled_n} adapter layer/param entries before merge_and_unload).",
+                    file=sys.stderr,
+                    flush=True,
+                )
             merged_model = peft_loaded.merge_and_unload()
             self._apply_stop_token_ids_to_model(merged_model, stop_ids)
             merged_dir.mkdir(parents=True, exist_ok=True)
             merged_model.save_pretrained(str(merged_dir))
-            self._sync_generation_config_eos_token_ids(
-                merged_dir, stop_ids, model=merged_model
-            )
             if hasattr(tokenizer, "save_pretrained"):
                 try:
                     tokenizer.save_pretrained(str(merged_dir))
                 except Exception:
                     pass
+            _copy_auxiliary_model_files(
+                base_model_path,
+                merged_dir,
+                transformers,
+                is_multimodal=_is_vlm_or_conditional_generation_config(
+                    getattr(merged_model, "config", None)
+                ),
+            )
+            self._sync_generation_config_eos_token_ids(
+                merged_dir, stop_ids, model=merged_model
+            )
             write_text_lf_nobom(
-                merged_dir / "merged_complete.json",
+                complete_marker,
                 json.dumps(
                     {
                         "base_model_path": base_model_path,
                         "adapter_dir": str(adapter_dir),
+                        "merge_lora_scale": target_scale,
                         "merged": True,
                     },
                     ensure_ascii=False,
@@ -4248,9 +5036,48 @@ class HfPeftTrlProxyRunner:
                     peft_model.enable_input_require_grads()
             return peft_model
 
-        has_liger = bool(
+        raw_has_liger = bool(
             torch.cuda.is_available() and importlib.util.find_spec("liger_kernel") is not None
         )
+        base_model_cfg = None
+        if hasattr(transformers, "AutoConfig") and hasattr(
+            transformers.AutoConfig, "from_pretrained"
+        ):
+            try:
+                base_model_cfg = transformers.AutoConfig.from_pretrained(
+                    self.config.base_model, trust_remote_code=True
+                )
+            except Exception:
+                base_model_cfg = None
+        has_liger, liger_skip_reason = should_enable_liger_kernel(
+            has_liger=raw_has_liger,
+            disable_liger=self.config.disable_liger,
+            model_config=base_model_cfg,
+        )
+        if raw_has_liger and not has_liger and liger_skip_reason:
+            print(
+                f"[proxy_eval] Skipping use_liger_kernel=True: {liger_skip_reason}.",
+                file=sys.stderr,
+                flush=True,
+            )
+
+        def _effective_use_liger(active_model: Any = None) -> bool:
+            if not has_liger:
+                return False
+            allow_liger, reason = should_enable_liger_kernel(
+                has_liger=has_liger,
+                disable_liger=self.config.disable_liger,
+                model_config=base_model_cfg,
+                model=active_model,
+            )
+            if not allow_liger and reason:
+                print(
+                    f"[proxy_eval] Skipping use_liger_kernel=True: {reason}.",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            return allow_liger
+
         ta_sig_params = inspect.signature(transformers.TrainingArguments.__init__).parameters
 
         def _run_with_pool(active_pool: SnippetSandboxPool) -> ProxyAblationVerdict:
@@ -4353,13 +5180,25 @@ class HfPeftTrlProxyRunner:
                                 and "gradient_checkpointing_kwargs" in ta_sig_params
                             ):
                                 kw["gradient_checkpointing_kwargs"] = {"use_reentrant": False}
-                            if has_liger and "use_liger_kernel" in ta_sig_params:
+                            if _effective_use_liger(model_holder.get("model")) and "use_liger_kernel" in ta_sig_params:
                                 kw["use_liger_kernel"] = True
                             return transformers.TrainingArguments(**kw)
 
+                        cpt_main_source_rows = select_cpt_main_rows(
+                            splits.cpt_rows,
+                            filter_tier=self.config.cpt_filter_tier,
+                        )
+                        if self.config.cpt_filter_tier:
+                            print(
+                                f"[proxy_eval] Filtered Stage 2A CPT rows to quality_tier="
+                                f"{self.config.cpt_filter_tier!r}: {len(cpt_main_source_rows)}/{len(splits.cpt_rows)} rows.",
+                                file=sys.stderr,
+                                flush=True,
+                            )
+
                         if not use_wsd_anneal:
                             cpt_ds, _ = self._build_cpt_tokenized_dataset(
-                                splits.cpt_rows,
+                                cpt_main_source_rows,
                                 tokenizer=tokenizer,
                                 datasets_mod=datasets_mod,
                                 fim_rate=effective_fim_rate,
@@ -4371,14 +5210,7 @@ class HfPeftTrlProxyRunner:
                                 seed=self.config.seed,
                             )
                             base_for_cpt = _ensure_base_loaded()
-                            lora_cfg = peft.LoraConfig(
-                                r=self.config.lora_r,
-                                lora_alpha=self.config.lora_alpha,
-                                lora_dropout=self.config.lora_dropout,
-                                bias="none",
-                                task_type="CAUSAL_LM",
-                                target_modules=self._resolve_lora_target_modules(base_for_cpt),
-                            )
+                            lora_cfg = self._build_lora_config(peft, base_for_cpt, self.config)
                             model_holder["model"] = _prepare_trainable_peft(
                                 peft.get_peft_model(base_for_cpt, lora_cfg)
                             )
@@ -4432,7 +5264,7 @@ class HfPeftTrlProxyRunner:
                                 )
                             else:
                                 cpt_main_ds, _ = self._build_cpt_tokenized_dataset(
-                                    splits.cpt_rows,
+                                    cpt_main_source_rows,
                                     tokenizer=tokenizer,
                                     datasets_mod=datasets_mod,
                                     fim_rate=effective_fim_rate,
@@ -4444,14 +5276,7 @@ class HfPeftTrlProxyRunner:
                                     seed=self.config.seed,
                                 )
                                 base_for_cpt = _ensure_base_loaded()
-                                lora_cfg = peft.LoraConfig(
-                                    r=self.config.lora_r,
-                                    lora_alpha=self.config.lora_alpha,
-                                    lora_dropout=self.config.lora_dropout,
-                                    bias="none",
-                                    task_type="CAUSAL_LM",
-                                    target_modules=self._resolve_lora_target_modules(base_for_cpt),
-                                )
+                                lora_cfg = self._build_lora_config(peft, base_for_cpt, self.config)
                                 model_holder["model"] = _prepare_trainable_peft(
                                     peft.get_peft_model(base_for_cpt, lora_cfg)
                                 )
@@ -4619,7 +5444,9 @@ class HfPeftTrlProxyRunner:
                     cpt_merged_dir = _ensure_merged_adapter_dir(
                         base_model_path=self.config.base_model,
                         adapter_dir=cpt_ckpt_dir,
-                        merged_dir=ckpt_root / "cpt_merged",
+                        merged_dir=self._resolve_merged_dir(
+                            ckpt_root, self.config.merged_cache_dir, "cpt_merged"
+                        ),
                     )
                     active_sft_base_model = str(cpt_merged_dir)
 
@@ -4652,14 +5479,7 @@ class HfPeftTrlProxyRunner:
                         base_for_sft = _reload_clean_base(
                             model_path_override=active_sft_base_model
                         )
-                        sft_lora_cfg = peft.LoraConfig(
-                            r=self.config.lora_r,
-                            lora_alpha=self.config.lora_alpha,
-                            lora_dropout=self.config.lora_dropout,
-                            bias="none",
-                            task_type="CAUSAL_LM",
-                            target_modules=self._resolve_lora_target_modules(base_for_sft),
-                        )
+                        sft_lora_cfg = self._build_lora_config(peft, base_for_sft, self.config)
                         model_holder["model"] = _prepare_trainable_peft(
                             peft.get_peft_model(base_for_sft, sft_lora_cfg)
                         )
@@ -4677,7 +5497,10 @@ class HfPeftTrlProxyRunner:
                     else:
                         model_holder["model"] = _prepare_trainable_peft(model_holder["model"])
                     sft_encoded, sft_skipped_over_len = self._encode_sft_dataset_masked_chat(
-                        tokenizer, sft_examples, self.config.max_seq_length
+                        tokenizer,
+                        sft_examples,
+                        self.config.max_seq_length,
+                        default_enable_thinking=self.config.enable_thinking,
                     )
                     if sft_skipped_over_len:
                         print(
@@ -4712,7 +5535,7 @@ class HfPeftTrlProxyRunner:
                         sft_args_kwargs["save_total_limit"] = int(self.config.save_total_limit)
                     if self.config.gradient_checkpointing and "gradient_checkpointing_kwargs" in ta_sig_params:
                         sft_args_kwargs["gradient_checkpointing_kwargs"] = {"use_reentrant": False}
-                    if has_liger and "use_liger_kernel" in ta_sig_params:
+                    if _effective_use_liger(model_holder.get("model")) and "use_liger_kernel" in ta_sig_params:
                         sft_args_kwargs["use_liger_kernel"] = True
                     sft_args = transformers.TrainingArguments(**sft_args_kwargs)
                     sft_trainer = transformers.Trainer(
@@ -4769,7 +5592,9 @@ class HfPeftTrlProxyRunner:
                     raise ImportError("trl is required when rlvr_max_steps > 0")
 
                 rl_ckpt_dir = ckpt_root / "plus_rlvr"
-                sft_merged_dir = ckpt_root / "sft_merged"
+                sft_merged_dir = self._resolve_merged_dir(
+                    ckpt_root, self.config.merged_cache_dir, "sft_merged"
+                )
                 rl_completed = self._is_stage_completed(rl_ckpt_dir)
                 cached_rlvr = (
                     self._load_cached_stage_metrics(
@@ -4842,14 +5667,7 @@ class HfPeftTrlProxyRunner:
                             model_path_override=rl_eval_base_model,
                             load_in_4bit_override=True,
                         )
-                        grpo_lora_cfg = peft.LoraConfig(
-                            r=self.config.lora_r,
-                            lora_alpha=self.config.lora_alpha,
-                            lora_dropout=self.config.lora_dropout,
-                            bias="none",
-                            task_type="CAUSAL_LM",
-                            target_modules=self._resolve_lora_target_modules(q4_base),
-                        )
+                        grpo_lora_cfg = self._build_lora_config(peft, q4_base, self.config)
                         model_holder["model"] = _prepare_trainable_peft(
                             peft.get_peft_model(q4_base, grpo_lora_cfg)
                         )
@@ -4940,7 +5758,9 @@ class HfPeftTrlProxyRunner:
                             max_prompt_tokens=max_rl_prompt_tokens,
                         )
                         prepared_prompt = self._prepare_rl_prompt_for_grpo(
-                            tokenizer, bounded_prompt
+                            tokenizer,
+                            bounded_prompt,
+                            enable_thinking=self.config.enable_thinking,
                         )
                         rl_records.append(
                             {
@@ -5005,8 +5825,12 @@ class HfPeftTrlProxyRunner:
                         grpo_kwargs["steps_per_generation"] = effective_num_gen
                     if self.config.gradient_checkpointing and "gradient_checkpointing_kwargs" in grpo_sig_params:
                         grpo_kwargs["gradient_checkpointing_kwargs"] = {"use_reentrant": False}
-                    if has_liger and "use_liger_kernel" in grpo_sig_params:
+                    if _effective_use_liger(model_holder.get("model")) and "use_liger_kernel" in grpo_sig_params:
                         grpo_kwargs["use_liger_kernel"] = True
+                    if "chat_template_kwargs" in grpo_sig_params:
+                        ct_kw = dict(grpo_kwargs.get("chat_template_kwargs") or {})
+                        ct_kw.setdefault("enable_thinking", bool(self.config.enable_thinking))
+                        grpo_kwargs["chat_template_kwargs"] = ct_kw
                     if (
                         self.config.use_vllm_grpo
                         and torch.cuda.is_available()
@@ -5245,6 +6069,7 @@ class HfPeftTrlProxyRunner:
                 rl_difficulty_filter=rl_difficulty_filter_summary,
                 rl_training_telemetry=rl_training_telemetry,
                 cpt_annealing_telemetry=cpt_annealing_telemetry,
+                sft_replay_telemetry=sft_replay_telemetry,
             )
             write_proxy_ablation_reports(verdict, out_root)
             return verdict

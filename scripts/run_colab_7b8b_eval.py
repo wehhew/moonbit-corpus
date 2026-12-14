@@ -145,7 +145,12 @@ def _mirror_to_drive(src_dir: Path, drive_dir: Path | None) -> None:
         return
     dst = Path(drive_dir).resolve()
     dst.mkdir(parents=True, exist_ok=True)
-    shutil.copytree(src_dir, dst, dirs_exist_ok=True)
+    shutil.copytree(
+        src_dir,
+        dst,
+        dirs_exist_ok=True,
+        ignore=shutil.ignore_patterns("cpt_merged", "sft_merged"),
+    )
 
 
 def _load_replay_texts(replay_jsonl: str | None) -> list[str]:
@@ -215,6 +220,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--per-device-train-batch-size", type=int, default=2, help="Per-device micro-batch size")
     parser.add_argument("--gradient-accumulation-steps", type=int, default=8, help="Gradient accumulation steps")
     parser.add_argument("--cpt-max-steps", type=int, default=800, help="CPT optimization steps (full mode)")
+    parser.add_argument("--cpt-filter-tier", default=None, help="Optional quality_tier filter for Stage 2A main CPT (e.g. tier1_verified)")
     parser.add_argument("--cpt-anneal-steps", type=int, default=0, help="Stage 2B WSD CPT annealing steps on high-quality tier (0 = disabled)")
     parser.add_argument("--cpt-anneal-learning-rate", type=float, default=None, help="Starting LR for Stage 2B CPT annealing (defaults to --learning-rate)")
     parser.add_argument("--cpt-anneal-scheduler", default="linear", choices=["linear", "cosine"], help="LR decay schedule for Stage 2B CPT annealing")
@@ -246,6 +252,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--skip-cpt", action="store_true", help="Skip Stage 2 CPT cleanly for SFT-only ablation")
     parser.add_argument("--baseline-use-chat-template", action="store_true", help="Evaluate baseline with chat template and chat-aligned val_ppl")
     parser.add_argument("--merge-cpt-before-sft", action="store_true", help="Merge CPT LoRA into BF16 base before SFT")
+    parser.add_argument("--merged-cache-dir", default=None, help="Optional fast local disk directory for large BF16 merged checkpoints (cpt_merged, sft_merged)")
+    parser.add_argument("--merge-lora-scale", type=float, default=1.0, help="WiSE-FT LoRA delta scaling multiplier applied before merge_and_unload (default: 1.0)")
+    parser.add_argument("--disable-liger", action="store_true", help="Force-disable Liger fused kernels (auto-disabled for qwen3_5, qwen3_5_moe, gemma4, and ForConditionalGeneration models)")
+    parser.add_argument("--enable-thinking", action="store_true", help="Enable thinking mode in chat templates / eval / RLVR prompts (default: False)")
+    parser.add_argument("--sft-replay-jsonl", default=None, help="Optional ChatML JSONL of general/self-distilled SFT replay examples (preserves <think> blocks)")
+    parser.add_argument("--sft-replay-ratio", type=float, default=0.0, help="Target general/self-distilled replay fraction in [0.0, 1.0) during Stage 3 SFT")
     parser.add_argument("--eval-batch-size", type=int, default=16, help="HF fallback eval batch size")
     parser.add_argument("--eval-num-samples", type=int, default=1, help="Number of completions per holdout task (pass@1 / pass@n)")
     parser.add_argument("--eval-temperature", type=float, default=0.0, help="Sampling temperature for holdout evaluation (0.0 for greedy)")
@@ -320,6 +332,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 vllm_gpu_memory_utilization=args.vllm_gpu_memory_utilization,
                 vllm_enforce_eager=bool(args.vllm_enforce_eager),
                 load_in_4bit=bool(args.load_in_4bit),
+                enable_thinking=bool(args.enable_thinking),
+                disable_liger=bool(args.disable_liger),
                 resume=not bool(args.no_resume),
                 sandbox_pool_size=args.sandbox_pool_size,
                 seed=args.seed,
@@ -387,6 +401,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             lora_r=args.lora_r,
             lora_alpha=args.lora_alpha,
             cpt_max_steps=args.cpt_max_steps,
+            cpt_filter_tier=args.cpt_filter_tier,
             cpt_anneal_steps=args.cpt_anneal_steps,
             cpt_anneal_learning_rate=args.cpt_anneal_learning_rate,
             cpt_anneal_scheduler=args.cpt_anneal_scheduler,
@@ -424,6 +439,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             skip_cpt=bool(args.skip_cpt),
             baseline_use_chat_template=bool(args.baseline_use_chat_template),
             merge_cpt_before_sft=bool(args.merge_cpt_before_sft),
+            merged_cache_dir=Path(args.merged_cache_dir) if args.merged_cache_dir else None,
+            merge_lora_scale=args.merge_lora_scale,
+            disable_liger=bool(args.disable_liger),
+            enable_thinking=bool(args.enable_thinking),
+            sft_replay_jsonl=Path(args.sft_replay_jsonl) if args.sft_replay_jsonl else None,
+            sft_replay_ratio=args.sft_replay_ratio,
             gradient_checkpointing=True,
             load_in_4bit=bool(args.load_in_4bit),
             max_eval_tasks=effective_eval_tasks,
