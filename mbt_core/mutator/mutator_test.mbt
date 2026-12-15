@@ -138,3 +138,114 @@ test "inject_compile_error produces exact expected edits for method, arity, matc
   assert_true(saw_try)
   assert_true(saw_vis)
 }
+
+///|
+test "inject_logic_bug cycles across all 7 semantic categories and preserves signatures" {
+  let src =
+    #|pub struct Counter {
+    #|  limit : Int
+    #|}
+    #|
+    #|pub fn Counter::count_valid(self : Counter, xs : Array[Int], strict : Bool) -> Int {
+    #|  let mut acc = 0
+    #|  let mut ok = true
+    #|  for x in xs {
+    #|    if x < self.limit && ok {
+    #|      acc = acc + 1
+    #|    } else {
+    #|      ok = false
+    #|      break
+    #|    }
+    #|  }
+    #|  if strict {
+    #|    acc
+    #|  } else {
+    #|    acc + 2
+    #|  }
+    #|}
+    #|
+    #|test "outside fn body must never be mutated" {
+    #|  let c : Counter = { limit: 10 }
+    #|  assert_eq(c.count_valid([1, 2, 3], true), 3)
+    #|}
+  let seen : Array[String] = []
+  for seed in 0..<14 {
+    match @mutator.inject_logic_bug(src, seed) {
+      Some(m) => {
+        assert_true(m.mutated_source != src)
+        // Signature and test block must remain untouched
+        assert_true(
+          m.mutated_source.contains(
+            "pub fn Counter::count_valid(self : Counter, xs : Array[Int], strict : Bool) -> Int {",
+          ),
+        )
+        assert_true(
+          m.mutated_source.contains(
+            "assert_eq(c.count_valid([1, 2, 3], true), 3)",
+          ),
+        )
+        // Safety bans: never emit #cfg, #warnings, abort/panic/todo, or legacy bang
+        assert_true(!m.mutated_source.contains("#cfg"))
+        assert_true(!m.mutated_source.contains("#warnings"))
+        assert_true(!m.mutated_source.contains("abort("))
+        assert_true(!m.mutated_source.contains("panic("))
+        assert_true(!m.mutated_source.contains("assert_eq!("))
+        seen.push(m.mutation_kind)
+      }
+      None => fail("expected logic bug mutation for seed \{seed}")
+    }
+  }
+  assert_true(seen.contains("comparison_boundary_flip"))
+  assert_true(seen.contains("boolean_op_flip"))
+  assert_true(seen.contains("bool_literal_flip"))
+  assert_true(seen.contains("arithmetic_sign_flip"))
+  assert_true(seen.contains("int_literal_off_by_one"))
+  assert_true(seen.contains("loop_control_flip"))
+  assert_true(seen.contains("cond_negate"))
+}
+
+///|
+test "inject_logic_bug supports TopImpl trait bodies and skips top-level/test/unsafe sites" {
+  let src =
+    #|pub struct BoxVal {
+    #|  v : Int
+    #|}
+    #|
+    #|pub impl Eq for BoxVal with equal(self, other) {
+    #|  self.v == other.v
+    #|}
+    #|
+    #|const LIMIT : Int = 5
+    #|
+    #|test "only test" {
+    #|  assert_eq(1 + 2 < 4, true)
+    #|}
+  match @mutator.inject_logic_bug(src, 0) {
+    Some(m) => {
+      assert_eq(m.mutation_kind, "comparison_boundary_flip")
+      assert_true(m.mutated_source.contains("self.v != other.v"))
+      assert_true(m.mutated_source.contains("const LIMIT : Int = 5"))
+      assert_true(m.mutated_source.contains("assert_eq(1 + 2 < 4, true)"))
+    }
+    None => fail("expected trait_impl body mutation")
+  }
+
+  // Test-only file with no fn/method/trait_impl must return None
+  let test_only =
+    #|const A : Int = 1 + 2
+    #|test "no fn" {
+    #|  assert_eq(A < 5 && true, true)
+    #|}
+  assert_true(@mutator.inject_logic_bug(test_only, 0) is None)
+
+  // Skip `if x is Some(v)`, string concat, and unary minus
+  let tricky =
+    #|pub fn greet(opt : String?) -> String {
+    #|  if opt is Some(name) {
+    #|    "hi " + name
+    #|  } else {
+    #|    "none"
+    #|  }
+    #|}
+  assert_true(@mutator.inject_logic_bug(tricky, 0) is None)
+}

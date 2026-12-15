@@ -1407,6 +1407,7 @@ class OpenAICompatibleEvalClient:
         api_key: str | None = None,
         api_key_env: str = "OPENAI_API_KEY",
         reasoning_budget: str | int | None = None,
+        enable_thinking: bool | None = None,
         stop: Sequence[str] | None = None,
         timeout_sec: float = 120.0,
         max_retries: int = 3,
@@ -1417,6 +1418,12 @@ class OpenAICompatibleEvalClient:
         self.base_url = base_url.strip() or "https://api.openai.com/v1"
         self._api_key = (api_key if api_key is not None else os.environ.get(api_key_env, "")).strip()
         self.thinking_enabled, self.reasoning_budget = parse_reasoning_budget(reasoning_budget)
+        if enable_thinking is not None:
+            self._explicit_enable_thinking: bool | None = bool(enable_thinking)
+        elif reasoning_budget is not None and str(reasoning_budget).strip() != "":
+            self._explicit_enable_thinking = bool(self.thinking_enabled)
+        else:
+            self._explicit_enable_thinking = None
         self.stop: tuple[str, ...] = tuple(str(s) for s in (stop or ()) if str(s))
         self.timeout_sec = float(timeout_sec)
         self.max_retries = max(1, int(max_retries))
@@ -1498,8 +1505,27 @@ class OpenAICompatibleEvalClient:
             payload["reasoning_effort"] = self.reasoning_budget
         elif isinstance(self.reasoning_budget, int) and self.reasoning_budget > 0:
             payload["reasoning"] = {"max_tokens": int(self.reasoning_budget)}
+        if self._explicit_enable_thinking is not None:
+            payload["chat_template_kwargs"] = {"enable_thinking": self._explicit_enable_thinking}
 
-        data = self._post_json(url, payload)
+        try:
+            data = self._post_json(url, payload)
+        except RuntimeError as exc:
+            err_text = str(exc)
+            if (
+                "chat_template_kwargs" in payload
+                and "HTTP 400" in err_text
+                and (
+                    "chat_template_kwargs" in err_text
+                    or "Unrecognized request argument" in err_text
+                    or "Extra inputs are not permitted" in err_text
+                )
+            ):
+                fallback_payload = dict(payload)
+                fallback_payload.pop("chat_template_kwargs", None)
+                data = self._post_json(url, fallback_payload)
+            else:
+                raise
         choices = data.get("choices") or []
         if not choices or not isinstance(choices[0], Mapping):
             return ""

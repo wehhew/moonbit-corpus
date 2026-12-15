@@ -10,7 +10,7 @@ from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping
 
 
 def _resolve_lora_rank(lora_dir: Path, fallback_rank: int) -> int:
@@ -30,6 +30,63 @@ def _resolve_lora_rank(lora_dir: Path, fallback_rank: int) -> int:
     return pow2
 
 
+def _render_worker_prompt(
+    row: Mapping[str, Any],
+    tokenizer: Any,
+    *,
+    enable_thinking: bool | None = None,
+) -> str:
+    """Render conversational `{messages}` or list-valued `prompt` via `apply_chat_template`
+    (omitting `enable_thinking` when `None`, passing `<bool>` with `TypeError` fallback when
+    explicitly set), or return pre-rendered string verbatim.
+    """
+    raw_msgs = row.get("messages")
+    if raw_msgs is None and isinstance(row.get("prompt"), list):
+        raw_msgs = row.get("prompt")
+    if isinstance(raw_msgs, list) and raw_msgs:
+        norm_msgs = [
+            {
+                "role": str(m.get("role", "user")).strip().lower(),
+                "content": str(m.get("content", "")),
+            }
+            for m in raw_msgs
+            if isinstance(m, Mapping)
+        ]
+        tok_for_tpl = tokenizer
+        if tok_for_tpl is not None and not getattr(tok_for_tpl, "chat_template", None) and hasattr(tok_for_tpl, "tokenizer"):
+            tok_for_tpl = getattr(tok_for_tpl, "tokenizer")
+        if norm_msgs and tok_for_tpl is not None and getattr(tok_for_tpl, "chat_template", None):
+            if enable_thinking is None:
+                return str(
+                    tok_for_tpl.apply_chat_template(
+                        norm_msgs,
+                        tokenize=False,
+                        add_generation_prompt=True,
+                    )
+                )
+            try:
+                return str(
+                    tok_for_tpl.apply_chat_template(
+                        norm_msgs,
+                        tokenize=False,
+                        add_generation_prompt=True,
+                        enable_thinking=bool(enable_thinking),
+                    )
+                )
+            except TypeError:
+                return str(
+                    tok_for_tpl.apply_chat_template(
+                        norm_msgs,
+                        tokenize=False,
+                        add_generation_prompt=True,
+                    )
+                )
+        chunks = [f"### {m['role'].capitalize()}:\n{m['content']}" for m in norm_msgs]
+        chunks.append("### Assistant:\n")
+        return "\n\n".join(chunks)
+    return str(row.get("prompt", ""))
+
+
 def _truncate_prompts_to_budget(
     prompts: list[str],
     tokenizer: Any,
@@ -37,6 +94,8 @@ def _truncate_prompts_to_budget(
 ) -> list[str]:
     if max_prompt_tokens <= 0 or tokenizer is None:
         return prompts
+    if not hasattr(tokenizer, "encode") and hasattr(tokenizer, "tokenizer"):
+        tokenizer = getattr(tokenizer, "tokenizer")
     bos_tok = getattr(tokenizer, "bos_token", None)
     adds_bos = bool(getattr(tokenizer, "add_bos_token", False))
     bounded: list[str] = []
@@ -85,6 +144,12 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Disable CUDA graph capture for faster startup or lower memory",
     )
+    parser.add_argument(
+        "--enable-thinking",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Explicitly set chat-template enable_thinking (omit by default for backward compatibility)",
+    )
     args = parser.parse_args(argv)
 
     from vllm import LLM, SamplingParams
@@ -93,7 +158,7 @@ def main(argv: list[str] | None = None) -> int:
     out_path = Path(args.output_jsonl)
 
     task_ids: list[str] = []
-    prompts: list[str] = []
+    raw_rows: list[dict[str, Any]] = []
     with in_path.open("r", encoding="utf-8") as fh:
         for line in fh:
             line = line.strip()
@@ -101,9 +166,9 @@ def main(argv: list[str] | None = None) -> int:
                 continue
             row = json.loads(line)
             task_ids.append(str(row["task_id"]))
-            prompts.append(str(row["prompt"]))
+            raw_rows.append(row)
 
-    if not prompts:
+    if not raw_rows:
         out_path.parent.mkdir(parents=True, exist_ok=True)
         out_path.write_text("", encoding="utf-8")
         return 0
@@ -139,6 +204,10 @@ def main(argv: list[str] | None = None) -> int:
         tok = llm.get_tokenizer()
     except Exception:
         tok = None
+    prompts = [
+        _render_worker_prompt(row, tok, enable_thinking=args.enable_thinking)
+        for row in raw_rows
+    ]
     safe_prompts = _truncate_prompts_to_budget(prompts, tok, max_prompt_tokens)
 
     num_samples = max(1, int(args.num_samples))

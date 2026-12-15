@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 from collections import Counter, deque
 from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, ThreadPoolExecutor, as_completed, wait
+from dataclasses import replace
 import gc
 import json
 import os
@@ -47,8 +48,10 @@ if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
 from mbcorpus.builders.cpt_builder import (  # noqa: E402
+    DEFAULT_CPT_CHECK_TIMEOUT_SEC,
     CptCorpusBuilder,
     CptCorpusRecord,
+    load_cpt_builder_config,
 )
 from mbcorpus.builders.rl_builder import (  # noqa: E402
     RlvrTaskRecord,
@@ -994,7 +997,47 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--rl-max-tasks-per-candidate",
         type=int,
         default=8,
-        help="Max admitted RLVR tasks per RL-exclusive module.",
+        help="Max admitted RLVR tasks per RL-exclusive module (interleaved round-robin across files).",
+    )
+    p.add_argument(
+        "--rl-disable-multi-fn-fallback",
+        action="store_true",
+        help="Disable controlled cohesive 2-5 fn fallback for files with 0 single-fn RLVR tasks.",
+    )
+    p.add_argument(
+        "--rl-no-round-robin",
+        action="store_true",
+        help="Disable cross-file round-robin ordering when applying --rl-max-tasks-per-candidate.",
+    )
+    p.add_argument(
+        "--max-repo-bytes",
+        type=int,
+        default=2_097_152,
+        help="Anti-dominance per-repository CPT byte cap in bytes (default: 2097152 = 2 MiB; 0 = unlimited).",
+    )
+    p.add_argument(
+        "--cpt-check-timeout",
+        type=float,
+        default=DEFAULT_CPT_CHECK_TIMEOUT_SEC,
+        help="Per-module static `moon check --frozen` timeout in seconds during Stage 3 CPT (default: 90.0).",
+    )
+    p.add_argument(
+        "--cpt-mooncakes-cache-dir",
+        type=Path,
+        default=None,
+        help="Optional audited read-only `.mooncakes/` dependency cache directory mounted during Stage 3 CPT static check.",
+    )
+    p.add_argument(
+        "--cpt-allowed-external-deps",
+        type=str,
+        default=None,
+        help="Optional comma-separated module names or path to a JSON allowlist (`safe_allowed_external_deps` / list) for Stage 3 CPT read-only dep mounting.",
+    )
+    p.add_argument(
+        "--pinned-clusters-manifest",
+        type=Path,
+        default=None,
+        help="Optional prior cluster_routing.parquet or JSON lock manifest to freeze rl_val and existing cluster boundaries.",
     )
     p.add_argument(
         "--no-resume",
@@ -1592,7 +1635,10 @@ def run_full_harvest(args: argparse.Namespace) -> dict[str, Any]:
             )
             cand_dir_map[cid_docs] = {"kind": "docs", "docs": verified_docs_list}
 
-        router_cfg = load_split_router_config()
+        pinned_manifest = getattr(args, "pinned_clusters_manifest", None)
+        router_cfg = load_split_router_config(
+            pinned_clusters_manifest=Path(pinned_manifest).resolve() if pinned_manifest else None
+        )
         s2_workers = min(max(1, int(getattr(args, "stage2_workers", 2) or 2)), max(1, workers))
         total_specs = len(stage2_specs)
         s2_ckpt_path = checkpoints_dir / "stage2_stream.jsonl"
@@ -1737,13 +1783,53 @@ def run_full_harvest(args: argparse.Namespace) -> dict[str, Any]:
     s3_lock = threading.Lock()
     tls = threading.local()
 
+    cpt_check_timeout = float(getattr(args, "cpt_check_timeout", DEFAULT_CPT_CHECK_TIMEOUT_SEC))
+    cpt_mooncakes_cache_dir = getattr(args, "cpt_mooncakes_cache_dir", None)
+    raw_cpt_allowed_deps = getattr(args, "cpt_allowed_external_deps", None)
+    cpt_allowed_external_deps: frozenset[str] | None = None
+    if raw_cpt_allowed_deps:
+        raw_str = str(raw_cpt_allowed_deps).strip()
+        cand_path = Path(raw_str)
+        if cand_path.is_file():
+            loaded_wl = json.loads(read_text_bom_safe(cand_path))
+            if isinstance(loaded_wl, Mapping):
+                wl_items = (
+                    loaded_wl.get("safe_allowed_external_deps")
+                    or loaded_wl.get("allowed_external_deps")
+                    or loaded_wl.get("modules")
+                    or ()
+                )
+            elif isinstance(loaded_wl, list):
+                wl_items = loaded_wl
+            else:
+                wl_items = ()
+            cpt_allowed_external_deps = frozenset(
+                str(item.get("module") if isinstance(item, Mapping) else item).strip()
+                for item in wl_items
+                if (isinstance(item, Mapping) and item.get("module")) or (isinstance(item, str) and item.strip())
+            )
+        else:
+            cpt_allowed_external_deps = frozenset(
+                tok.strip() for tok in raw_str.split(",") if tok.strip()
+            )
+
+    cpt_cfg = replace(
+        load_cpt_builder_config(),
+        max_repo_bytes=max(0, int(getattr(args, "max_repo_bytes", 2_097_152))),
+        check_timeout_sec=cpt_check_timeout,
+        mooncakes_cache_dir=Path(cpt_mooncakes_cache_dir).resolve() if cpt_mooncakes_cache_dir else None,
+        allowed_external_deps=cpt_allowed_external_deps,
+    )
+
     def _get_thread_cpt_builder() -> CptCorpusBuilder:
         b = getattr(tls, "cpt_builder", None)
         if b is None:
             t_bridge = MbtCoreBridge(repo_root=REPO_ROOT)
-            t_runner = ModuleWorkspaceRunner(bridge=t_bridge, timeout_sec=60.0)
+            t_runner = ModuleWorkspaceRunner(bridge=t_bridge, timeout_sec=cpt_cfg.check_timeout_sec)
             t_migrator = SafeSyntaxMigrator(bridge=t_bridge)
-            b = CptCorpusBuilder(bridge=t_bridge, runner=t_runner, migrator=t_migrator)
+            b = CptCorpusBuilder(
+                config=cpt_cfg, bridge=t_bridge, runner=t_runner, migrator=t_migrator
+            )
             tls.cpt_builder = b
         return b
 
@@ -1756,6 +1842,7 @@ def run_full_harvest(args: argparse.Namespace) -> dict[str, Any]:
 
     module_cpt_work: list[tuple[dict[str, Any], dict[str, Any]]] = []
     main_cpt_builder = CptCorpusBuilder(
+        config=cpt_cfg,
         bridge=main_bridge,
         runner=main_runner,
         migrator=SafeSyntaxMigrator(bridge=main_bridge),
@@ -2218,6 +2305,8 @@ def run_full_harvest(args: argparse.Namespace) -> dict[str, Any]:
                 pool=rl_pool,
                 bridge=t_bridge,
                 max_tasks_per_candidate=int(args.rl_max_tasks_per_candidate),
+                enable_multi_fn_fallback=not bool(getattr(args, "rl_disable_multi_fn_fallback", False)),
+                round_robin_by_file=not bool(getattr(args, "rl_no_round_robin", False)),
             )
             rej_counts = dict(Counter(rej.reason for rej in b_res.rejected))
             payload = {

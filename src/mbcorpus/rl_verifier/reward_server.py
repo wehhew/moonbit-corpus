@@ -26,6 +26,11 @@ from mbcorpus._resources import (
 )
 from mbcorpus.io_utils import EXCLUDED_DIRS, force_rmtree, read_text_bom_safe, write_text_lf_nobom
 from mbcorpus.mbt_bridge import MbtCoreBridge, find_moon_binaries
+from mbcorpus.toolchain.mooncakes_deps import (
+    parse_moon_mod_external_deps,
+    resolve_offline_mooncakes_deps,
+    sync_worker_mooncakes_mount,
+)
 from mbcorpus.toolchain.snippet_pool import resolve_sandbox_wasm_target
 from mbcorpus.toolchain.win_job import run_bounded_subprocess
 
@@ -174,6 +179,8 @@ class RewardVerifierConfig:
     allow_non_empty_wasm_policy: bool = False
     pool_dir: Path | None = None
     repo_root: Path = field(default_factory=lambda: _DEFAULT_REPO_ROOT)
+    mooncakes_cache_dir: Path | None = None
+    allowed_external_deps: frozenset[str] | None = None
 
     def __post_init__(self) -> None:
         if self.pool_size < 1:
@@ -196,6 +203,18 @@ class RewardVerifierConfig:
         object.__setattr__(self, "repo_root", Path(self.repo_root).resolve())
         if self.pool_dir is not None:
             object.__setattr__(self, "pool_dir", Path(self.pool_dir).resolve())
+        if self.mooncakes_cache_dir is not None:
+            object.__setattr__(
+                self,
+                "mooncakes_cache_dir",
+                Path(self.mooncakes_cache_dir).resolve(),
+            )
+        if self.allowed_external_deps is not None:
+            object.__setattr__(
+                self,
+                "allowed_external_deps",
+                frozenset(str(d).strip() for d in self.allowed_external_deps if str(d).strip()),
+            )
 
         validated_policy = validate_wasm_policy_file(
             Path(self.wasm_policy_path),
@@ -269,8 +288,14 @@ class RewardVerifierConfig:
             "pool_dir": default_pool_dir,
             "repo_root": root,
         }
+        if rl_sec.get("mooncakes_cache_dir"):
+            params["mooncakes_cache_dir"] = Path(str(rl_sec["mooncakes_cache_dir"]))
+        if rl_sec.get("allowed_external_deps") is not None:
+            params["allowed_external_deps"] = frozenset(
+                str(x).strip() for x in rl_sec["allowed_external_deps"] if str(x).strip()
+            )
         for key, value in overrides.items():
-            if value is not None or key == "pool_dir":
+            if value is not None or key in ("pool_dir", "mooncakes_cache_dir", "allowed_external_deps"):
                 params[key] = value
         return cls(**params)
 
@@ -788,6 +813,7 @@ class RlvrRewardVerifier:
         self._pool_init_lock = threading.Lock()
         self._pool_initialized = False
         self._workers: queue.Queue[Path] = queue.Queue()
+        self._worker_deps_sig: dict[Path, str] = {}
         self._pool_dir: Path | None = self.config.pool_dir
 
         self._cache_lock = threading.Lock()
@@ -864,6 +890,17 @@ class RlvrRewardVerifier:
                         {},
                         "quarantined_scaffold_build_hook",
                     )
+                if k_base in ("moon.mod", "moon.mod.json"):
+                    parsed_deps = parse_moon_mod_external_deps(norm_v)
+                    if parsed_deps.invalid_specs:
+                        return (
+                            False,
+                            norm_target,
+                            test_rel_path,
+                            "",
+                            {},
+                            f"invalid_external_dep_spec:{parsed_deps.invalid_specs[0]}",
+                        )
             clean_scaffolds[safe_k] = norm_v
 
         norm_pub = _normalize_lf(public_tests or "").strip("\n")
@@ -905,6 +942,7 @@ class RlvrRewardVerifier:
             for idx in range(self.config.pool_size):
                 wdir = self._pool_dir / f"worker_{idx:02d}"
                 self._init_worker_dir(wdir, moon_bin)
+                self._worker_deps_sig[wdir] = ""
                 self._workers.put(wdir)
 
             self._pool_initialized = True
@@ -968,18 +1006,28 @@ class RlvrRewardVerifier:
                 failures.append(obj)
         return failures
 
-    def _count_outline_tests(self, wdir: Path, moon_bin: Path, *, target: str = "wasm") -> int:
+    def _count_outline_tests(
+        self,
+        wdir: Path,
+        moon_bin: Path,
+        *,
+        target: str = "wasm",
+        pkg_selector: str | None = None,
+    ) -> int:
+        cmd = [
+            str(moon_bin),
+            "-C",
+            str(wdir),
+            "test",
+            "--frozen",
+            "--target",
+            target,
+            "--outline",
+        ]
+        if pkg_selector:
+            cmd.append(pkg_selector)
         res = run_bounded_subprocess(
-            [
-                str(moon_bin),
-                "-C",
-                str(wdir),
-                "test",
-                "--frozen",
-                "--target",
-                target,
-                "--outline",
-            ],
+            cmd,
             timeout_sec=self.config.test_timeout_sec,
             memory_limit_mb=self.config.memory_limit_mb,
             max_output_bytes=self.config.max_output_bytes,
@@ -1063,10 +1111,45 @@ class RlvrRewardVerifier:
                         anticheat_violations=["quarantined_scaffold_build_hook"],
                     )
 
+        mod_text_for_deps = str(
+            clean_scaffolds.get("moon.mod") or clean_scaffolds.get("moon.mod.json") or ""
+        )
+        deps_plan = resolve_offline_mooncakes_deps(
+            mod_text_for_deps,
+            cache_dir=self.config.mooncakes_cache_dir,
+            allowed_deps=self.config.allowed_external_deps,
+        )
+        if deps_plan.has_security_violation:
+            return BackendExecutionOutcome(
+                compile_passed=False,
+                tests_passed=False,
+                anticheat_passed=False,
+                returncode=-2,
+                expected_test_count=expected_test_count or 0,
+                executed_outline_count=0,
+                anticheat_violations=[deps_plan.error or "disallowed_external_dep"],
+                stderr=deps_plan.error or "disallowed_external_dep",
+            )
+        if not deps_plan.ok:
+            return BackendExecutionOutcome(
+                compile_passed=False,
+                tests_passed=False,
+                anticheat_passed=True,
+                returncode=-1,
+                expected_test_count=expected_test_count or 0,
+                executed_outline_count=0,
+                stderr=deps_plan.error or "missing_offline_dep",
+            )
+
         wdir = self._workers.get()
         try:
             wdir_resolved = wdir.resolve()
             self._reset_worker_sources(wdir)
+            self._worker_deps_sig[wdir] = sync_worker_mooncakes_mount(
+                wdir_resolved,
+                deps_plan,
+                prev_sig=self._worker_deps_sig.get(wdir, ""),
+            )
 
             for sc_rel, sc_body in clean_scaffolds.items():
                 sc_dest = (wdir_resolved / sc_rel).resolve()
@@ -1103,6 +1186,12 @@ class RlvrRewardVerifier:
             write_text_lf_nobom(target_dest, extracted_code)
             write_text_lf_nobom(test_dest, combined_tests)
             wasm_target = resolve_sandbox_wasm_target(clean_scaffolds)
+            pkg_parent = str(PurePosixPath(norm_target_file).parent)
+            pkg_selector = (
+                ("." if pkg_parent in ("", ".") else pkg_parent)
+                if deps_plan.mounts
+                else None
+            )
 
             # Layer 2: Strict zero-warning Wasm compilation under Win32 Job Object + env scrubbing.
             check_cmd = [
@@ -1111,12 +1200,15 @@ class RlvrRewardVerifier:
                 str(wdir_resolved),
                 "check",
                 "--frozen",
+                "--no-mbti",
                 "--deny-warn",
                 "--target",
                 wasm_target,
             ]
             if not blackbox:
                 check_cmd.extend(["--warn-list", "-test_unqualified_package"])
+            if pkg_selector:
+                check_cmd.append(pkg_selector)
 
             chk = run_bounded_subprocess(
                 check_cmd,
@@ -1139,7 +1231,12 @@ class RlvrRewardVerifier:
                 )
 
             # Layer 3: Exact `--outline` test entry verification (`K > 0`).
-            outline_count = self._count_outline_tests(wdir_resolved, self._moon_bin, target=wasm_target)
+            outline_count = self._count_outline_tests(
+                wdir_resolved,
+                self._moon_bin,
+                target=wasm_target,
+                pkg_selector=pkg_selector,
+            )
             target_expected = (
                 int(expected_test_count) if expected_test_count is not None else outline_count
             )
@@ -1171,6 +1268,8 @@ class RlvrRewardVerifier:
                 "--wasm-policy",
                 str(self.wasm_policy_path),
             ]
+            if pkg_selector:
+                test_cmd.append(pkg_selector)
             tst = run_bounded_subprocess(
                 test_cmd,
                 timeout_sec=self.config.test_timeout_sec,
@@ -1396,6 +1495,10 @@ class RlvrRewardVerifier:
                 "scaffold_files": sorted(clean_scaffolds.items()),
                 "reward_mode": active_mode,
                 "compile_bonus": effective_bonus,
+                "mooncakes_cache_dir": str(self.config.mooncakes_cache_dir or ""),
+                "allowed_external_deps": sorted(self.config.allowed_external_deps)
+                if self.config.allowed_external_deps is not None
+                else None,
             },
             sort_keys=True,
             separators=(",", ":"),

@@ -112,6 +112,23 @@ fn expr_as_string(expr : @moon_config.Expr) -> String? {
 }
 
 ///|
+fn expr_as_string_array(expr : @moon_config.Expr) -> Array[String]? {
+  match expr {
+    Array(items~, ..) => {
+      let out : Array[String] = []
+      for item in items {
+        match item {
+          String(str~, ..) => out.push(str)
+          _ => return None
+        }
+      }
+      Some(out)
+    }
+    _ => None
+  }
+}
+
+///|
 fn parse_mod_dep_spec(spec : String) -> (String, String) {
   match spec.rev_find("@") {
     Some(idx) =>
@@ -172,6 +189,17 @@ pub fn inspect_module_config(
             }
             match obj.get("supported-targets") {
               Some(String(s)) => supported_targets = s
+              Some(Array(items)) => {
+                let parts : Array[String] = []
+                for item in items {
+                  if item is String(s) {
+                    parts.push(s)
+                  }
+                }
+                if !parts.is_empty() {
+                  supported_targets = parts.join(",")
+                }
+              }
               _ => ()
             }
             match obj.get("deps") {
@@ -194,10 +222,11 @@ pub fn inspect_module_config(
         }
     }
   } else {
-    let res = @moon_config.parse_moon_mod(name=filename, validate=true, content)
+    let res = @moon_config.parse_moon_mod(name=filename, validate=false, content)
     for e in res.diagnostics.errors {
       errors.push(e.msg)
     }
+    let mut has_valid_supported_targets_array = false
     let stmts = res.ast.0
     for stmt in stmts {
       match stmt {
@@ -230,8 +259,13 @@ pub fn inspect_module_config(
                 preferred_target = s
               }
             "supported-targets" | "supported_targets" =>
-              if expr_as_string(field.value) is Some(s) {
-                supported_targets = s
+              match expr_as_string(field.value) {
+                Some(s) => supported_targets = s
+                None =>
+                  if expr_as_string_array(field.value) is Some(arr) {
+                    supported_targets = arr.join(",")
+                    has_valid_supported_targets_array = true
+                  }
               }
             "deps" =>
               if field.value is Map(fields~, ..) {
@@ -247,6 +281,14 @@ pub fn inspect_module_config(
         }
         Expr(e) => scan_expr_dangers(e, "expr", reasons)
       }
+    }
+    let val_diag = @moon_config.validate_moon_mod(res.ast)
+    for e in val_diag.errors {
+      if has_valid_supported_targets_array &&
+        e.msg == "Invalid configuration `supported_targets` in moon.mod file." {
+        continue
+      }
+      errors.push(e.msg)
     }
   }
 

@@ -169,6 +169,14 @@ def _cmd_proxy_eval(args: argparse.Namespace) -> int:
             lora_r=int(getattr(args, "lora_r", 16)),
             lora_alpha=int(getattr(args, "lora_alpha", 32)),
             cpt_max_steps=args.cpt_max_steps,
+            cpt_filter_tier=getattr(args, "cpt_filter_tier", None),
+            cpt_anneal_steps=int(getattr(args, "cpt_anneal_steps", 0)),
+            cpt_anneal_learning_rate=getattr(args, "cpt_anneal_learning_rate", None),
+            cpt_anneal_scheduler=str(getattr(args, "cpt_anneal_scheduler", "linear")),
+            cpt_anneal_tier=str(getattr(args, "cpt_anneal_tier", "tier1_verified")),
+            cpt_anneal_include_docs=bool(getattr(args, "cpt_anneal_include_docs", False)),
+            cpt_anneal_replay_ratio=getattr(args, "cpt_anneal_replay_ratio", None),
+            cpt_anneal_fim_rate=getattr(args, "cpt_anneal_fim_rate", None),
             sft_max_steps=args.sft_max_steps,
             rlvr_max_steps=args.rlvr_max_steps,
             learning_rate=float(getattr(args, "learning_rate", 2e-4)),
@@ -183,6 +191,26 @@ def _cmd_proxy_eval(args: argparse.Namespace) -> int:
             grpo_load_in_4bit=bool(getattr(args, "grpo_load_in_4bit", False)),
             grpo_optim=getattr(args, "grpo_optim", None),
             grpo_grad_accum=getattr(args, "grpo_grad_accum", None),
+            grpo_loss_type=str(getattr(args, "grpo_loss_type", "grpo")),
+            grpo_beta=getattr(args, "grpo_beta", None),
+            grpo_num_iterations=int(getattr(args, "grpo_num_iterations", 1)),
+            grpo_epsilon=getattr(args, "grpo_epsilon", None),
+            grpo_epsilon_high=getattr(args, "grpo_epsilon_high", None),
+            grpo_scale_rewards=getattr(args, "grpo_scale_rewards", None),
+            grpo_mask_truncated_completions=bool(
+                getattr(args, "grpo_mask_truncated_completions", False)
+            ),
+            grpo_cast_lm_head_to_fp32=bool(getattr(args, "grpo_cast_lm_head_to_fp32", False)),
+            grpo_filter_zero_std_groups=bool(
+                getattr(args, "grpo_filter_zero_std_groups", False)
+            ),
+            rl_pass_rate_manifest=(
+                Path(args.rl_pass_rate_manifest)
+                if getattr(args, "rl_pass_rate_manifest", None)
+                else None
+            ),
+            rl_min_pass_rate=getattr(args, "rl_min_pass_rate", None),
+            rl_max_pass_rate=getattr(args, "rl_max_pass_rate", None),
             gradient_checkpointing=bool(getattr(args, "gradient_checkpointing", False)),
             max_eval_tasks=getattr(args, "max_eval_tasks", None),
             eval_batch_size=int(getattr(args, "eval_batch_size", 16)),
@@ -204,6 +232,20 @@ def _cmd_proxy_eval(args: argparse.Namespace) -> int:
             skip_cpt=bool(getattr(args, "skip_cpt", False)),
             baseline_use_chat_template=bool(getattr(args, "baseline_use_chat_template", False)),
             merge_cpt_before_sft=bool(getattr(args, "merge_cpt_before_sft", False)),
+            merged_cache_dir=(
+                Path(args.merged_cache_dir)
+                if getattr(args, "merged_cache_dir", None)
+                else None
+            ),
+            merge_lora_scale=float(getattr(args, "merge_lora_scale", 1.0)),
+            disable_liger=bool(getattr(args, "disable_liger", False)),
+            enable_thinking=getattr(args, "enable_thinking", None),
+            sft_replay_jsonl=(
+                Path(args.sft_replay_jsonl)
+                if getattr(args, "sft_replay_jsonl", None)
+                else None
+            ),
+            sft_replay_ratio=float(getattr(args, "sft_replay_ratio", 0.0)),
             save_steps=int(getattr(args, "save_steps", 0)),
             cpt_save_steps=getattr(args, "cpt_save_steps", None),
             sft_save_steps=getattr(args, "sft_save_steps", None),
@@ -291,12 +333,28 @@ def _cmd_precheck_incoming(args: argparse.Namespace) -> int:
 
     index = PrecheckIndex.load(Path(args.index).resolve())
     results = []
+    allow_upgrade = bool(getattr(args, "allow_version_upgrade", False))
+    routing_path = (
+        Path(args.cluster_routing).resolve()
+        if getattr(args, "cluster_routing", "")
+        else None
+    )
+    target_stage = str(getattr(args, "target_stage", "auto") or "auto")
+    holdout_yaml = (
+        Path(args.holdout_yaml).resolve()
+        if getattr(args, "holdout_yaml", "")
+        else None
+    )
+
     if getattr(args, "sources_yaml", ""):
         results.extend(
             precheck_sources_yaml(
                 Path(args.sources_yaml).resolve(),
                 index,
                 licenses_yaml=Path(args.licenses_yaml).resolve() if getattr(args, "licenses_yaml", "") else None,
+                allow_version_upgrade=allow_upgrade,
+                cluster_routing_path=routing_path,
+                target_stage="cpt_cluster" if target_stage == "auto" else target_stage,
             )
         )
     if getattr(args, "incoming_dir", ""):
@@ -305,10 +363,14 @@ def _cmd_precheck_incoming(args: argparse.Namespace) -> int:
                 Path(args.incoming_dir).resolve(),
                 index,
                 fork_ratio_threshold=float(args.fork_threshold),
+                allow_version_upgrade=allow_upgrade,
+                cluster_routing_path=routing_path,
+                target_stage=target_stage,
+                holdout_yaml=holdout_yaml,
             )
         )
 
-    accepted = [r for r in results if r.status in ("accept", "accept_partial")]
+    accepted = [r for r in results if r.status in ("accept", "accept_partial", "accept_upgrade")]
     rejected = [r for r in results if r.status == "reject"]
     payload = {
         "total_candidates": len(results),
@@ -623,6 +685,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_prx.add_argument("--grpo-load-in-4bit", action="store_true", help="Enable BF16 SFT -> 4-bit NF4 QLoRA GRPO -> BF16 eval weight handoff (incompatible with --use-vllm-grpo)")
     p_prx.add_argument("--grpo-optim", default=None, help="Optional GRPO optimizer name (e.g. paged_adamw_8bit; auto-selected when --grpo-load-in-4bit is enabled)")
     p_prx.add_argument("--grpo-grad-accum", type=int, default=None, help="Explicit GRPO gradient_accumulation_steps overriding the default scaling formula")
+    p_prx.add_argument("--grpo-loss-type", default="grpo", choices=["grpo", "cispo", "dr_grpo", "dapo", "bnpo"], help="TRL GRPO/CISPO loss objective (Colab production CISPO recommends trl>=1.18.0)")
+    p_prx.add_argument("--grpo-beta", type=float, default=None, help="KL penalty beta for GRPO/CISPO (0.0 recommended for CISPO/DAPO)")
+    p_prx.add_argument("--grpo-num-iterations", type=int, default=1, help="Policy optimization epochs per rollout batch (2 recommended for CISPO)")
+    p_prx.add_argument("--grpo-epsilon", type=float, default=None, help="Lower clipping epsilon for GRPO/CISPO")
+    p_prx.add_argument("--grpo-epsilon-high", type=float, default=None, help="Upper clipping epsilon (auto-set to 5.0 when --grpo-loss-type=cispo if omitted)")
+    p_prx.add_argument("--grpo-scale-rewards", default=None, choices=["group", "batch", "none", "true", "false"], help="TRL reward scaling mode (auto-adapted for str/bool TRL versions)")
+    p_prx.add_argument("--grpo-mask-truncated-completions", action="store_true", help="Mask truncated completions from RLVR policy loss")
+    p_prx.add_argument("--grpo-cast-lm-head-to-fp32", action="store_true", help="Cast lm_head logits to fp32 during RLVR (mutually exclusive with lm_head in LoRA targets)")
+    p_prx.add_argument("--grpo-filter-zero-std-groups", action="store_true", help="Enable FilteredCISPOTrainer to mask dead zero-variance groups and adjust num_items_in_batch")
+    p_prx.add_argument("--rl-pass-rate-manifest", default=None, help="Optional JSON/JSONL difficulty calibration manifest mapping task_id -> pass_rate")
+    p_prx.add_argument("--rl-min-pass-rate", type=float, default=None, help="Minimum offline pass_rate to retain in rl_train (e.g. 0.125 for 1/8)")
+    p_prx.add_argument("--rl-max-pass-rate", type=float, default=None, help="Maximum offline pass_rate to retain in rl_train (e.g. 0.875 for 7/8)")
     p_prx.add_argument("--no-bf16", action="store_true", help="Disable BF16 mixed precision")
     p_prx.add_argument("--no-fp16", action="store_true", help="Disable FP16 fallback on non-BF16 GPUs (e.g. Colab T4)")
     p_prx.add_argument("--load-in-4bit", action="store_true", help="Enable 4-bit NF4 QLoRA loading (e.g. 12B on 40GB)")
@@ -640,6 +714,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_prx.add_argument("--skip-cpt", action="store_true", help="Skip Stage 2 CPT cleanly for SFT-only ablation (never runs Trainer with max_steps=0)")
     p_prx.add_argument("--baseline-use-chat-template", action="store_true", help="Evaluate baseline with chat template and chat-aligned val_ppl")
     p_prx.add_argument("--merge-cpt-before-sft", action="store_true", help="Merge CPT LoRA into a persisted BF16 base directory before attaching a fresh SFT LoRA")
+    p_prx.add_argument("--merged-cache-dir", default=None, help="Optional fast local disk directory for large BF16 merged checkpoints (cpt_merged, sft_merged) so they are kept out of Drive/output_dir")
+    p_prx.add_argument("--merge-lora-scale", type=float, default=1.0, help="WiSE-FT LoRA delta scaling multiplier applied before merge_and_unload (e.g. 0.7 / 0.85 / 1.0)")
+    p_prx.add_argument("--disable-liger", action="store_true", help="Force-disable Liger fused kernels (auto-disabled for qwen3_5, qwen3_5_moe, gemma4, and ForConditionalGeneration models)")
+    p_prx.add_argument("--enable-thinking", action=argparse.BooleanOptionalAction, default=None, help="Explicitly set enable_thinking in chat templates / eval / RLVR (omit by default for backward compatibility)")
+    p_prx.add_argument("--cpt-filter-tier", default=None, help="Optional quality_tier filter for Stage 2A main CPT (e.g. tier1_verified)")
+    p_prx.add_argument("--sft-replay-jsonl", default=None, help="Optional ChatML JSONL of general/self-distilled SFT replay examples (preserves <think> blocks)")
+    p_prx.add_argument("--sft-replay-ratio", type=float, default=0.0, help="Target general/self-distilled replay fraction in [0.0, 1.0) during Stage 3 SFT")
     p_prx.add_argument("--save-steps", type=int, default=0, help="Default step checkpoint interval across stages (0 = disable step checkpoints)")
     p_prx.add_argument("--cpt-save-steps", type=int, default=None, help="Optional CPT step checkpoint interval override (e.g. 100)")
     p_prx.add_argument("--sft-save-steps", type=int, default=None, help="Optional SFT step checkpoint interval override (e.g. 50)")
@@ -651,6 +732,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_prx.add_argument("--sandbox-pool-size", type=int, default=0, help="Parallel MoonBit Wasm sandbox worker count (0 = auto)")
     p_prx.add_argument("--baseline-only", action="store_true", help="Evaluate ONLY the untouched base model on holdouts and rl_val")
     p_prx.add_argument("--cpt-max-steps", type=int, default=200, help="LoRA CPT steps")
+    p_prx.add_argument("--cpt-anneal-steps", type=int, default=0, help="Stage 2B WSD CPT annealing steps on high-quality tier (0 = disabled)")
+    p_prx.add_argument("--cpt-anneal-learning-rate", type=float, default=None, help="Starting LR for Stage 2B CPT annealing (defaults to --learning-rate)")
+    p_prx.add_argument("--cpt-anneal-scheduler", default="linear", choices=["linear", "cosine"], help="LR decay schedule for Stage 2B CPT annealing")
+    p_prx.add_argument("--cpt-anneal-tier", default="tier1_verified", help="quality_tier filter for Stage 2B CPT annealing")
+    p_prx.add_argument("--cpt-anneal-include-docs", action="store_true", help="Include cpt_docs_cc_by_sa official docs in Stage 2B CPT annealing")
+    p_prx.add_argument("--cpt-anneal-replay-ratio", type=float, default=None, help="Optional replay_ratio override for Stage 2B CPT annealing")
+    p_prx.add_argument("--cpt-anneal-fim-rate", type=float, default=None, help="Optional FIM rate override for Stage 2B CPT annealing")
     p_prx.add_argument("--sft-max-steps", type=int, default=200, help="LoRA SFT steps")
     p_prx.add_argument("--rlvr-max-steps", type=int, default=60, help="TRL GRPO steps")
     p_prx.add_argument("--seed", type=int, default=42, help="Random seed")
@@ -682,6 +770,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_pre.add_argument("--incoming-dir", default="", help="Local drop-in bundle directory containing <owner>__<repo>/ folders")
     p_pre.add_argument("--licenses-yaml", default="", help="Optional path to configs/licenses.yaml")
     p_pre.add_argument("--fork-threshold", type=float, default=0.80, help="Duplicate file ratio threshold to reject whole Fork repo (default: 0.80)")
+    p_pre.add_argument("--allow-version-upgrade", action="store_true", help="Allow already-ingested mooncakes modules to upgrade strictly in-place within their original repo_cluster_id and assigned_cluster (with mandatory 3-layer holdout decontamination)")
+    p_pre.add_argument("--cluster-routing", default="", help="Optional cluster_routing.parquet / JSON lock manifest providing exact (repo_cluster_id, assigned_cluster, rl_subsplit) bindings for --allow-version-upgrade")
+    p_pre.add_argument("--target-stage", choices=["auto", "cpt_cluster", "rl_exclusive_cluster"], default="auto", help="Requested destination stage for --allow-version-upgrade (rejects cross-stage migration)")
+    p_pre.add_argument("--holdout-yaml", default="", help="Optional path to configs/holdout_benchmarks.yaml for upgrade decontamination")
     p_pre.add_argument("--output-dir", default="", help="Optional directory to write precheck_report.json and precheck_summary.md")
     p_pre.add_argument("--fail-on-reject", action="store_true", help="Exit with code 1 if any candidate is rejected (for CI gates)")
     p_pre.set_defaults(func=_cmd_precheck_incoming)

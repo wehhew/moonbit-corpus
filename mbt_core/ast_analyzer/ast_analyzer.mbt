@@ -34,6 +34,10 @@ pub(all) struct SymbolItem {
   decl_end_byte : Int32
   body_start_byte : Int32
   body_end_byte : Int32
+  owner_type : String
+  trait_name : String
+  self_type : String
+  method_name : String
 }
 
 ///|
@@ -260,6 +264,57 @@ fn is_builtin_type_name(u : String) -> Bool {
 }
 
 ///|
+fn format_long_ident(id : @syntax.LongIdent) -> String {
+  match id {
+    @syntax.LongIdent::Ident(name~) => name
+    @syntax.LongIdent::Dot(pkg~, id~) => "@\{pkg}.\{id}"
+  }
+}
+
+///|
+fn format_type_name(tn : @syntax.TypeName) -> String {
+  format_long_ident(tn.name)
+}
+
+///|
+fn format_type_expr(ty : @syntax.Type) -> String {
+  match ty {
+    @syntax.Type::Name(constr_id~, tys~, ..) => {
+      let base = format_long_ident(constr_id.id)
+      let args : Array[String] = []
+      for t in tys {
+        args.push(format_type_expr(t))
+      }
+      if args.is_empty() {
+        base
+      } else {
+        let joined = args.join(", ")
+        "\{base}[\{joined}]"
+      }
+    }
+    @syntax.Type::Option(ty=inner, ..) => "\{format_type_expr(inner)}?"
+    @syntax.Type::Tuple(tys~, ..) => {
+      let args : Array[String] = []
+      for t in tys {
+        args.push(format_type_expr(t))
+      }
+      let joined = args.join(", ")
+      "(\{joined})"
+    }
+    @syntax.Type::Object(cid) => "&\{format_long_ident(cid.id)}"
+    @syntax.Type::Arrow(args~, res~, ..) => {
+      let arg_strs : Array[String] = []
+      for a in args {
+        arg_strs.push(format_type_expr(a))
+      }
+      let joined = arg_strs.join(", ")
+      "(\{joined}) -> \{format_type_expr(res)}"
+    }
+    @syntax.Type::Any(..) => "_"
+  }
+}
+
+///|
 pub fn analyze_source(filename~ : String, source~ : String) -> SourceAnalysis {
   let (cnum_to_u16, cnum_to_u8) = build_offset_tables(source)
   let max_cnum = cnum_to_u8.length()
@@ -445,18 +500,14 @@ pub fn analyze_source(filename~ : String, source~ : String) -> SourceAnalysis {
         let (ds_b, de_b, ds_u16, de_u16) = map_loc_bytes(loc)
         let raw_decl = source[ds_u16:de_u16].to_owned()
         let sig = extract_header_slice(raw_decl)
-        let full_name = match fun_decl.type_name {
-          Some(_) => {
-            let (_, _, ts_u16, te_u16) = map_loc_bytes(fun_decl.name.loc)
-            let prefix = source[ds_u16:te_u16].to_owned()
-            match prefix.find("fn ") {
-              Some(fn_idx) => prefix[fn_idx + 3:].trim(chars=" ").to_owned()
-              None => source[ts_u16:te_u16].to_owned()
-            }
+        let m_name = fun_decl.name.name
+        let (owner_type, full_name, kind) = match fun_decl.type_name {
+          Some(tn) => {
+            let owner = format_type_name(tn)
+            (owner, "\{owner}::\{m_name}", "method")
           }
-          None => fun_decl.name.name
+          None => ("", m_name, "fn")
         }
-        let kind = if fun_decl.type_name is Some(_) { "method" } else { "fn" }
         let is_pub = fun_decl.vis is @syntax.Visibility::Pub(..)
         let has_raise = !(fun_decl.error_type is @syntax.ErrorType::NoErrorType ||
           fun_decl.error_type is @syntax.ErrorType::Noraise(..))
@@ -491,6 +542,76 @@ pub fn analyze_source(filename~ : String, source~ : String) -> SourceAnalysis {
           decl_end_byte: de_b,
           body_start_byte: bs_b,
           body_end_byte: be_b,
+          owner_type,
+          trait_name: "",
+          self_type: owner_type,
+          method_name: if owner_type.is_empty() { "" } else { m_name },
+        })
+      }
+      @syntax.Impl::TopImpl(
+        self_ty~,
+        trait_~,
+        method_name~,
+        err_ty~,
+        body~,
+        vis~,
+        loc~,
+        attrs~,
+        doc~,
+        ..
+      ) => {
+        let (ds_b, de_b, ds_u16, de_u16) = map_loc_bytes(loc)
+        let raw_decl = source[ds_u16:de_u16].to_owned()
+        let sig = extract_header_slice(raw_decl)
+        let tr_name = format_type_name(trait_)
+        let st_name = match self_ty {
+          Some(st) => format_type_expr(st)
+          None => ""
+        }
+        let m_name = method_name.name
+        let full_name = if st_name.is_empty() {
+          "\{tr_name}::\{m_name}"
+        } else {
+          "\{tr_name}::\{st_name}::\{m_name}"
+        }
+        let is_pub = vis is @syntax.Visibility::Pub(..)
+        let has_raise = !(err_ty is @syntax.ErrorType::NoErrorType ||
+          err_ty is @syntax.ErrorType::Noraise(..))
+        let mut bs_b = -1
+        let mut be_b = -1
+        if body is @syntax.DeclBody::DeclBody(expr~) {
+          let bloc = @syntax.loc_of_expression(expr)
+          let (b0, b1, _, _) = map_loc_bytes(bloc)
+          bs_b = b0
+          be_b = b1
+          if b1 > b0 {
+            fim_spans.push({
+              kind: "trait_impl_body",
+              name: full_name,
+              start_byte: b0,
+              end_byte: b1,
+            })
+          }
+        }
+        symbols.push({
+          kind: "trait_impl",
+          name: full_name,
+          is_pub,
+          is_async: false,
+          has_raise,
+          is_deprecated: has_deprecated_attr(attrs),
+          signature: sig,
+          docstring: clean_docstring(doc),
+          start_line: loc.start.lnum,
+          end_line: loc.end.lnum,
+          decl_start_byte: ds_b,
+          decl_end_byte: de_b,
+          body_start_byte: bs_b,
+          body_end_byte: be_b,
+          owner_type: st_name,
+          trait_name: tr_name,
+          self_type: st_name,
+          method_name: m_name,
         })
       }
       @syntax.Impl::TopTypeDef(td) => {
@@ -498,6 +619,7 @@ pub fn analyze_source(filename~ : String, source~ : String) -> SourceAnalysis {
         let raw_decl = source[ds_u16:de_u16].to_owned()
         let kind = match td.components {
           @syntax.TypeDesc::Record(..) => "struct"
+          @syntax.TypeDesc::TupleStruct(_) => "struct"
           @syntax.TypeDesc::Variant(_) => "enum"
           @syntax.TypeDesc::Error(_) => "suberror"
           _ => "type"
@@ -525,6 +647,10 @@ pub fn analyze_source(filename~ : String, source~ : String) -> SourceAnalysis {
           decl_end_byte: de_b,
           body_start_byte: -1,
           body_end_byte: -1,
+          owner_type: "",
+          trait_name: "",
+          self_type: "",
+          method_name: "",
         })
       }
       @syntax.Impl::TopTrait(tr) => {
@@ -545,6 +671,10 @@ pub fn analyze_source(filename~ : String, source~ : String) -> SourceAnalysis {
           decl_end_byte: de_b,
           body_start_byte: -1,
           body_end_byte: -1,
+          owner_type: "",
+          trait_name: "",
+          self_type: "",
+          method_name: "",
         })
       }
       @syntax.Impl::TopTest(expr~, name~, loc~, attrs~, doc~, ..) => {
@@ -570,6 +700,10 @@ pub fn analyze_source(filename~ : String, source~ : String) -> SourceAnalysis {
           decl_end_byte: de_b,
           body_start_byte: bs_b,
           body_end_byte: be_b,
+          owner_type: "",
+          trait_name: "",
+          self_type: "",
+          method_name: "",
         })
       }
       _ => ()

@@ -5,7 +5,7 @@
 > 经编译器与 Wasm 沙箱严格验证的 **MoonBit 1.0** 大模型训练语料流水线（**CPT**、单轮与多轮自修复 **SFT**、可验证 **RLVR**），完全基于官方与社区宽松协议开源 MoonBit 仓库构建。
 
 [![在线评测看板](https://img.shields.io/badge/Dashboard-在线实测看板-2563EB?style=flat&logo=googlechrome&logoColor=white)](https://wehhew.github.io/moonbit-corpus-site/)
-[![Hugging Face 数据集 v1.5](https://img.shields.io/badge/Hugging_Face-Datasets_v1.5-FFD21E?style=flat&logo=huggingface&logoColor=black)](https://huggingface.co/datasets/wehhew/moonbit-corpus)
+[![Hugging Face 数据集 v1.5.1](https://img.shields.io/badge/Hugging_Face-Datasets_v1.5.1_(210M_tok)-FFD21E?style=flat&logo=huggingface&logoColor=black)](https://huggingface.co/datasets/wehhew/moonbit-corpus)
 [![v1.5 GGUF (4.46 GiB)](https://img.shields.io/badge/Ollama_GGUF-v1.5_Q4__K__M-0EA5E9?style=flat)](https://huggingface.co/wehhew/Qwen2.5-Coder-7B-MoonBit-1.5-GGUF)
 [![魔搭社区镜像](https://img.shields.io/badge/ModelScope-魔搭镜像-624AFF?style=flat)](https://modelscope.cn/datasets/wehhew/moonbit-corpus)
 [![爱发电赞助](https://img.shields.io/badge/爱发电-支持算力-946CE6?style=flat)](https://afdian.com/a/wehhew)
@@ -18,13 +18,17 @@
 
 ![Seed-Coder-8B 裸基线 vs 喂入 moonbit-corpus 左右分屏编译与单测实录](docs/assets/before_after_demo.gif)
 
-`moonbit-corpus` 用来构建一套可复现、无污染、经工具链验证的训练语料，目标是让大模型真正掌握 **MoonBit 1.0**（`moonc v1.0.0-rc1+`）。项目提供 5 层质量门禁、零泄露多轮 `moonc` 评测工具（`mbcorpus eval-bench`）、零权限 Wasm RLVR 奖励服务（原生兼容 `verl` 与 `TRL GRPOTrainer`），以及内嵌配置与 `mbt_core` Wasm 核心的独立 Python 包（`pip install .` 开箱即用）。
+`moonbit-corpus` 用来构建一套可复现、无污染、经工具链验证的训练语料，目标是让大模型真正掌握 **MoonBit 1.0**（`moonc v1.0.0-rc1+`）。项目提供 5 层质量门禁、零泄露多轮 `moonc` 评测工具（`mbcorpus eval-bench`）、零权限 Wasm RLVR 奖励服务（原生兼容 `verl` 与 `TRL GRPOTrainer` / **CISPO**）、两阶段 WSD `tier1_verified` CPT 退火、`Qwen3.5-27B` 多模态混合架构无损微调支持，以及内嵌配置与 `mbt_core` Wasm 核心的独立 Python 包（`pip install .` 开箱即用）。
+
+> **`v1.5.1` 发版说明（语料与工具链重磅升级）**：`v1.5.1` 将公开 MoonBit 1.0 语料规模扩充至 **`210.43M` CPT tokens（`4.42×` v1.5.0）**、**`89.94M` `tier1_verified` 原生验真精品语料（`5.09×`）**、**`7,462` 条 SFT（`1.65×`）** 与 **`1,056` 道 `rl_train` + `36` 道冻结 `rl_val`（`2.79×`，`1,092/1,092` 100% `{}` 零权限 Wasm 实机通过、0 超时）**，并同步合入 CISPO、离线 `.mooncakes/` 挂载、SWE-smith 逻辑 Bug-Fix RLVR 与 WSD 退火引擎。下方已公开发布的 7B GGUF/LoRA 模型权重（`52.04%` BF16 / `51.09%` Q4_K_M）仍为 **`v1.5.0` 训练版本**，后续获得 80GB 算力后将基于 `v1.5.1` 语料冲刺 `v2.0`（`Qwen3.5-27B` + CISPO）。
 
 ---
 
-## 1. `v1.5.0` 核心实测结果（736 题锁定评测 · 全链路 0 泄露）
+## 1. `v1.5.0` 模型核心实测结果（736 题锁定评测 · 全链路 0 泄露）
 
-全部在真实 **MoonBit 1.0 Wasm 沙箱** 中跑完 **736 道锁定保留题**（`HumanEval` 154、`MBPP` 355、`McEval-Hard` 227），统一 BF16 精度对齐、附带配对精确 McNemar 统计显著性检验；多轮修复严格零泄露（`check_impl_only` 绝不挂载 `*_wbtest.mbt` 或泄露任何测试断言）。训后全量去污复检确认 **`leaked_training_docs = 0`**、SFT/RL 全链路 **`#cfg = 0`**。
+全部在真实 **MoonBit 1.0 Wasm 沙箱** 中跑完 **736 道锁定保留题**（`HumanEval` 154、`MBPP` 355、`McEval-Hard` 227，源自 Giagnorio、Martin-Lopez & Bavota 发表于 IEEE TSE 2026 的论文 *《No Resource, No Benchmarks, No Problem? Evaluating and Improving LLMs for Code Generation in No Resource Languages》*，[`arXiv:2606.16827`](https://arxiv.org/abs/2606.16827) / [`Devy99/no-resource-pl-study`](https://github.com/Devy99/no-resource-pl-study)），统一 BF16 精度对齐、附带配对精确 McNemar 统计显著性检验；多轮修复严格零泄露（`check_impl_only` 绝不挂载 `*_wbtest.mbt` 或泄露任何测试断言）。训后全量去污复检确认 **`leaked_training_docs = 0`**、SFT/RL 全链路 **`#cfg = 0`**。
+
+> **评测范围与能力边界（如实说明）**：736 题基准主要考核单文件算法实现、MoonBit 1.0 语法惯用法与编译器报错自修复。相比官方 [`moonbitlang/SWE-AGI`](https://github.com/moonbitlang/SWE-AGI)（已永久锁定在本仓去污黑名单内、天然零污染）所考察的 `1,000–10,000` 行生产级跨模块系统工程、复杂并发与深层性能优化，7B/8B + 4K 上下文微调模型更适合定位为高速本地补全与单文件编码助手，而非独立驾驭大型项目的系统架构师。向 27B–32B 基座、长上下文跨文件打包与多文件/`SWE-AGI` 评测演进已正式列入 `v2.0` 路线图。
 
 ### A. 5 组无混杂消融与 `v1.5` 终版实测（`Qwen/Qwen2.5-Coder-7B` · 单卡 L4 24GB）
 
@@ -113,16 +117,16 @@
 
 ---
 
-## 2. 数据集配置（`v1.5` 多配置 Parquet · `v1.0` Tag 永久留档）
+## 2. 数据集配置（`v1.5.1` 多配置 Parquet · `v1.5` 与 `v1.0` Tag 永久留档）
 
-四个 Parquet 配置共用 9 个溯源字段（`id`、`repo_cluster_id`、`assigned_stage`、`source_repo`、`source_version_or_sha`、`spdx_license`、`moonc_version`、`quality_tier`、`sha256`），严格隔离协议与仓库簇（`(CPT ∪ SFT) ∩ RL = ∅`），全部通过 5 层静态门禁与全量去污审计（`passed_static_gates = true`、`violations = []`、`holdout_leak_count = 0`、`forbidden_cfg_attribute = 0`）。
+四个 Parquet 配置（总计 **`16,885`** 条记录）共用 9 个溯源字段（`id`、`repo_cluster_id`、`assigned_stage`、`source_repo`、`source_version_or_sha`、`spdx_license`、`moonc_version`、`quality_tier`、`sha256`），严格隔离协议与仓库簇（`(CPT ∪ SFT) ∩ RL = ∅`），全部通过 5 层静态门禁与全量去污审计（`passed_static_gates = true`、`violations = []`、`holdout_leak_count = 0`、`forbidden_cfg_attribute = 0`、`total_sha256_duplicates = 0`）。
 
-| 配置 | 划分 | `v1.5` 规模（对比 `v1.0`） | 协议 | 用途与 `v1.5` 升级点 |
+| 配置 | 划分 | `v1.5.1` 规模（对比 `v1.5.0`） | 协议 | 用途与 `v1.5.1` 升级点 |
 | :--- | :--- | ---: | :--- | :--- |
-| **`cpt_permissive`** | `train` | **2,037 行 · 47.63M Token** *（原片保留）* | 仅宽松协议（`Apache-2.0`、`MIT`、`BSD-*`、`ISC`、`0BSD`、`Zlib`） | 继续预训练与 AST 对齐 FIM（`fim_spans`），849 个仓库簇（单簇最高占比 `1.11% <= 8%`），含 767 个 `tier1_verified` + 1,270 个 `tier2_migrated` |
-| **`cpt_docs_cc_by_sa`** | `train` | **23 行** *（原片保留）* | 物理隔离的 `CC-BY-SA-4.0`（`>= 2024-07-04T00:00:00Z`） | 可选官方 `moonbit-docs` 教程，经 `git log --follow` 与 `git blame` 双重核验 |
-| **`sft_permissive`** | `train` | **4,528 行** *（较 3,607 增 +25.5%）* | 仅宽松协议（`0%` ShareAlike） | `2,726` 条 `docstring_to_code` + `1,081` 条单轮修复 + **`721` 条纯有机 on-policy 多轮修复（`15.92%`）**；`93.29%` 非 `[E3002]`（24 类真实报错）；`1,104` 条 `test_verified`；`#cfg` 清零；100% `<= 4,096` tok |
-| **`rl_verifiable`** | `train`、`validation` | **379 train + 36 val = 415 题** *（较 275 增 +50.9%）* | 仅宽松协议（73 个 RL 独占簇，纯有机零翻译） | 单 `pub fn` 精简挖空（**`100%`** 满足 `prompt <= 3,072 tok & ref <= 2,000 chars`，由 v1.0 的 `0.73%` 拉满），独立 `hidden_tests` N2/N3 双负探针防作弊，`#cfg` 清零 |
+| **`cpt_permissive`** | `train` | **8,308 包 · 210.43M Token** *（4.42× 较 47.63M）* | 仅宽松协议（`Apache-2.0`、`MIT`、`BSD-*`、`ISC`、`0BSD`、`Zlib`） | 全生态 MoonBit 1.0 续训与 AST 对齐 FIM，覆盖 **2,298** 个独立簇（单簇最高占比 **`1.06% <= 8%`**）；含 **`3,540` 个 `tier1_verified`（`89.94M` tok，`5.09×` v1.5.0）** 可直接用于 WSD 退火 + `4,768` 个 `tier2_migrated`（`120.49M` tok）；`0` 巨型自动生成字库倾倒 |
+| **`cpt_docs_cc_by_sa`** | `train` | **23 篇 · 7,293 tok** *（原片保留）* | 物理隔离的 `CC-BY-SA-4.0`（`>= 2024-07-04T00:00:00Z`） | 可选官方 `moonbit-docs` 教程，经 `git log --follow` 与 `git blame` 双重核验 |
+| **`sft_permissive`** | `train` | **7,462 行** *（较 4,528 增 +64.8%）* | 仅宽松协议（`0%` ShareAlike） | `4,796` 条 `docstring_to_code` + `1,945` 条单轮修复 + **`721` 条纯有机 on-policy 多轮修复**；`93.44%` 非 `[E3002]`（20+ 类真实报错）；`1,757` 条 `test_verified`；`#cfg` 清零；100% `<= 4,096` tok |
+| **`rl_verifiable`** | `train`、`validation` | **1,056 train + 36 val = 1,092 题** *（train 2.79× 较 379）* | 仅宽松协议（**125** 个 RL 独占簇） | **`1,092 / 1,092`（100.0%）通过 `{}` 零权限 Wasm 实机审计（0 超时）**：`542` 挖空实现（含 `fn` / `Type::method` / `TopImpl` / 多函数回退）+ `245` 离线外依纯 Wasm（配 `16` 模块 `offline_mooncakes_bundle.tar.gz`）+ `269` SWE-smith 语义 Bug-Fix（含 2-Bug 复合题）+ **`36` 道与 v1.5.0 字节级冻结一致的 `rl_val`**；100% 满足 `prompt <= 3,072 tok & ref <= 2,000 chars`；`#cfg` 清零 |
 
 ---
 
@@ -180,17 +184,18 @@ mbcorpus eval-bench \
   --output-dir ./eval_out/v1_5_3turn
 ```
 
-### 从 Hugging Face 加载语料（默认 `v1.5`，永久保留 `v1.0` Tag）
+### 从 Hugging Face 加载语料（默认 `v1.5.1`，永久保留 `v1.5` 与 `v1.0` Tag）
 
 ```python
 from datasets import load_dataset
 
-cpt = load_dataset("wehhew/moonbit-corpus", "cpt_permissive", split="train")
-sft = load_dataset("wehhew/moonbit-corpus", "sft_permissive", split="train")  # 4,528 条 (v1.5)
-rl  = load_dataset("wehhew/moonbit-corpus", "rl_verifiable", split="train")   # 379 train + 36 val
+cpt = load_dataset("wehhew/moonbit-corpus", "cpt_permissive", split="train")  # 8,308 包 (210.43M tok)
+sft = load_dataset("wehhew/moonbit-corpus", "sft_permissive", split="train")  # 7,462 条 (v1.5.1)
+rl  = load_dataset("wehhew/moonbit-corpus", "rl_verifiable", split="train")   # 1,056 train + 36 冻结 val
 
-# 如需复现旧版 v1.0，直接指定 revision="v1.0"
-sft_v1 = load_dataset("wehhew/moonbit-corpus", "sft_permissive", split="train", revision="v1.0")
+# 如需复现早期版本，直接按 Tag 指定 revision
+sft_v15 = load_dataset("wehhew/moonbit-corpus", "sft_permissive", split="train", revision="v1.5")  # 4,528 条
+sft_v10 = load_dataset("wehhew/moonbit-corpus", "sft_permissive", split="train", revision="v1.0")  # 3,607 条
 ```
 
 ### 本地复现构建流水线与沙箱评测
@@ -218,23 +223,23 @@ uv run mbcorpus export-hf --parquet-dir ./data/parquet --staging-dir ./data/hf_s
 
 ## 4. 流水线架构（MoonBit + Python 混合）
 
-1. **Stage 0：原生语义核心（`mbt_core`）与沙箱**：随 wheel 内嵌分发的 MoonBit Wasm AST/词法分析桥（`mbt_core`），带资源上限的子进程执行（`Win32 Job Objects` / `POSIX os.killpg`），以及预热的 `SnippetSandboxPool`（`check_impl_only` + `verify_submission`）。
-2. **Stage 1：数据采集与物理协议门禁**：`mooncakes.io` 双通道同步（Git 索引 + REST API + 传递依赖闭包），发现 `moonbitlang/*`、`moonbit-community/*` 官方仓库和 GitHub 社区仓库，按实际 `LICENSE`/`NOTICE` 文件和传递 copyleft 依赖筛选。
-3. **Stage 2：全链路去污染与仓库簇隔离**：覆盖 SFT 全对话轮与 RL 全字段的精确/标识符归一化 k-gram 和测试 I/O 指纹去污（锁定 `HumanEval-MoonBit`、`MBPP-MoonBit`、`McEval-Hard`、`SWE-AGI`），严格保证 `(CPT ∪ SFT) ∩ RL = ∅`。
-4. **Stage 3：CPT 构建**：`moonc` 1.0 编译检查和基于 AST 的旧版 `!` 语法安全迁移，启发式清洗，MinHash 近重复去重，AST FIM 片段提取，单簇不超过 8% 封顶。
+1. **Stage 0：原生语义核心（`mbt_core`）与沙箱**：随 wheel 内嵌分发的 MoonBit Wasm AST/词法/变异/配置守卫桥（`mbt_core`，支持 `Type::method`、`TopImpl`、7 类语义逻辑 Bug 变异与多行 `moon.mod` 数组解析），带资源上限的子进程执行（`Win32 Job Objects` / `POSIX os.killpg`），以及支持只读 `.mooncakes/` 挂载的预热 `SnippetSandboxPool`。
+2. **Stage 1：全网生态深挖与物理协议门禁**：`mooncakes.io` 实时索引同步（含同簇原地 `--allow-version-upgrade` 与传递依赖闭包），多通道 GitHub 深挖（`language:MoonBit` 自适应时间切片 + `filename:moon.mod` / `moon.pkg` 分桶 Code Search + 组织/主题/awesome 清单），按实际 `LICENSE`/`NOTICE` 文件和传递 copyleft 依赖筛选。
+3. **Stage 2：全链路去污染与冻结仓库簇隔离**：覆盖 SFT 全对话轮与 RL 全字段的精确/标识符归一化 k-gram 和测试 I/O 指纹去污（锁定 `HumanEval-MoonBit`、`MBPP-MoonBit`、`McEval-Hard`、`SWE-AGI`），并通过 `pinned_clusters_manifest` 锁死 `(CPT ∪ SFT) ∩ RL = ∅` 与跨代冻结的 `rl_val`。
+4. **Stage 3：CPT 构建**：解耦整模块 `moonc` 1.0 静态编译检查（90s 超时 + 只读离线 `.mooncakes/` 挂载）与打包层巨型数据表排除，拦截零测试纯字库倾倒仓，基于质量排序的文件级 MinHash 去重（豁免 `*.mbti` 与 `*_test.mbt`），AST FIM 片段提取，单簇不超过 8% 封顶。
 5. **Stage 4：SFT 构建（单轮 + 有机多轮）**：源码签名抽取（`docstring_to_code`）、多类别编译器错误变异修复，以及零 API 成本本地 on-policy 多轮修复轨迹生成（`scripts/generate_multiturn_repair_sft.py`），双层验证独立 `moon check --deny-warn` + 隔离原包 `moon test`，全链路封杀 `#cfg(...)`。
-6. **Stage 5：RLVR 构建与奖励服务**：单 `pub fn` 精简纯有机任务（100% `prompt <= 3,072 tok`），独立 `hidden_tests` N2/N3 负探针防作弊与 AST/词法扫描，在 `configs/empty_wasm_policy.json`（`{}`）零权限 Wasm 环境中执行（`verl` 用 `compute_score`，`TRL` 用 `trl_reward_func`）。
-7. **Stage 6：5 层质检、`eval-bench` 与 5 组消融框架**：自动生成 `quality_report.json`、`THIRD_PARTY_NOTICES.md`、`spot_check_samples.md`，独立 `mbcorpus eval-bench` CLI（支持 1-turn / 零泄露 3-turn / 多采样 / 配对精确 McNemar），以及单卡 24GB BF16 + 4-bit QLoRA GRPO 消融管线（`proxy_eval.py`）。
+6. **Stage 5：RLVR 构建与奖励服务**：纯有机 `fn` / `Type::method` / `TopImpl` / 内聚多函数回退 + SWE-smith 1-Bug / 2-Bug 语义逻辑修复轨（严格仅限 `rl_train`）+ 只读 `.mooncakes/` 离线依赖包（`offline_mooncakes_bundle.tar.gz`）+ 包级 Preflight 短路，经独立 `hidden_tests` N1/N2/N3 探针与 `configs/empty_wasm_policy.json`（`{}`）零权限 Wasm 实机验真（`verl` 用 `compute_score`，`TRL` 用 `trl_reward_func`）。
+7. **Stage 6：5 层质检、`eval-bench`、CISPO 与 WSD 退火**：自动生成 `quality_report.json`、`THIRD_PARTY_NOTICES.md`，独立 `mbcorpus eval-bench` CLI，离线 `G=8` 难易带标定脚本（`scripts/calibrate_rl_difficulty.py`），`FilteredCISPOTrainer`（`loss_type="cispo"`、`epsilon_high=5.0` 防 5× 降梯度守卫、在线死组分母扣减），两阶段 WSD `tier1_verified` CPT 退火，以及 `Qwen3.5-27B` 混合多模态架构与防遗忘控制（`--sft-replay-jsonl`、`--merge-lora-scale`、`scripts/eval_general_retention.py`）。
 
 ---
 
 ## 5. 开放排行榜、路线图与算力赞助
 
 - **开放社区排行榜**：欢迎用 `mbcorpus eval-bench` 在锁死 736 题 MoonBit 1.0 基准上评测任意开源、闭源或自训模型（DeepSeek / Claude / GPT / Qwen / Gemma 等），向 [`wehhew/moonbit-corpus-site`](https://github.com/wehhew/moonbit-corpus-site/pulls) 提交 `metrics/benchmarks.json` PR 即可上榜。
-- **推荐宽松协议数据源**：欢迎向 [`configs/community_sources.yaml`](configs/community_sources.yaml) 提 PR 推荐更多宽松协议 MoonBit 1.0 仓库（仅交清单不交源码，对照 `reports/v1_5_dedup_index.json.gz` 跑 `mbcorpus precheck-incoming` 4 层预查重门禁）。
-- **`v2.0` 满轮扩展与 RLVR 专项路线图**：推进 14B–32B 基座上的全量 CPT（`47.63M` tokens）、纯有机 RLVR 题库扩容 + **CISPO（`loss_type="cispo"`）与零方差动态难度过滤**，以及同一 736 题尺子上的前沿大模型横向基准。
+- **推荐宽松协议数据源**：欢迎向 [`configs/community_sources.yaml`](configs/community_sources.yaml) 提 PR 推荐更多宽松协议 MoonBit 1.0 仓库（仅交清单不交源码，对照 `reports/v1_5_1_dedup_index.json.gz` 跑 `mbcorpus precheck-incoming` 4 层预查重门禁）。
+- **`v2.0` 旗舰训练与 `SWE-AGI` 路线图**：`v1.5.1` 语料（`210.43M` CPT / `89.94M` `tier1_verified` / `1,056` 道实机 Wasm 验真 `rl_train`）与全套训练底座（**WSD `tier1_verified` CPT 退火 + 自蒸馏通用回放 SFT + CISPO + `Qwen3.5-27B` 兼容**）现已全部就绪。后续获得 80GB 级别 GPU 算力（A100/H100）后，`v2.0` 将启动 **27B–32B 无损微调**（通过 `eval_general_retention.py` 严控原厂通用/思考/工具调用能力掉点 `<= 1.5pp`），并将评测从单文件 736 题拓展至**多文件包级基准与官方 [`moonbitlang/SWE-AGI`](https://github.com/moonbitlang/SWE-AGI) 系统工程基准**。
 
-> **算力赞助与技术合作**：如果 `moonbit-corpus` 帮到了你的 MoonBit 生态工具或代码模型研究，欢迎通过 **[爱发电 (Afdian)](https://afdian.com/a/wehhew)** 赞助后续全量 CPT 与 14B–32B `v2.0` 训练算力，或在 GitHub Issue 中探讨算力资助及面向其他新兴语言/私有 DSL 的编译器验证语料与 RLVR 沙箱合作。
+> **算力赞助与技术合作**：如果 `moonbit-corpus` 帮到了你的 MoonBit 生态工具或代码模型研究，欢迎通过 **[爱发电 (Afdian)](https://afdian.com/a/wehhew)** 赞助后续 `v2.0` 80GB GPU（`Qwen3.5-27B` WSD 退火 + CISPO）训练算力，或在 GitHub Issue 中探讨算力资助及面向其他新兴语言/私有 DSL 的编译器验证语料与 RLVR 沙箱合作。
 
 ---
 
@@ -256,6 +261,19 @@ uv run mbcorpus export-hf --parquet-dir ./data/parquet --staging-dir ./data/hf_s
   author       = {wehhew},
   year         = {2026},
   howpublished = {\url{https://github.com/wehhew/moonbit-corpus}},
-  note         = {Dataset (v1.5): \url{https://huggingface.co/datasets/wehhew/moonbit-corpus}}
+  note         = {Dataset (v1.5.1): \url{https://huggingface.co/datasets/wehhew/moonbit-corpus}}
+}
+```
+
+如使用本仓库的 736 题锁定 MoonBit 1.0 评测集汇报分数，请同时引用原始基准论文：
+
+```bibtex
+@article{giagnorio2026noresource,
+  title   = {No Resource, No Benchmarks, No Problem? Evaluating and Improving LLMs for Code Generation in No Resource Languages},
+  author  = {Giagnorio, Alfonso and Martin-Lopez, Alberto and Bavota, Gabriele},
+  journal = {IEEE Transactions on Software Engineering},
+  year    = {2026},
+  eprint  = {2606.16827},
+  archivePrefix = {arXiv}
 }
 ```

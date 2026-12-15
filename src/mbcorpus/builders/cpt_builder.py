@@ -32,6 +32,7 @@ from mbcorpus.quality.decontaminate import CandidateFileInput
 from mbcorpus.quality.dedup import (
     DedupConfig,
     DedupItem,
+    DedupQualityMeta,
     DedupSummary,
     deduplicate_documents,
     load_dedup_config,
@@ -52,11 +53,34 @@ from mbcorpus.quality.heuristics import (
 from mbcorpus.quality.split_router import RoutedCandidateRecord
 from mbcorpus.toolchain.migrator import SafeSyntaxMigrator
 from mbcorpus.toolchain.module_runner import ModuleWorkspaceRunner
+from mbcorpus.toolchain.mooncakes_deps import (
+    resolve_offline_mooncakes_deps,
+    sync_worker_mooncakes_mount,
+    unmount_worker_mooncakes,
+)
 from mbcorpus.toolchain.win_job import run_bounded_subprocess
 
 DEFAULT_PIPELINE_CONFIG: Path = get_config_path("pipeline.yaml")
 DEFAULT_SOURCES_CONFIG: Path = get_config_path("sources.yaml")
 DEFAULT_MOONC_VERSION: str = "v1.0.0-rc1+3c0520448"
+DEFAULT_CPT_CHECK_TIMEOUT_SEC: float = 90.0
+
+# File-level heuristic rejections that exclude oversized data/fixture/lookup-table files
+# strictly at the CPT text-packing layer WITHOUT invalidating an intact module that already
+# passed `moon check --frozen`. Whole-repo junk dumps (e.g. `giant_zero_test_data_table_dump`)
+# are still rejected at the module level by `audit_module_heuristics`.
+_PACK_LAYER_ONLY_REJECTION_REASONS: frozenset[str] = frozenset(
+    {
+        "empty_file",
+        "exceeds_max_file_bytes",
+        "exceeds_max_single_line_chars",
+        "exceeds_max_avg_line_chars",
+        "excessive_numeric_or_byte_literals",
+        "encoded_data",
+        "low_gzip_ratio",
+        "excessive_duplicate_lines",
+    }
+)
 
 CptConfigName = Literal["cpt_permissive", "cpt_docs_cc_by_sa"]
 CptDocType = Literal["module_pack", "literate_mbt_md", "doc_markdown"]
@@ -187,12 +211,28 @@ class CptBuilderConfig:
     moonc_version: str = DEFAULT_MOONC_VERSION
     max_pack_bytes: int = 131072
     max_pack_tokens: int = 32768
+    max_repo_bytes: int = 2_097_152
     max_single_cluster_token_share: float = 0.08
     enforce_cap_min_clusters: int | None = None
     enforce_cap_on_small_sample: bool = True
     tokenizer_json_path: Path | None = None
+    check_timeout_sec: float = DEFAULT_CPT_CHECK_TIMEOUT_SEC
+    mooncakes_cache_dir: Path | None = None
+    allowed_external_deps: frozenset[str] | None = None
     heuristics: HeuristicFilterConfig = field(default_factory=HeuristicFilterConfig)
     dedup: DedupConfig = field(default_factory=DedupConfig)
+
+    def __post_init__(self) -> None:
+        if float(self.check_timeout_sec) <= 0:
+            raise ValueError(f"check_timeout_sec must be > 0, got {self.check_timeout_sec!r}")
+        if self.mooncakes_cache_dir is not None:
+            object.__setattr__(self, "mooncakes_cache_dir", Path(self.mooncakes_cache_dir).resolve())
+        if self.allowed_external_deps is not None and not isinstance(self.allowed_external_deps, frozenset):
+            object.__setattr__(
+                self,
+                "allowed_external_deps",
+                frozenset(str(d).strip() for d in self.allowed_external_deps if str(d).strip()),
+            )
 
 
 @dataclass(frozen=True)
@@ -213,6 +253,7 @@ class CptCorpusRecord:
     fim_spans: tuple[dict[str, Any], ...]
     token_count: int
     packed_units: tuple[tuple[str, str], ...] = field(default=(), repr=False, compare=False)
+    quality_meta: DedupQualityMeta | None = field(default=None, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if self.assigned_stage != "cpt":
@@ -316,6 +357,7 @@ def load_cpt_builder_config(
         moonc_version=moonc_ver,
         max_pack_bytes=int(qf.get("max_pack_bytes", 131072)),
         max_pack_tokens=int(qf.get("max_pack_tokens", 32768)),
+        max_repo_bytes=int(qf.get("max_repo_bytes", 2_097_152)),
         max_single_cluster_token_share=float(qf.get("max_single_cluster_token_share", 0.08)),
         tokenizer_json_path=tokenizer_json_path,
         heuristics=heuristics_cfg,
@@ -755,6 +797,52 @@ def _verify_zero_legacy_in_dir(
     return True, ""
 
 
+def _mount_offline_deps_for_cpt_workspace(
+    work_dir: Path,
+    *,
+    cache_dir: Path | None,
+    allowed_deps: frozenset[str] | Iterable[str] | None = None,
+) -> tuple[bool, tuple[str, ...]]:
+    """Resolve and read-only mount audited offline `.mooncakes/` deps into `work_dir`.
+
+    Returns `(mounted, quarantine_reasons)`. Never mutates `cache_dir` and rejects any
+    mounted dependency whose `moon.mod(.json)` or `moon.pkg(.json)` contains dangerous hooks.
+    """
+    if cache_dir is None:
+        return False, ()
+    mod_path = work_dir / "moon.mod"
+    if not mod_path.is_file():
+        mod_path = work_dir / "moon.mod.json"
+    if not mod_path.is_file():
+        return False, ()
+
+    mod_text = read_text_bom_safe(mod_path)
+    plan = resolve_offline_mooncakes_deps(
+        mod_text,
+        cache_dir=cache_dir,
+        allowed_deps=allowed_deps,
+    )
+    if not plan.ok or not plan.mounts:
+        return False, ()
+
+    dep_dangers: list[str] = []
+    for mount in plan.mounts:
+        dep_root = mount.source_dir.resolve()
+        for cfg_fp in iter_project_files(
+            dep_root,
+            filenames=("moon.mod", "moon.mod.json", "moon.pkg", "moon.pkg.json"),
+        ):
+            rel_cfg = f".mooncakes/{mount.module_name}/{cfg_fp.resolve().relative_to(dep_root).as_posix()}"
+            dep_dangers.extend(
+                inspect_config_security_python(rel_cfg, read_text_bom_safe(cfg_fp))
+            )
+    if dep_dangers:
+        return False, tuple(dep_dangers)
+
+    sync_worker_mooncakes_mount(work_dir, plan)
+    return True, ()
+
+
 def classify_and_normalize_module(
     module_dir: Path,
     *,
@@ -762,6 +850,9 @@ def classify_and_normalize_module(
     migrator: SafeSyntaxMigrator | None = None,
     bridge: MbtCoreBridge | None = None,
     in_place: bool = False,
+    check_timeout_sec: float | None = None,
+    mooncakes_cache_dir: Path | None = None,
+    allowed_external_deps: frozenset[str] | Iterable[str] | None = None,
 ) -> ModuleClassificationResult:
     """Execute the Two-Tier MoonBit 1.0 Compiler Gate on `module_dir`:
     - Static pre-build hook security quarantine before invoking any subprocess.
@@ -774,6 +865,8 @@ def classify_and_normalize_module(
     """
     src_resolved = module_dir.resolve()
     temp_ctx = None if in_place else tempfile.TemporaryDirectory(prefix="mbcorpus_cpt_mod_")
+    work_dir: Path | None = None
+    mounted_offline_deps = False
     try:
         work_dir = src_resolved if temp_ctx is None else (Path(temp_ctx.name) / "mod")
         if temp_ctx is not None:
@@ -782,7 +875,15 @@ def classify_and_normalize_module(
         active_bridge = bridge or getattr(runner, "bridge", None)
         active_runner = runner
         if active_runner is None:
-            active_runner = ModuleWorkspaceRunner(bridge=active_bridge)
+            eff_timeout = (
+                float(check_timeout_sec)
+                if check_timeout_sec is not None
+                else DEFAULT_CPT_CHECK_TIMEOUT_SEC
+            )
+            active_runner = ModuleWorkspaceRunner(
+                bridge=active_bridge,
+                timeout_sec=eff_timeout,
+            )
 
         # Gate 0: Static pre-build hook security inspection (pure-Python + runner inspection)
         static_dangers: list[str] = []
@@ -832,7 +933,25 @@ def classify_and_normalize_module(
 
         # Tier 1 attempt: strictly native 1.0 configs + 0 legacy `!` + `--deny-warn`
         if not has_legacy_mod_json and not legacy_pkg_jsons and initial_bangs == 0:
-            t1_res = active_runner.check_module(work_dir, deny_warn=True, frozen=True)
+            if mooncakes_cache_dir is not None:
+                mounted_offline_deps, dep_dangers = _mount_offline_deps_for_cpt_workspace(
+                    work_dir,
+                    cache_dir=mooncakes_cache_dir,
+                    allowed_deps=allowed_external_deps,
+                )
+                if dep_dangers:
+                    return ModuleClassificationResult(
+                        accepted=False,
+                        quality_tier="rejected",
+                        rejection_reason="quarantined_build_script",
+                        quarantine_reasons=dep_dangers,
+                    )
+            try:
+                t1_res = active_runner.check_module(work_dir, deny_warn=True, frozen=True)
+            finally:
+                if mounted_offline_deps:
+                    unmount_worker_mooncakes(work_dir)
+                    mounted_offline_deps = False
             if t1_res.quarantined:
                 return ModuleClassificationResult(
                     accepted=False,
@@ -896,8 +1015,9 @@ def classify_and_normalize_module(
             pkg_json_fp.unlink()
             upgraded_pkg_cnt += 1
 
-        # Also upgrade legacy `.json` manifests inside `.mooncakes/` so `moonc v1.0.0-rc1` can load deps
-        if (work_dir / ".mooncakes").is_dir():
+        # Also upgrade legacy `.json` manifests inside `.mooncakes/` so `moonc v1.0.0-rc1` can load deps.
+        # NEVER mutate read-only mounted offline cache directories (`mounted_offline_deps=True`).
+        if not mounted_offline_deps and (work_dir / ".mooncakes").is_dir():
             for mc_fp in list((work_dir / ".mooncakes").rglob("moon.mod.json")):
                 if mc_fp.is_file():
                     try:
@@ -951,7 +1071,26 @@ def classify_and_normalize_module(
                 replaced_macros=tuple(replaced_macros),
             )
 
-        t2_res = active_runner.check_module(work_dir, deny_warn=False, frozen=True)
+        if mooncakes_cache_dir is not None:
+            mounted_offline_deps, dep_dangers = _mount_offline_deps_for_cpt_workspace(
+                work_dir,
+                cache_dir=mooncakes_cache_dir,
+                allowed_deps=allowed_external_deps,
+            )
+            if dep_dangers:
+                return ModuleClassificationResult(
+                    accepted=False,
+                    quality_tier="rejected",
+                    rejection_reason="quarantined_build_script",
+                    quarantine_reasons=dep_dangers,
+                )
+
+        try:
+            t2_res = active_runner.check_module(work_dir, deny_warn=False, frozen=True)
+        finally:
+            if mounted_offline_deps:
+                unmount_worker_mooncakes(work_dir)
+                mounted_offline_deps = False
         if t2_res.quarantined:
             return ModuleClassificationResult(
                 accepted=False,
@@ -978,6 +1117,8 @@ def classify_and_normalize_module(
             replaced_macros=tuple(replaced_macros),
         )
     finally:
+        if mounted_offline_deps and work_dir is not None:
+            unmount_worker_mooncakes(work_dir)
         if temp_ctx is not None:
             temp_ctx.cleanup()
 
@@ -1644,6 +1785,53 @@ def pack_verified_module(
                     is_mbt=is_mbt,
                 )
             )
+
+    # Anti-dominance per-repository byte cap (`--max-repo-bytes`, default 2 MiB) applied cleanly
+    # at file / `///|` segment boundaries while preserving topological ordering, `moon.mod`,
+    # `.mbti` interface files, and `*_test.mbt` files within the budget (never downsampling tests
+    # or filtering `pkg.generated.mbti`).
+    if cfg.max_repo_bytes > 0:
+        capped_segments: list[_PackSegment] = []
+        repo_bytes_used = 0
+        for seg in segments:
+            rendered_seg = f"// === File: {seg.header_label} ===\n{seg.content}"
+            sep_b = 1 if capped_segments else 0
+            seg_b = len(rendered_seg.encode("utf-8"))
+            if repo_bytes_used + sep_b + seg_b <= cfg.max_repo_bytes:
+                capped_segments.append(seg)
+                repo_bytes_used += sep_b + seg_b
+                continue
+            # If the remaining budget can fit at least one whole `///|` block of an `.mbt` file,
+            # slice cleanly at `///|` block boundaries; otherwise stop adding further segments.
+            remaining_b = cfg.max_repo_bytes - repo_bytes_used - sep_b
+            if seg.is_mbt and remaining_b >= 256:
+                marker_b = len(f"// === File: {seg.rel_path} [blocks 0-0] ===\n".encode("utf-8"))
+                if remaining_b > marker_b + 32:
+                    sub_slices = split_mbt_at_block_boundaries(
+                        seg.rel_path,
+                        seg.content,
+                        max_pack_bytes=remaining_b,
+                        max_pack_tokens=cfg.max_pack_tokens,
+                        tokenizer=tokenizer,
+                    )
+                    if sub_slices:
+                        first_hdr, first_ukey, first_body = sub_slices[0]
+                        first_rendered = f"// === File: {first_hdr} ===\n{first_body}"
+                        first_b = len(first_rendered.encode("utf-8"))
+                        if repo_bytes_used + sep_b + first_b <= cfg.max_repo_bytes:
+                            capped_segments.append(
+                                _PackSegment(
+                                    header_label=first_hdr,
+                                    unit_key=first_ukey,
+                                    rel_path=seg.rel_path,
+                                    content=first_body,
+                                    is_mbt=True,
+                                )
+                            )
+                            repo_bytes_used += sep_b + first_b
+            break
+        if capped_segments:
+            segments = capped_segments
 
     # Group segments into pack parts without ever splitting mid-block or repeating files
     pack_groups: list[list[_PackSegment]] = []
@@ -2336,6 +2524,9 @@ class CptCorpusBuilder:
             migrator=self.migrator,
             bridge=self.bridge,
             in_place=False,
+            check_timeout_sec=self.config.check_timeout_sec,
+            mooncakes_cache_dir=self.config.mooncakes_cache_dir,
+            allowed_external_deps=self.config.allowed_external_deps,
         )
         if not cls_res.accepted or cls_res.quality_tier == "rejected":
             return [], cls_res, None
@@ -2350,38 +2541,80 @@ class CptCorpusBuilder:
             allow_small_curated=allow_small_curated,
         )
         if recs and mod_audit is not None:
-            heuristics_mutated = bool(mod_audit.rejected_files) or any(
+            # Decouple whole-module compiler verification from pack-layer data-table / oversized
+            # fixture exclusion: only re-check when a structural/deprecated removal or in-file
+            # AST strip (`deprecated_file`, `empty_after_cleaning`, `#deprecated` block strip, or
+            # oversized snapshot test drop) occurred. During such re-checks, keep pack-layer
+            # excluded data files intact on disk so valid modules are never falsely rejected as
+            # `broken_after_heuristic_pruning`.
+            structural_rejected = [
+                fa
+                for fa in mod_audit.rejected_files
+                if fa.reason not in _PACK_LAYER_ONLY_REJECTION_REASONS
+            ]
+            pack_only_rejected_paths = {
+                fa.rel_path
+                for fa in mod_audit.rejected_files
+                if fa.reason in _PACK_LAYER_ONLY_REJECTION_REASONS
+            }
+            in_file_mutated = any(
                 fa.stripped_deprecated_blocks > 0 or fa.dropped_oversized_snapshot_tests > 0
                 for fa in mod_audit.accepted_files
             )
-            if heuristics_mutated:
-                active_runner = self.runner or ModuleWorkspaceRunner(bridge=self.bridge)
+            if structural_rejected or in_file_mutated:
+                active_runner = self.runner or ModuleWorkspaceRunner(
+                    bridge=self.bridge,
+                    timeout_sec=self.config.check_timeout_sec,
+                )
                 with tempfile.TemporaryDirectory(prefix="mbcorpus_cpt_recheck_") as tmp_re:
                     recheck_dir = Path(tmp_re) / "mod"
                     for rel_p, txt in cls_res.normalized_files.items():
                         if rel_p.lower().endswith(".mbt"):
+                            if rel_p in pack_only_rejected_paths:
+                                write_text_lf_nobom(recheck_dir / rel_p, txt)
                             continue
                         write_text_lf_nobom(recheck_dir / rel_p, txt)
                     for fa in mod_audit.accepted_files:
                         write_text_lf_nobom(recheck_dir / fa.rel_path, fa.cleaned_content)
 
-                    strict_ok = (
-                        cls_res.quality_tier == "tier1_verified"
-                        and active_runner.check_module(recheck_dir, deny_warn=True, frozen=True).passed
-                    )
-                    if not strict_ok:
-                        relaxed = active_runner.check_module(recheck_dir, deny_warn=False, frozen=True)
-                        if relaxed.passed:
-                            cls_res = replace(cls_res, quality_tier="tier2_migrated")
-                            recs = [replace(r, quality_tier="tier2_migrated") for r in recs]
-                        else:
-                            rejected_cls = replace(
-                                cls_res,
-                                accepted=False,
-                                quality_tier="rejected",
-                                rejection_reason="broken_after_heuristic_pruning",
+                    recheck_mounted = False
+                    try:
+                        if self.config.mooncakes_cache_dir is not None:
+                            recheck_mounted, dep_dangers = _mount_offline_deps_for_cpt_workspace(
+                                recheck_dir,
+                                cache_dir=self.config.mooncakes_cache_dir,
+                                allowed_deps=self.config.allowed_external_deps,
                             )
-                            return [], rejected_cls, mod_audit
+                            if dep_dangers:
+                                rejected_cls = replace(
+                                    cls_res,
+                                    accepted=False,
+                                    quality_tier="rejected",
+                                    rejection_reason="quarantined_build_script",
+                                    quarantine_reasons=dep_dangers,
+                                )
+                                return [], rejected_cls, mod_audit
+
+                        strict_ok = (
+                            cls_res.quality_tier == "tier1_verified"
+                            and active_runner.check_module(recheck_dir, deny_warn=True, frozen=True).passed
+                        )
+                        if not strict_ok:
+                            relaxed = active_runner.check_module(recheck_dir, deny_warn=False, frozen=True)
+                            if relaxed.passed:
+                                cls_res = replace(cls_res, quality_tier="tier2_migrated")
+                                recs = [replace(r, quality_tier="tier2_migrated") for r in recs]
+                            else:
+                                rejected_cls = replace(
+                                    cls_res,
+                                    accepted=False,
+                                    quality_tier="rejected",
+                                    rejection_reason="broken_after_heuristic_pruning",
+                                )
+                                return [], rejected_cls, mod_audit
+                    finally:
+                        if recheck_mounted:
+                            unmount_worker_mooncakes(recheck_dir)
         return recs, cls_res, mod_audit
 
     def build_preverified_module(
@@ -2456,6 +2689,7 @@ class CptCorpusBuilder:
                     text=r.text,
                     priority_rank=quality_tier_priority_rank(r.quality_tier),
                     metadata={"repo_cluster_id": r.repo_cluster_id},
+                    quality_meta=r.quality_meta,
                 )
                 for r in perm_list
             ],
@@ -2471,6 +2705,7 @@ class CptCorpusBuilder:
                     text=r.text,
                     priority_rank=quality_tier_priority_rank(r.quality_tier),
                     metadata={"repo_cluster_id": r.repo_cluster_id},
+                    quality_meta=r.quality_meta,
                 )
                 for r in docs_list
             ],
