@@ -160,6 +160,49 @@ class ModuleWorkspaceRunner:
                     pass
         return diags
 
+    @staticmethod
+    def _discover_local_package_selectors(module_dir: Path) -> list[str]:
+        """Return POSIX relative directories of local packages (excluding `.mooncakes/`)."""
+        root = module_dir.resolve()
+        selectors: list[str] = []
+        seen: set[str] = set()
+        for pkg_file in iter_project_files(root, filenames=("moon.pkg", "moon.pkg.json")):
+            rel_parent = pkg_file.resolve().parent.relative_to(root).as_posix()
+            sel = "." if rel_parent in ("", ".") else rel_parent
+            if sel not in seen:
+                seen.add(sel)
+                selectors.append(sel)
+        if not selectors:
+            selectors.append(".")
+        return selectors
+
+    @staticmethod
+    def _has_root_module_warning_or_error(
+        diagnostics: Sequence[dict[str, Any]],
+        module_dir: Path,
+    ) -> bool:
+        """Return True if any warning/error diagnostic originates inside `module_dir`
+        (excluding mounted `.mooncakes/` dependencies and external cache paths).
+        """
+        root = module_dir.resolve()
+        mc_dir = (root / ".mooncakes").resolve()
+        for diag in diagnostics:
+            level = str(diag.get("level") or "").strip().lower()
+            if level not in ("warning", "error"):
+                continue
+            raw_path = str(diag.get("path") or "").strip()
+            if not raw_path:
+                return True
+            try:
+                diag_path = Path(raw_path).resolve()
+            except OSError:
+                return True
+            if diag_path == mc_dir or mc_dir in diag_path.parents:
+                continue
+            if diag_path == root or root in diag_path.parents:
+                return True
+        return False
+
     def check_module(
         self,
         module_dir: Path,
@@ -167,26 +210,44 @@ class ModuleWorkspaceRunner:
         deny_warn: bool = True,
         frozen: bool = True,
     ) -> ModuleCheckResult:
-        quarantined, reasons, mod_report = self.inspect_security_and_metadata(module_dir)
+        resolved_dir = module_dir.resolve()
+        quarantined, reasons, mod_report = self.inspect_security_and_metadata(resolved_dir)
         if quarantined:
             return ModuleCheckResult(
-                module_dir=module_dir.resolve(),
+                module_dir=resolved_dir,
                 quarantined=True,
                 quarantine_reasons=reasons,
                 module_report=mod_report,
             )
 
+        has_workspace_mounts = (resolved_dir / "moon.work").is_file()
+        pkg_selectors = (
+            self._discover_local_package_selectors(resolved_dir)
+            if has_workspace_mounts
+            else []
+        )
         targets = self._select_targets(mod_report)
         last_res: SubprocessResult | None = None
         last_target = targets[0]
+        last_diags: list[dict[str, Any]] = []
 
         for target in targets[:2]:
             last_target = target
-            cmd = [str(self.moon_bin), "-C", str(module_dir.resolve()), "check", "--output-json", "--target", target]
+            cmd = [
+                str(self.moon_bin),
+                "-C",
+                str(resolved_dir),
+                "check",
+                "--output-json",
+                "--target",
+                target,
+            ]
             if frozen:
                 cmd.append("--frozen")
-            if deny_warn:
+            if deny_warn and not has_workspace_mounts:
                 cmd.append("--deny-warn")
+            if pkg_selectors:
+                cmd.extend(pkg_selectors)
 
             res = run_bounded_subprocess(
                 cmd,
@@ -195,28 +256,33 @@ class ModuleWorkspaceRunner:
                 scrub_sensitive_env=True,
             )
             last_res = res
+            diags = self._parse_json_diagnostics(res.stdout + "\n" + res.stderr)
+            last_diags = diags
             if res.returncode == 0 and not res.timed_out:
+                if deny_warn and has_workspace_mounts:
+                    if self._has_root_module_warning_or_error(diags, resolved_dir):
+                        continue
                 return ModuleCheckResult(
-                    module_dir=module_dir.resolve(),
+                    module_dir=resolved_dir,
                     quarantined=False,
                     passed=True,
                     target_used=target,
                     returncode=0,
                     timed_out=False,
-                    diagnostics=self._parse_json_diagnostics(res.stdout + "\n" + res.stderr),
+                    diagnostics=diags,
                     raw_stderr=res.stderr,
                     module_report=mod_report,
                 )
 
         assert last_res is not None
         return ModuleCheckResult(
-            module_dir=module_dir.resolve(),
+            module_dir=resolved_dir,
             quarantined=False,
             passed=False,
             target_used=last_target,
             returncode=last_res.returncode,
             timed_out=last_res.timed_out,
-            diagnostics=self._parse_json_diagnostics(last_res.stdout + "\n" + last_res.stderr),
+            diagnostics=last_diags,
             raw_stderr=last_res.stderr,
             module_report=mod_report,
         )

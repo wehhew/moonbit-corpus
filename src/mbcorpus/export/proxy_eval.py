@@ -31,10 +31,11 @@ import os
 from pathlib import Path
 import random
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
-from typing import Any, Callable, Iterator, Literal, Mapping, Sequence
+from typing import Any, Callable, Iterable, Iterator, Literal, Mapping, Sequence
 
 import polars as pl
 
@@ -46,10 +47,16 @@ from mbcorpus.export.eval_harness import (
     evaluate_predictions,
     paired_mcnemar_test,
 )
-from mbcorpus.io_utils import read_jsonl, write_jsonl, write_text_lf_nobom
+from mbcorpus.io_utils import read_jsonl, read_text_bom_safe, write_jsonl, write_text_lf_nobom
 from mbcorpus.mbt_bridge import MbtCoreBridge
 from mbcorpus.quality.decontaminate import HoldoutDecontamIndex
-from mbcorpus.rl_verifier.reward_server import _coerce_scaffold_files, trl_reward_func
+from mbcorpus.rl_verifier.reward_server import (
+    RewardVerifierConfig,
+    RlvrRewardVerifier,
+    _coerce_scaffold_files,
+    trl_reward_func,
+)
+from mbcorpus.toolchain.mooncakes_deps import resolve_or_extract_mooncakes_cache
 from mbcorpus.toolchain.migrator import SafeSyntaxMigrator
 from mbcorpus.toolchain.snippet_pool import SnippetSandboxPool
 
@@ -475,6 +482,7 @@ def _format_rl_prompt_conditioning(
     *,
     tokenizer: Any = None,
     use_chat_template: bool = False,
+    enable_thinking: bool | None = None,
 ) -> str:
     if isinstance(raw_prompt, str):
         clean = _normalize_lf(raw_prompt).strip()
@@ -485,6 +493,7 @@ def _format_rl_prompt_conditioning(
                 tokenizer,
                 [{"role": "user", "content": clean}],
                 add_generation_prompt=True,
+                enable_thinking=enable_thinking,
             )
         return clean + "\n\n"
 
@@ -507,6 +516,7 @@ def _format_rl_prompt_conditioning(
                 tokenizer,
                 norm_turns,
                 add_generation_prompt=True,
+                enable_thinking=enable_thinking,
             )
         parts.append("### Assistant:\n")
         return "\n\n".join(parts)
@@ -524,6 +534,7 @@ def prepare_rl_val_perplexity_pairs(
     use_chat_template: bool = False,
     max_prompt_tokens: int | None = None,
     max_prompt_chars: int | None = None,
+    enable_thinking: bool | None = None,
 ) -> list[tuple[str, str]]:
     """Extract `(prompt_text, reference_solution_code)` pairs from isolated `rl_val` rows.
 
@@ -583,6 +594,7 @@ def prepare_rl_val_perplexity_pairs(
             row_idx,
             tokenizer=tokenizer,
             use_chat_template=use_chat_template,
+            enable_thinking=enable_thinking,
         )
         ref_code_raw = _normalize_lf(str(row["reference_solution"] or "")).strip("\n")
         if not ref_code_raw.strip():
@@ -745,6 +757,10 @@ class ProxyAblationVerdict:
     leaked_training_docs: int
     failure_reasons: tuple[str, ...] = ()
     paired_mcnemar: dict[str, dict[str, Any]] = field(default_factory=dict)
+    rl_difficulty_filter: dict[str, Any] = field(default_factory=dict)
+    rl_training_telemetry: dict[str, Any] = field(default_factory=dict)
+    cpt_annealing_telemetry: dict[str, Any] = field(default_factory=dict)
+    sft_replay_telemetry: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -771,6 +787,14 @@ class ProxyAblationVerdict:
         }
         if self.paired_mcnemar:
             out["paired_mcnemar"] = {k: dict(v) for k, v in sorted(self.paired_mcnemar.items())}
+        if self.rl_difficulty_filter:
+            out["rl_difficulty_filter"] = dict(self.rl_difficulty_filter)
+        if self.rl_training_telemetry:
+            out["rl_training_telemetry"] = dict(self.rl_training_telemetry)
+        if self.cpt_annealing_telemetry:
+            out["cpt_annealing_telemetry"] = dict(self.cpt_annealing_telemetry)
+        if self.sft_replay_telemetry:
+            out["sft_replay_telemetry"] = dict(self.sft_replay_telemetry)
         return out
 
 
@@ -947,6 +971,10 @@ def evaluate_ablation_progression(
     training_texts: Sequence[str] = (),
     decontam_index: HoldoutDecontamIndex | None = None,
     paired_mcnemar: Mapping[str, Mapping[str, Any]] | None = None,
+    rl_difficulty_filter: Mapping[str, Any] | None = None,
+    rl_training_telemetry: Mapping[str, Any] | None = None,
+    cpt_annealing_telemetry: Mapping[str, Any] | None = None,
+    sft_replay_telemetry: Mapping[str, Any] | None = None,
 ) -> ProxyAblationVerdict:
     """Verify `QUALITY_ASSURANCE.md` Layer 5 acceptance criteria and contamination anomalies."""
     if len(stages) < 2:
@@ -1100,6 +1128,10 @@ def evaluate_ablation_progression(
         leaked_training_docs=leaked_docs,
         failure_reasons=tuple(failures),
         paired_mcnemar={k: dict(v) for k, v in (paired_mcnemar or {}).items()},
+        rl_difficulty_filter=dict(rl_difficulty_filter or {}),
+        rl_training_telemetry=dict(rl_training_telemetry or {}),
+        cpt_annealing_telemetry=dict(cpt_annealing_telemetry or {}),
+        sft_replay_telemetry=dict(sft_replay_telemetry or {}),
     )
 
 
@@ -1378,15 +1410,366 @@ def write_proxy_ablation_reports(
     return md_path, json_path
 
 
+VALID_GRPO_LOSS_TYPES: frozenset[str] = frozenset(
+    {"grpo", "cispo", "dr_grpo", "dapo", "bnpo"}
+)
+VALID_GRPO_SCALE_REWARDS: frozenset[str] = frozenset(
+    {"group", "batch", "none", "true", "false"}
+)
+VALID_CPT_ANNEAL_SCHEDULERS: frozenset[str] = frozenset({"linear", "cosine"})
+CISPO_DEFAULT_EPSILON_HIGH: float = 5.0
+LIGER_INCOMPATIBLE_MODEL_TYPES: frozenset[str] = frozenset(
+    {"qwen3_5", "qwen3_5_moe", "gemma4"}
+)
+_FROZEN_AUX_SUBMODULE_NAMES: frozenset[str] = frozenset(
+    {
+        "visual",
+        "vision_tower",
+        "vision_model",
+        "audio_tower",
+        "multi_modal_projector",
+        "mtp",
+    }
+)
+_STANDARD_LORA_PROJECTIONS: tuple[str, ...] = (
+    "q_proj",
+    "k_proj",
+    "v_proj",
+    "o_proj",
+    "gate_proj",
+    "up_proj",
+    "down_proj",
+)
+_GATED_DELTANET_LORA_PROJECTIONS: tuple[str, ...] = (
+    "in_proj_qkv",
+    "in_proj_z",
+    "in_proj_a",
+    "in_proj_b",
+    "out_proj",
+)
+_ALL_LANGUAGE_LORA_PROJECTIONS: tuple[str, ...] = (
+    _STANDARD_LORA_PROJECTIONS + _GATED_DELTANET_LORA_PROJECTIONS
+)
+_FORBIDDEN_LORA_LEAVES: frozenset[str] = frozenset({"lm_head", "embed_tokens"})
+
+
+def _safe_apply_chat_template(
+    tokenizer: Any,
+    messages: Sequence[Mapping[str, Any]],
+    *,
+    tokenize: bool = False,
+    add_generation_prompt: bool = True,
+    enable_thinking: bool | None = None,
+) -> str:
+    """Safely invoke `tokenizer.apply_chat_template(...)`.
+
+    - When `enable_thinking is None` (default), omits the `enable_thinking` kwarg completely so
+      existing chat templates (including Qwen3 default behavior) remain 100% backward-compatible.
+    - When `enable_thinking` is explicitly `True` or `False`, passes `enable_thinking=<bool>`
+      with graceful `TypeError` fallback for older/custom tokenizers that reject the kwarg.
+    """
+    norm_msgs = [
+        {
+            "role": str(m.get("role", "user")).strip().lower(),
+            "content": str(m.get("content", "")),
+        }
+        for m in messages
+    ]
+    if enable_thinking is None:
+        return str(
+            tokenizer.apply_chat_template(
+                norm_msgs,
+                tokenize=tokenize,
+                add_generation_prompt=add_generation_prompt,
+            )
+        )
+    try:
+        return str(
+            tokenizer.apply_chat_template(
+                norm_msgs,
+                tokenize=tokenize,
+                add_generation_prompt=add_generation_prompt,
+                enable_thinking=bool(enable_thinking),
+            )
+        )
+    except TypeError:
+        return str(
+            tokenizer.apply_chat_template(
+                norm_msgs,
+                tokenize=tokenize,
+                add_generation_prompt=add_generation_prompt,
+            )
+        )
+
+
+def _extract_model_types_and_archs(cfg: Any, model: Any = None) -> tuple[set[str], list[str]]:
+    model_types: set[str] = set()
+    archs: list[str] = []
+    configs: list[Any] = []
+    if cfg is not None:
+        configs.append(cfg)
+    if model is not None:
+        m_cfg = getattr(model, "config", None)
+        if m_cfg is not None:
+            configs.append(m_cfg)
+        base_m = getattr(model, "base_model", None)
+        if base_m is not None:
+            bm_cfg = getattr(base_m, "config", None)
+            if bm_cfg is not None:
+                configs.append(bm_cfg)
+    for c in configs:
+        mt = getattr(c, "model_type", None)
+        if isinstance(mt, str) and mt.strip():
+            model_types.add(mt.strip().lower())
+        text_cfg = getattr(c, "text_config", None)
+        if text_cfg is not None:
+            t_mt = getattr(text_cfg, "model_type", None)
+            if isinstance(t_mt, str) and t_mt.strip():
+                model_types.add(t_mt.strip().lower())
+        raw_archs = getattr(c, "architectures", None)
+        if isinstance(raw_archs, (list, tuple)):
+            for a in raw_archs:
+                if a:
+                    archs.append(str(a))
+    if model is not None:
+        cls_name = type(model).__name__
+        if cls_name:
+            archs.append(cls_name)
+    return model_types, archs
+
+
+def _is_vlm_or_conditional_generation_config(cfg: Any) -> bool:
+    model_types, archs = _extract_model_types_and_archs(cfg)
+    if any("ForConditionalGeneration" in a for a in archs):
+        return True
+    if any(
+        mt in LIGER_INCOMPATIBLE_MODEL_TYPES or mt.startswith("qwen3_5")
+        for mt in model_types
+    ):
+        return True
+    return False
+
+
+def _freeze_non_language_submodules(model: Any) -> int:
+    """Freeze all parameters inside multimodal / auxiliary subtrees (`visual`, `vision_tower`,
+    `vision_model`, `audio_tower`, `multi_modal_projector`, `mtp`) immediately after loading.
+    """
+    frozen_ids: set[int] = set()
+
+    def _freeze_param(p: Any) -> None:
+        pid = id(p)
+        if pid in frozen_ids:
+            return
+        if hasattr(p, "requires_grad_") and callable(p.requires_grad_):
+            p.requires_grad_(False)
+            frozen_ids.add(pid)
+        elif hasattr(p, "requires_grad"):
+            try:
+                p.requires_grad = False
+                frozen_ids.add(pid)
+            except Exception:
+                pass
+
+    if hasattr(model, "named_parameters") and callable(model.named_parameters):
+        try:
+            for name, param in model.named_parameters():
+                parts = str(name).split(".")
+                if any(part in _FROZEN_AUX_SUBMODULE_NAMES for part in parts):
+                    _freeze_param(param)
+        except Exception:
+            pass
+
+    roots = [model]
+    inner = getattr(model, "model", None)
+    if inner is not None:
+        roots.append(inner)
+    for root in roots:
+        for attr in _FROZEN_AUX_SUBMODULE_NAMES:
+            sub = getattr(root, attr, None)
+            if sub is None:
+                continue
+            if hasattr(sub, "requires_grad_") and callable(sub.requires_grad_):
+                try:
+                    sub.requires_grad_(False)
+                except Exception:
+                    pass
+            if hasattr(sub, "parameters") and callable(sub.parameters):
+                try:
+                    for param in sub.parameters():
+                        _freeze_param(param)
+                except Exception:
+                    pass
+    return len(frozen_ids)
+
+
+def _load_pretrained_text_or_vlm_model(
+    model_path: str,
+    transformers: Any,
+    **kwargs: Any,
+) -> Any:
+    """Load a causal LM or multimodal `ForConditionalGeneration` shell (`Qwen3.5`, `Gemma 4`),
+    routing `ForConditionalGeneration` architectures to `AutoModelForImageTextToText` (with
+    `AutoModelForVision2Seq` / `AutoModelForCausalLM` fallbacks) and immediately freezing any
+    non-language submodules (`visual`, `vision_tower`, `mtp`, etc.).
+    """
+    cfg = None
+    auto_cfg_cls = getattr(transformers, "AutoConfig", None)
+    if auto_cfg_cls is not None and hasattr(auto_cfg_cls, "from_pretrained"):
+        try:
+            cfg = auto_cfg_cls.from_pretrained(
+                model_path,
+                trust_remote_code=bool(kwargs.get("trust_remote_code", True)),
+            )
+        except Exception:
+            cfg = None
+
+    is_vlm = _is_vlm_or_conditional_generation_config(cfg)
+    if is_vlm:
+        loader_names = (
+            "AutoModelForImageTextToText",
+            "AutoModelForVision2Seq",
+            "AutoModelForCausalLM",
+        )
+    else:
+        loader_names = (
+            "AutoModelForCausalLM",
+            "AutoModelForImageTextToText",
+            "AutoModelForVision2Seq",
+        )
+
+    loaders = [
+        getattr(transformers, name)
+        for name in loader_names
+        if hasattr(transformers, name) and getattr(transformers, name) is not None
+    ]
+    if not loaders:
+        raise RuntimeError(
+            "No supported transformers AutoModel loader found "
+            f"(checked {loader_names!r})."
+        )
+
+    model = None
+    last_val_err: Exception | None = None
+    for idx, loader_cls in enumerate(loaders):
+        try:
+            model = loader_cls.from_pretrained(model_path, **kwargs)
+            break
+        except ValueError as exc:
+            last_val_err = exc
+            if idx + 1 < len(loaders):
+                continue
+            raise
+    if model is None:
+        if last_val_err is not None:
+            raise last_val_err
+        raise RuntimeError(f"Failed to load pretrained model from {model_path!r}")
+
+    _freeze_non_language_submodules(model)
+    return model
+
+
+def should_enable_liger_kernel(
+    *,
+    has_liger: bool,
+    disable_liger: bool = False,
+    model_config: Any = None,
+    model: Any = None,
+) -> tuple[bool, str | None]:
+    """Return `(enable_liger, skip_reason)` enforcing safety guardrails for hybrid/VLM models."""
+    if not has_liger:
+        return False, None
+    if disable_liger:
+        return False, "explicitly disabled via --disable-liger"
+    model_types, archs = _extract_model_types_and_archs(model_config, model=model)
+    bad_types = sorted(
+        mt
+        for mt in model_types
+        if mt in LIGER_INCOMPATIBLE_MODEL_TYPES or mt.startswith("qwen3_5")
+    )
+    if bad_types:
+        return (
+            False,
+            f"model_type={bad_types!r} uses hybrid/multimodal layers incompatible with Liger fused kernels",
+        )
+    bad_archs = [a for a in archs if "ForConditionalGeneration" in a]
+    if bad_archs:
+        return (
+            False,
+            f"architecture {bad_archs[0]!r} (ForConditionalGeneration) is incompatible with Liger fused kernels",
+        )
+    return True, None
+
+
+def _copy_auxiliary_model_files(
+    base_model_path: str,
+    merged_dir: Path,
+    transformers: Any = None,
+    *,
+    is_multimodal: bool = False,
+) -> list[str]:
+    """Ensure `merged_dir` contains `config.json`, `tokenizer*`, `*processor*`, `chat_template*`,
+    and `generation_config.json` so vLLM / HF load the merged directory cleanly.
+    """
+    copied: list[str] = []
+    base_dir = Path(base_model_path)
+    if base_dir.is_dir():
+        patterns = (
+            "config.json",
+            "generation_config.json",
+            "tokenizer*",
+            "*processor*.json",
+            "chat_template*",
+            "vocab.*",
+            "merges.txt",
+            "special_tokens_map.json",
+            "added_tokens.json",
+        )
+        for pat in patterns:
+            for src_file in sorted(base_dir.glob(pat)):
+                if not src_file.is_file():
+                    continue
+                dst_file = merged_dir / src_file.name
+                if not dst_file.exists():
+                    shutil.copy2(src_file, dst_file)
+                    copied.append(src_file.name)
+
+    has_processor_json = any(merged_dir.glob("*processor*.json"))
+    if (
+        is_multimodal
+        and not has_processor_json
+        and transformers is not None
+        and hasattr(transformers, "AutoProcessor")
+    ):
+        try:
+            proc = transformers.AutoProcessor.from_pretrained(
+                base_model_path, trust_remote_code=True
+            )
+            if hasattr(proc, "save_pretrained"):
+                proc.save_pretrained(str(merged_dir))
+                copied.append("AutoProcessor")
+        except Exception:
+            pass
+    return copied
+
+
 @dataclass(frozen=True)
 class ProxyTrainingConfig:
-    """Configuration for 1.5B–12B LoRA CPT -> LoRA SFT -> GRPO RLVR ablation on Linux GPUs."""
+    """Configuration for 1.5B–12B LoRA CPT -> LoRA SFT -> GRPO/CISPO RLVR ablation on Linux GPUs."""
 
     base_model: str = "Qwen/Qwen2.5-Coder-1.5B"
     lora_r: int = 16
     lora_alpha: int = 32
     lora_dropout: float = 0.05
+    lora_target_modules: tuple[str, ...] | None = None
     cpt_max_steps: int = 200
+    cpt_filter_tier: str | None = None
+    cpt_anneal_steps: int = 0
+    cpt_anneal_learning_rate: float | None = None
+    cpt_anneal_scheduler: str = "linear"
+    cpt_anneal_tier: str = "tier1_verified"
+    cpt_anneal_include_docs: bool = False
+    cpt_anneal_replay_ratio: float | None = None
+    cpt_anneal_fim_rate: float | None = None
     sft_max_steps: int = 200
     rlvr_max_steps: int = 60
     learning_rate: float = 2e-4
@@ -1401,6 +1784,18 @@ class ProxyTrainingConfig:
     grpo_load_in_4bit: bool = False
     grpo_optim: str | None = None
     grpo_grad_accum: int | None = None
+    grpo_loss_type: str = "grpo"
+    grpo_beta: float | None = None
+    grpo_num_iterations: int = 1
+    grpo_epsilon: float | None = None
+    grpo_epsilon_high: float | None = None
+    grpo_scale_rewards: str | None = None
+    grpo_mask_truncated_completions: bool = False
+    grpo_cast_lm_head_to_fp32: bool = False
+    grpo_filter_zero_std_groups: bool = False
+    rl_pass_rate_manifest: Path | None = None
+    rl_min_pass_rate: float | None = None
+    rl_max_pass_rate: float | None = None
     gradient_checkpointing: bool = False
     max_eval_tasks: int | None = None
     eval_batch_size: int = 16
@@ -1423,6 +1818,12 @@ class ProxyTrainingConfig:
     skip_cpt: bool = False
     baseline_use_chat_template: bool = False
     merge_cpt_before_sft: bool = False
+    merged_cache_dir: Path | None = None
+    merge_lora_scale: float = 1.0
+    disable_liger: bool = False
+    enable_thinking: bool | None = None
+    sft_replay_jsonl: Path | None = None
+    sft_replay_ratio: float = 0.0
     save_steps: int = 0
     cpt_save_steps: int | None = None
     sft_save_steps: int | None = None
@@ -1431,13 +1832,108 @@ class ProxyTrainingConfig:
     resume: bool = True
     skip_post_train_decontam: bool = False
     sandbox_pool_size: int = 0
+    mooncakes_cache_dir: Path | None = None
     seed: int = 42
 
     def __post_init__(self) -> None:
+        if self.mooncakes_cache_dir is not None and not isinstance(self.mooncakes_cache_dir, Path):
+            object.__setattr__(
+                self,
+                "mooncakes_cache_dir",
+                Path(str(self.mooncakes_cache_dir)),
+            )
+        if self.merged_cache_dir is not None and not isinstance(self.merged_cache_dir, Path):
+            object.__setattr__(
+                self,
+                "merged_cache_dir",
+                Path(str(self.merged_cache_dir)),
+            )
+        if self.sft_replay_jsonl is not None and not isinstance(self.sft_replay_jsonl, Path):
+            object.__setattr__(
+                self,
+                "sft_replay_jsonl",
+                Path(str(self.sft_replay_jsonl)),
+            )
+        if self.cpt_filter_tier is not None:
+            filt_clean = str(self.cpt_filter_tier).strip()
+            object.__setattr__(self, "cpt_filter_tier", filt_clean or None)
+        if not (0.0 <= float(self.sft_replay_ratio) < 1.0):
+            raise ValueError(
+                f"sft_replay_ratio must be in [0.0, 1.0), got {self.sft_replay_ratio!r}"
+            )
+        if float(self.merge_lora_scale) <= 0.0:
+            raise ValueError(
+                f"merge_lora_scale must be > 0.0, got {self.merge_lora_scale!r}"
+            )
+        if self.rl_pass_rate_manifest is not None and not isinstance(
+            self.rl_pass_rate_manifest, Path
+        ):
+            object.__setattr__(
+                self,
+                "rl_pass_rate_manifest",
+                Path(str(self.rl_pass_rate_manifest)),
+            )
+        if self.lora_target_modules is not None and not isinstance(self.lora_target_modules, tuple):
+            object.__setattr__(
+                self,
+                "lora_target_modules",
+                tuple(str(x).strip() for x in self.lora_target_modules if str(x).strip()),
+            )
         if self.grpo_load_in_4bit and self.use_vllm_grpo:
             raise ValueError(
                 "Invalid configuration: --grpo-load-in-4bit cannot be combined with --use-vllm-grpo "
                 "(colocated vLLM GRPO does not support 4-bit bitsandbytes QLoRA weights)."
+            )
+        loss_norm = str(self.grpo_loss_type or "grpo").strip().lower()
+        if loss_norm not in VALID_GRPO_LOSS_TYPES:
+            raise ValueError(
+                f"Invalid grpo_loss_type={self.grpo_loss_type!r}; "
+                f"expected one of {sorted(VALID_GRPO_LOSS_TYPES)!r}"
+            )
+        if loss_norm != self.grpo_loss_type:
+            object.__setattr__(self, "grpo_loss_type", loss_norm)
+        if self.grpo_beta is not None and float(self.grpo_beta) < 0.0:
+            raise ValueError(f"grpo_beta must be >= 0.0 when set, got {self.grpo_beta!r}")
+        if int(self.grpo_num_iterations) < 1:
+            raise ValueError(
+                f"grpo_num_iterations must be >= 1, got {self.grpo_num_iterations!r}"
+            )
+        if self.grpo_epsilon is not None and float(self.grpo_epsilon) <= 0.0:
+            raise ValueError(
+                f"grpo_epsilon must be > 0.0 when set, got {self.grpo_epsilon!r}"
+            )
+        if self.grpo_epsilon_high is not None and float(self.grpo_epsilon_high) <= 0.0:
+            raise ValueError(
+                f"grpo_epsilon_high must be > 0.0 when set, got {self.grpo_epsilon_high!r}"
+            )
+        if self.grpo_scale_rewards is not None:
+            sr_norm = str(self.grpo_scale_rewards).strip().lower()
+            if sr_norm not in VALID_GRPO_SCALE_REWARDS:
+                raise ValueError(
+                    f"Invalid grpo_scale_rewards={self.grpo_scale_rewards!r}; "
+                    f"expected one of {sorted(VALID_GRPO_SCALE_REWARDS)!r}"
+                )
+            if sr_norm != self.grpo_scale_rewards:
+                object.__setattr__(self, "grpo_scale_rewards", sr_norm)
+        if self.grpo_cast_lm_head_to_fp32 and self.lora_target_modules is not None:
+            if "lm_head" in self.lora_target_modules:
+                raise ValueError(
+                    "Invalid configuration: --grpo-cast-lm-head-to-fp32 cannot be enabled when "
+                    "'lm_head' is included in LoRA target_modules."
+                )
+        for pname, pval in (
+            ("rl_min_pass_rate", self.rl_min_pass_rate),
+            ("rl_max_pass_rate", self.rl_max_pass_rate),
+        ):
+            if pval is not None and not (0.0 <= float(pval) <= 1.0):
+                raise ValueError(f"{pname} must be in [0.0, 1.0], got {pval!r}")
+        if (
+            self.rl_min_pass_rate is not None
+            and self.rl_max_pass_rate is not None
+            and float(self.rl_min_pass_rate) > float(self.rl_max_pass_rate)
+        ):
+            raise ValueError(
+                f"rl_min_pass_rate ({self.rl_min_pass_rate}) must be <= rl_max_pass_rate ({self.rl_max_pass_rate})"
             )
         if self.grpo_grad_accum is not None and int(self.grpo_grad_accum) < 1:
             raise ValueError(
@@ -1468,6 +1964,827 @@ class ProxyTrainingConfig:
             raise ValueError(
                 f"save_total_limit must be >= 1, got {self.save_total_limit!r}"
             )
+        if int(self.cpt_anneal_steps) < 0:
+            raise ValueError(
+                f"cpt_anneal_steps must be >= 0, got {self.cpt_anneal_steps!r}"
+            )
+        if self.cpt_anneal_learning_rate is not None and float(self.cpt_anneal_learning_rate) <= 0.0:
+            raise ValueError(
+                f"cpt_anneal_learning_rate must be > 0.0 when set, got {self.cpt_anneal_learning_rate!r}"
+            )
+        sched_norm = str(self.cpt_anneal_scheduler or "linear").strip().lower()
+        if sched_norm not in VALID_CPT_ANNEAL_SCHEDULERS:
+            raise ValueError(
+                f"Invalid cpt_anneal_scheduler={self.cpt_anneal_scheduler!r}; "
+                f"expected one of {sorted(VALID_CPT_ANNEAL_SCHEDULERS)!r}"
+            )
+        if sched_norm != self.cpt_anneal_scheduler:
+            object.__setattr__(self, "cpt_anneal_scheduler", sched_norm)
+        tier_norm = str(self.cpt_anneal_tier or "").strip()
+        if int(self.cpt_anneal_steps) > 0 and not tier_norm:
+            raise ValueError("cpt_anneal_tier must be non-empty when cpt_anneal_steps > 0")
+        if tier_norm != self.cpt_anneal_tier:
+            object.__setattr__(self, "cpt_anneal_tier", tier_norm)
+        if self.cpt_anneal_replay_ratio is not None and not (
+            0.0 <= float(self.cpt_anneal_replay_ratio) < 1.0
+        ):
+            raise ValueError(
+                f"cpt_anneal_replay_ratio must be in [0.0, 1.0), got {self.cpt_anneal_replay_ratio!r}"
+            )
+        if self.cpt_anneal_fim_rate is not None and not (
+            0.0 <= float(self.cpt_anneal_fim_rate) <= 1.0
+        ):
+            raise ValueError(
+                f"cpt_anneal_fim_rate must be in [0.0, 1.0], got {self.cpt_anneal_fim_rate!r}"
+            )
+
+
+def select_cpt_main_rows(
+    cpt_rows: Sequence[Mapping[str, Any]],
+    *,
+    filter_tier: str | None = None,
+) -> list[dict[str, Any]]:
+    """Optionally filter Stage 2A main CPT rows by `quality_tier` (e.g. `'tier1_verified'`).
+
+    When `filter_tier` is `None` or empty, returns all rows unchanged for 100% backward compatibility.
+    Fails closed (`ValueError`) if an explicit `filter_tier` selects 0 rows.
+    """
+    tier_clean = str(filter_tier or "").strip()
+    if not tier_clean:
+        return [dict(r) for r in cpt_rows]
+    selected = [
+        dict(r)
+        for r in cpt_rows
+        if str(r.get("quality_tier") or "").strip() == tier_clean
+        and str(r.get("text") or "").strip()
+    ]
+    if not selected:
+        raise ValueError(
+            f"CPT main filter selected 0 rows for cpt_filter_tier={tier_clean!r} "
+            f"(total_cpt_rows={len(cpt_rows)})."
+        )
+    return selected
+
+
+def load_sft_replay_examples(replay_path: Path) -> list[dict[str, Any]]:
+    """Load ChatML SFT self-distillation / general replay JSONL while preserving `<think>...</think>` verbatim.
+
+    Each JSONL record must contain `"messages"` (`list[{role, content}]`) ending in a non-empty
+    `"assistant"` turn and may optionally specify `"enable_thinking": true | false`.
+    If an assistant message carries `"reasoning_content"` without an inline `<think>` block, it is
+    wrapped into `<think>\\n{reasoning_content}\\n</think>\\n\\n{content}` without stripping reasoning.
+    """
+    path = Path(replay_path).resolve()
+    if not path.is_file():
+        raise FileNotFoundError(f"SFT replay JSONL not found: {path}")
+
+    examples: list[dict[str, Any]] = []
+    for row_idx, row in enumerate(read_jsonl(path)):
+        raw_msgs = row.get("messages")
+        if not isinstance(raw_msgs, Sequence) or isinstance(raw_msgs, (str, bytes)):
+            raise ValueError(f"SFT replay row {row_idx} missing list 'messages'")
+        norm_msgs: list[dict[str, str]] = []
+        has_inline_think = False
+        for m in raw_msgs:
+            if not isinstance(m, Mapping):
+                continue
+            role = str(m.get("role") or "").strip().lower()
+            content = _normalize_lf(str(m.get("content") or ""))
+            reasoning = _normalize_lf(str(m.get("reasoning_content") or "")).strip()
+            if role == "assistant" and reasoning and "<think>" not in content:
+                content = f"<think>\n{reasoning}\n</think>\n\n{content.lstrip()}"
+            if role == "assistant" and ("<think>" in content or "</think>" in content):
+                has_inline_think = True
+            if role and content.strip():
+                norm_msgs.append({"role": role, "content": content})
+        if len(norm_msgs) < 2 or norm_msgs[-1]["role"] != "assistant":
+            continue
+
+        raw_think = row.get("enable_thinking")
+        if raw_think is None:
+            row_enable_thinking: bool | None = True if has_inline_think else None
+        else:
+            row_enable_thinking = bool(raw_think)
+
+        examples.append(
+            {
+                "id": str(row.get("id") or f"sft_replay_{row_idx}"),
+                "task_type": str(row.get("task_type") or "general_replay"),
+                "messages": norm_msgs,
+                "enable_thinking": row_enable_thinking,
+                "is_replay": True,
+            }
+        )
+    return examples
+
+
+def mix_sft_with_replay(
+    moonbit_sft_examples: Sequence[Mapping[str, Any]],
+    sft_replay_examples: Sequence[Mapping[str, Any]],
+    *,
+    replay_ratio: float = 0.0,
+    seed: int = 42,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Deterministically interleave general/self-distilled SFT replay examples with MoonBit SFT.
+
+    Preserves per-record `enable_thinking` flags and any `<think>...</think>` blocks verbatim.
+    When `replay_ratio <= 0.0`, returns MoonBit SFT unchanged. Fails closed (`ValueError`) if
+    `replay_ratio > 0.0` but 0 valid replay examples were supplied.
+    """
+    if not (0.0 <= float(replay_ratio) < 1.0):
+        raise ValueError(f"replay_ratio must be in [0.0, 1.0), got {replay_ratio!r}")
+
+    mb_items = [dict(ex) for ex in moonbit_sft_examples]
+    rep_items = [dict(ex) for ex in sft_replay_examples]
+    if not mb_items:
+        return [], {}
+    if float(replay_ratio) <= 0.0:
+        return mb_items, {}
+    if not rep_items:
+        raise ValueError(
+            f"sft_replay_ratio={replay_ratio!r} > 0.0 requires at least 1 valid SFT replay "
+            "example, but 0 were loaded."
+        )
+
+    rng = random.Random(seed)
+    mb_shuffled = list(mb_items)
+    rng.shuffle(mb_shuffled)
+
+    n_mb = len(mb_shuffled)
+    n_rep = max(1, int(round(n_mb * (float(replay_ratio) / (1.0 - float(replay_ratio))))))
+
+    rep_pool = list(rep_items)
+    rng.shuffle(rep_pool)
+    selected_replay: list[dict[str, Any]] = []
+    while len(selected_replay) < n_rep:
+        rem = n_rep - len(selected_replay)
+        if rem >= len(rep_pool):
+            selected_replay.extend(dict(x) for x in rep_pool)
+            rng.shuffle(rep_pool)
+        else:
+            selected_replay.extend(dict(x) for x in rep_pool[:rem])
+
+    total_slots = n_mb + n_rep
+    mixed: list[dict[str, Any]] = []
+    mb_idx = 0
+    rep_idx = 0
+    rep_acc = 0
+    for _ in range(total_slots):
+        rep_acc += n_rep
+        if rep_acc >= total_slots and rep_idx < n_rep:
+            rep_acc -= total_slots
+            mixed.append(selected_replay[rep_idx])
+            rep_idx += 1
+        elif mb_idx < n_mb:
+            mixed.append(mb_shuffled[mb_idx])
+            mb_idx += 1
+        elif rep_idx < n_rep:
+            mixed.append(selected_replay[rep_idx])
+            rep_idx += 1
+
+    think_true = sum(1 for x in selected_replay if bool(x.get("enable_thinking", False)))
+    think_false = len(selected_replay) - think_true
+    telemetry: dict[str, Any] = {
+        "sft_replay_ratio_requested": round(float(replay_ratio), 4),
+        "moonbit_sft_count": n_mb,
+        "replay_pool_count": len(rep_items),
+        "replay_selected_count": len(selected_replay),
+        "replay_thinking_true_count": think_true,
+        "replay_thinking_false_count": think_false,
+        "mixed_total_count": len(mixed),
+        "effective_replay_ratio": round(len(selected_replay) / float(len(mixed)), 4),
+    }
+    return mixed, telemetry
+
+
+def scale_peft_lora_adapters(peft_model: Any, scale: float) -> int:
+    """Apply WiSE-FT LoRA delta scaling (`theta_merged = theta_0 + scale * delta_theta`) before merge.
+
+    Prefers scaling each PEFT `LoraLayer.scaling` entry in-place (zero precision loss / zero extra
+    allocation); falls back to scaling `lora_B` weights in-place ONLY when no `scaling` dict is
+    present on any submodule (never swallows partial updates). Fails closed (`RuntimeError`) when
+    `scale != 1.0` and 0 adapter scaling entries or `lora_B` weights were scaled.
+    """
+    scale_f = float(scale)
+    if scale_f <= 0.0:
+        raise ValueError(f"merge_lora_scale must be > 0.0, got {scale!r}")
+    if math.isclose(scale_f, 1.0, rel_tol=1e-9, abs_tol=1e-9):
+        return 0
+
+    scaling_targets: list[tuple[dict[Any, Any], Any, float]] = []
+    if hasattr(peft_model, "modules") and callable(peft_model.modules):
+        for mod in peft_model.modules():
+            sc_map = getattr(mod, "scaling", None)
+            if isinstance(sc_map, dict) and sc_map:
+                for adapter_name, val in list(sc_map.items()):
+                    if isinstance(val, (int, float)) and not isinstance(val, bool):
+                        scaling_targets.append((sc_map, adapter_name, float(val)))
+
+    if scaling_targets:
+        for sc_map, adapter_name, orig_val in scaling_targets:
+            sc_map[adapter_name] = orig_val * scale_f
+        return len(scaling_targets)
+
+    scaled_count = 0
+    if hasattr(peft_model, "named_parameters") and callable(peft_model.named_parameters):
+        for name, param in peft_model.named_parameters():
+            if "lora_b" in str(name).lower():
+                if hasattr(param, "data") and hasattr(param.data, "mul_"):
+                    param.data.mul_(scale_f)
+                    scaled_count += 1
+                elif hasattr(param, "mul_"):
+                    param.mul_(scale_f)
+                    scaled_count += 1
+                elif hasattr(param, "data"):
+                    param.data = param.data * scale_f
+                    scaled_count += 1
+
+    if scaled_count == 0:
+        raise RuntimeError(
+            f"WiSE-FT merge scaling requested (merge_lora_scale={scale_f}) but 0 PEFT LoRA "
+            "scaling entries or lora_B parameters were found to scale; aborting merge fail-closed."
+        )
+    return scaled_count
+
+
+def select_cpt_annealing_rows(
+    cpt_rows: Sequence[Mapping[str, Any]],
+    *,
+    target_tier: str = "tier1_verified",
+    cpt_docs_rows: Sequence[Mapping[str, Any]] = (),
+    include_docs: bool = False,
+) -> list[dict[str, Any]]:
+    """Select high-quality CPT Stage 2B annealing rows (`quality_tier == target_tier` + optional docs).
+
+    Fails closed (`ValueError`) if 0 rows match so annealing never silently runs on an empty set.
+    """
+    tier_clean = str(target_tier or "").strip()
+    selected: list[dict[str, Any]] = [
+        dict(r)
+        for r in cpt_rows
+        if str(r.get("quality_tier") or "").strip() == tier_clean and str(r.get("text") or "").strip()
+    ]
+    if include_docs:
+        for r in cpt_docs_rows:
+            if str(r.get("text") or "").strip():
+                selected.append(dict(r))
+    if not selected:
+        raise ValueError(
+            f"CPT annealing filter selected 0 rows for quality_tier={tier_clean!r} "
+            f"(include_docs={include_docs}, total_cpt_rows={len(cpt_rows)}, "
+            f"total_cpt_docs_rows={len(cpt_docs_rows)})."
+        )
+    return selected
+
+
+def estimate_cpt_anneal_epochs(
+    num_chunks: int,
+    *,
+    anneal_steps: int,
+    per_device_train_batch_size: int,
+    gradient_accumulation_steps: int,
+) -> float:
+    """Estimate annealing epochs over packed chunks to guard against small-subset overfitting."""
+    samples_per_step = max(1, int(per_device_train_batch_size) * int(gradient_accumulation_steps))
+    return (max(0, int(anneal_steps)) * samples_per_step) / float(max(1, int(num_chunks)))
+
+
+def resolve_cpt_main_scheduler(config: ProxyTrainingConfig) -> str:
+    """Use `constant_with_warmup` for Stage 2A WSD plateau when annealing is enabled and user kept default `cosine`."""
+    if int(config.cpt_anneal_steps) > 0 and config.lr_scheduler_type == "cosine":
+        return "constant_with_warmup"
+    return config.lr_scheduler_type
+
+
+def load_rl_pass_rate_manifest(manifest_path: Path) -> dict[str, float]:
+    """Load an offline `G=8` difficulty calibration manifest (`JSON` or `JSONL`) mapping `task_id -> pass_rate`."""
+    path = Path(manifest_path).resolve()
+    if not path.is_file():
+        raise FileNotFoundError(f"RL pass-rate manifest not found: {path}")
+    raw_text = read_text_bom_safe(path).strip()
+    if not raw_text:
+        return {}
+
+    out: dict[str, float] = {}
+    if path.suffix.lower() == ".jsonl":
+        for line_no, raw_ln in enumerate(raw_text.splitlines(), start=1):
+            ln = raw_ln.strip()
+            if not ln:
+                continue
+            obj = json.loads(ln)
+            if not isinstance(obj, Mapping):
+                raise ValueError(f"Expected JSON object at {path}:{line_no}")
+            tid = str(obj.get("id") or obj.get("task_id") or "").strip()
+            pr = obj.get("pass_rate")
+            if tid and pr is not None:
+                out[tid] = float(pr)
+        return out
+
+    data = json.loads(raw_text)
+    if isinstance(data, list):
+        for item in data:
+            if isinstance(item, Mapping):
+                tid = str(item.get("id") or item.get("task_id") or "").strip()
+                pr = item.get("pass_rate")
+                if tid and pr is not None:
+                    out[tid] = float(pr)
+        return out
+
+    if isinstance(data, Mapping):
+        nested = data.get("pass_rates") or data.get("tasks")
+        if isinstance(nested, Mapping):
+            for k, v in nested.items():
+                if isinstance(v, Mapping) and v.get("pass_rate") is not None:
+                    out[str(k)] = float(v["pass_rate"])
+                elif isinstance(v, (int, float)):
+                    out[str(k)] = float(v)
+            return out
+        if isinstance(nested, list):
+            for item in nested:
+                if isinstance(item, Mapping):
+                    tid = str(item.get("id") or item.get("task_id") or "").strip()
+                    pr = item.get("pass_rate")
+                    if tid and pr is not None:
+                        out[tid] = float(pr)
+            return out
+        for k, v in data.items():
+            if isinstance(v, (int, float)) and not isinstance(v, bool):
+                out[str(k)] = float(v)
+            elif isinstance(v, Mapping) and v.get("pass_rate") is not None:
+                out[str(k)] = float(v["pass_rate"])
+        return out
+
+    raise ValueError(f"Unsupported pass-rate manifest structure in {path}")
+
+
+def filter_rl_train_rows_by_pass_rate(
+    rl_train_rows: Sequence[Mapping[str, Any]],
+    *,
+    manifest_path: Path | None = None,
+    pass_rates: Mapping[str, float] | None = None,
+    min_pass_rate: float | None = None,
+    max_pass_rate: float | None = None,
+) -> tuple[list[dict[str, Any]], dict[str, int]]:
+    """Filter `rl_train` rows to the informative difficulty band `[min_pass_rate, max_pass_rate]`.
+
+    Supports an external JSON/JSONL manifest (`manifest_path`), an in-memory `pass_rates` dict,
+    and/or inline `row["pass_rate"]` fields. Fails closed (`ValueError`) if active filtering leaves
+    0 tasks so training never proceeds on an empty dataset.
+    """
+    rows_list = [dict(r) for r in rl_train_rows]
+    total = len(rows_list)
+    filtering_active = (
+        manifest_path is not None
+        or pass_rates is not None
+        or min_pass_rate is not None
+        or max_pass_rate is not None
+    )
+    if not filtering_active:
+        return rows_list, {
+            "total_rl_train": total,
+            "kept_after_difficulty_filter": total,
+            "dropped_too_hard": 0,
+            "dropped_too_easy": 0,
+            "missing_manifest_count": 0,
+        }
+
+    rate_map: dict[str, float] = {}
+    if manifest_path is not None:
+        rate_map.update(load_rl_pass_rate_manifest(manifest_path))
+    if pass_rates is not None:
+        for k, v in pass_rates.items():
+            rate_map[str(k)] = float(v)
+
+    lo = 0.0 if min_pass_rate is None else float(min_pass_rate)
+    hi = 1.0 if max_pass_rate is None else float(max_pass_rate)
+    if lo > hi:
+        raise ValueError(f"min_pass_rate ({lo}) must be <= max_pass_rate ({hi})")
+
+    kept: list[dict[str, Any]] = []
+    dropped_hard = 0
+    dropped_easy = 0
+    missing_cnt = 0
+
+    for row in rows_list:
+        tid = str(row.get("id") or row.get("task_id") or "").strip()
+        pr_val: float | None = None
+        if tid and tid in rate_map:
+            pr_val = float(rate_map[tid])
+        elif row.get("pass_rate") is not None:
+            pr_val = float(row["pass_rate"])
+
+        if pr_val is None:
+            missing_cnt += 1
+            continue
+        if pr_val < lo - 1e-12:
+            dropped_hard += 1
+            continue
+        if pr_val > hi + 1e-12:
+            dropped_easy += 1
+            continue
+        kept.append(row)
+
+    summary = {
+        "total_rl_train": total,
+        "kept_after_difficulty_filter": len(kept),
+        "dropped_too_hard": dropped_hard,
+        "dropped_too_easy": dropped_easy,
+        "missing_manifest_count": missing_cnt,
+    }
+    if not kept:
+        raise ValueError(
+            "Difficulty band filter left 0 rl_train tasks "
+            f"(total={total}, band=[{lo}, {hi}], dropped_too_hard={dropped_hard}, "
+            f"dropped_too_easy={dropped_easy}, missing_manifest_count={missing_cnt})."
+        )
+    return kept, summary
+
+
+def resolve_grpo_scale_rewards(
+    scale_rewards: str | None,
+    grpo_config_cls: Any,
+) -> str | bool | None:
+    """Dynamically adapt `scale_rewards` to TRL's `GRPOConfig.__dataclass_fields__` (str vs legacy bool)."""
+    if scale_rewards is None:
+        return None
+    norm = str(scale_rewards).strip().lower()
+    if norm not in VALID_GRPO_SCALE_REWARDS:
+        raise ValueError(
+            f"Invalid grpo_scale_rewards={scale_rewards!r}; expected one of {sorted(VALID_GRPO_SCALE_REWARDS)!r}"
+        )
+
+    dc_fields = getattr(grpo_config_cls, "__dataclass_fields__", None)
+    field_obj = dc_fields.get("scale_rewards") if isinstance(dc_fields, Mapping) else None
+    expects_bool_only = False
+    if field_obj is not None:
+        ann = field_obj.type
+        default_val = field_obj.default
+        if ann is bool:
+            expects_bool_only = True
+        elif isinstance(ann, str):
+            ann_clean = ann.strip().lower()
+            if ann_clean in ("bool", "bool | none", "optional[bool]"):
+                expects_bool_only = True
+        elif isinstance(default_val, bool) and "str" not in str(ann).lower():
+            expects_bool_only = True
+
+    if expects_bool_only:
+        return norm in ("group", "batch", "true")
+    if norm == "true":
+        return True
+    if norm == "false":
+        return False
+    return norm
+
+
+def _has_lm_head_in_lora_targets(
+    lora_target_modules: Sequence[str] | str | None,
+    model: Any = None,
+) -> bool:
+    if isinstance(lora_target_modules, str):
+        if "lm_head" in lora_target_modules:
+            return True
+    elif isinstance(lora_target_modules, Iterable):
+        if any(str(m).strip() == "lm_head" for m in lora_target_modules):
+            return True
+
+    peft_cfgs = getattr(model, "peft_config", None) if model is not None else None
+    if isinstance(peft_cfgs, Mapping):
+        for cfg_obj in peft_cfgs.values():
+            tm = getattr(cfg_obj, "target_modules", None)
+            if isinstance(tm, str) and "lm_head" in tm:
+                return True
+            if isinstance(tm, Iterable) and not isinstance(tm, (str, bytes)):
+                if any(str(m).strip() == "lm_head" for m in tm):
+                    return True
+    return False
+
+
+def configure_grpo_loss_and_args(
+    config: ProxyTrainingConfig,
+    grpo_config_cls: Any,
+    base_kwargs: Mapping[str, Any],
+    *,
+    lora_target_modules: Sequence[str] | str | None = None,
+    model: Any = None,
+) -> tuple[dict[str, Any], list[str]]:
+    """Populate `GRPOConfig` kwargs for GRPO/CISPO/DAPO/Dr.GRPO/BNPO with strict TRL safety guards.
+
+    Enforces 3 critical TRL source-code guardrails:
+      1. TRL #7916/#7917 5x gradient-drop guard: if `grpo_loss_type == "cispo"` and
+         `grpo_epsilon_high is None`, automatically injects `epsilon_high = 5.0` and emits a notice.
+      2. Zero silent downgrade: if `grpo_loss_type != "grpo"` and the installed TRL `GRPOConfig`
+         lacks `loss_type` (or `epsilon_high` for CISPO), raises `RuntimeError` immediately.
+      3. `cast_lm_head_to_fp32` mutual exclusion with `"lm_head"` in LoRA `target_modules`.
+    """
+    kwargs = dict(base_kwargs)
+    notices: list[str] = []
+    grpo_sig_params = inspect.signature(grpo_config_cls.__init__).parameters
+
+    if config.grpo_cast_lm_head_to_fp32:
+        if _has_lm_head_in_lora_targets(
+            lora_target_modules if lora_target_modules is not None else config.lora_target_modules,
+            model=model,
+        ):
+            raise ValueError(
+                "Invalid configuration: --grpo-cast-lm-head-to-fp32 cannot be combined with "
+                "'lm_head' in LoRA target_modules."
+            )
+        if "cast_lm_head_to_fp32" in grpo_sig_params:
+            kwargs["cast_lm_head_to_fp32"] = True
+        else:
+            notices.append(
+                "[P4 GRPO] Installed TRL GRPOConfig has no `cast_lm_head_to_fp32` parameter; "
+                "casting model lm_head to fp32 directly if available."
+            )
+
+    loss_type = str(config.grpo_loss_type or "grpo").strip().lower()
+    if loss_type != "grpo":
+        if "loss_type" not in grpo_sig_params:
+            raise RuntimeError(
+                f"Requested --grpo-loss-type={loss_type!r}, but the installed TRL GRPOConfig does "
+                "not support `loss_type`. Refusing to silently downgrade to vanilla GRPO. "
+                "Upgrade TRL (`pip install 'trl>=1.18.0'`)."
+            )
+        kwargs["loss_type"] = loss_type
+    elif "loss_type" in grpo_sig_params:
+        kwargs["loss_type"] = "grpo"
+
+    eff_epsilon_high = config.grpo_epsilon_high
+    if loss_type == "cispo":
+        if eff_epsilon_high is None:
+            eff_epsilon_high = CISPO_DEFAULT_EPSILON_HIGH
+            notices.append(
+                "[P4 CISPO] Auto-setting epsilon_high=5.0 because grpo_epsilon_high was None "
+                "(guards against TRL #7916/#7917 5x gradient drop in trl 0.26.0-1.17.1; "
+                "Colab production recommends trl>=1.18.0)."
+            )
+        if "epsilon_high" not in grpo_sig_params:
+            raise RuntimeError(
+                "Requested --grpo-loss-type='cispo', but the installed TRL GRPOConfig lacks "
+                "`epsilon_high`. Refusing to silently downgrade. Upgrade TRL (`pip install 'trl>=1.18.0'`)."
+            )
+        if int(config.grpo_num_iterations) < 2:
+            notices.append(
+                "[P4 CISPO] Warning: grpo_num_iterations=1 makes coef_1==1.0 on every step "
+                "(CISPO degenerates to DAPO). Recommend --grpo-num-iterations 2."
+            )
+
+    if config.grpo_beta is not None:
+        if "beta" in grpo_sig_params:
+            kwargs["beta"] = float(config.grpo_beta)
+        else:
+            raise RuntimeError(
+                f"Requested --grpo-beta={config.grpo_beta}, but installed TRL GRPOConfig lacks `beta`."
+            )
+
+    if int(config.grpo_num_iterations) > 1:
+        if "num_iterations" not in grpo_sig_params:
+            raise RuntimeError(
+                f"Requested --grpo-num-iterations={config.grpo_num_iterations}, but installed "
+                "TRL GRPOConfig lacks `num_iterations`."
+            )
+        kwargs["num_iterations"] = int(config.grpo_num_iterations)
+    elif "num_iterations" in grpo_sig_params:
+        kwargs["num_iterations"] = int(config.grpo_num_iterations)
+
+    if config.grpo_epsilon is not None:
+        if "epsilon" not in grpo_sig_params:
+            raise RuntimeError(
+                f"Requested --grpo-epsilon={config.grpo_epsilon}, but installed TRL GRPOConfig lacks `epsilon`."
+            )
+        kwargs["epsilon"] = float(config.grpo_epsilon)
+
+    if eff_epsilon_high is not None and "epsilon_high" in grpo_sig_params:
+        kwargs["epsilon_high"] = float(eff_epsilon_high)
+
+    if config.grpo_scale_rewards is not None:
+        if "scale_rewards" not in grpo_sig_params:
+            raise RuntimeError(
+                f"Requested --grpo-scale-rewards={config.grpo_scale_rewards!r}, but installed "
+                "TRL GRPOConfig lacks `scale_rewards`."
+            )
+        kwargs["scale_rewards"] = resolve_grpo_scale_rewards(
+            config.grpo_scale_rewards, grpo_config_cls
+        )
+
+    if config.grpo_mask_truncated_completions:
+        if "mask_truncated_completions" not in grpo_sig_params:
+            raise RuntimeError(
+                "Requested --grpo-mask-truncated-completions, but installed TRL GRPOConfig lacks "
+                "`mask_truncated_completions`."
+            )
+        kwargs["mask_truncated_completions"] = True
+
+    return kwargs, notices
+
+
+def instantiate_grpo_config(
+    grpo_config_cls: Any,
+    grpo_kwargs: Mapping[str, Any],
+    *,
+    requested_loss_type: str = "grpo",
+) -> Any:
+    """Instantiate `GRPOConfig(**grpo_kwargs)` and raise `RuntimeError` if non-GRPO `loss_type` is rejected."""
+    try:
+        return grpo_config_cls(**dict(grpo_kwargs))
+    except (ValueError, TypeError) as exc:
+        if str(requested_loss_type).strip().lower() != "grpo":
+            raise RuntimeError(
+                f"Installed TRL GRPOConfig rejected --grpo-loss-type={requested_loss_type!r}: {exc}. "
+                "Refusing to silently downgrade to vanilla GRPO. Upgrade TRL (`pip install 'trl>=1.18.0'`)."
+            ) from exc
+        raise
+
+
+def extract_grpo_log_summary(
+    log_history: Sequence[Mapping[str, Any]],
+) -> dict[str, Any]:
+    """Extract reward mean, collapse flag, `cispo_clip_ratio`, and `frac_reward_zero_std` across TRL versions."""
+    reward_logs: list[float] = []
+    cispo_clip_logs: list[float] = []
+    zero_std_logs: list[float] = []
+
+    for entry in log_history:
+        if not isinstance(entry, Mapping):
+            continue
+        # Compatible with legacy `reward`, `rewards/trl_reward_func/mean`, and bound reward funcs
+        r_val: float | None = None
+        if "reward" in entry and entry["reward"] is not None:
+            r_val = float(entry["reward"])
+        elif "rewards/trl_reward_func/mean" in entry and entry["rewards/trl_reward_func/mean"] is not None:
+            r_val = float(entry["rewards/trl_reward_func/mean"])
+        else:
+            for k, v in entry.items():
+                if (
+                    isinstance(k, str)
+                    and k.startswith("rewards/")
+                    and k.endswith("/mean")
+                    and v is not None
+                ):
+                    r_val = float(v)
+                    break
+        if r_val is not None:
+            reward_logs.append(r_val)
+
+        for k, v in entry.items():
+            if not isinstance(k, str) or v is None:
+                continue
+            kl = k.lower()
+            if (
+                kl == "cispo_clip_ratio"
+                or kl == "clip_ratio/region_mean"
+                or ("cispo" in kl and "clip" in kl)
+                or kl == "clip_ratio"
+            ):
+                try:
+                    cispo_clip_logs.append(float(v))
+                except (TypeError, ValueError):
+                    pass
+            elif kl == "frac_reward_zero_std" or kl.endswith("/frac_reward_zero_std"):
+                try:
+                    zero_std_logs.append(float(v))
+                except (TypeError, ValueError):
+                    pass
+
+    rl_mean = (sum(reward_logs) / len(reward_logs)) if reward_logs else None
+    rl_collapsed = False
+    if len(reward_logs) >= 4:
+        half = len(reward_logs) // 2
+        early = sum(reward_logs[:half]) / half
+        late = sum(reward_logs[half:]) / (len(reward_logs) - half)
+        if math.isnan(late) or (early > 0.10 and late <= 0.01):
+            rl_collapsed = True
+
+    return {
+        "reward_logs": reward_logs,
+        "rl_train_reward_mean": rl_mean,
+        "rl_reward_collapsed": rl_collapsed,
+        "cispo_clip_ratio_mean": (
+            (sum(cispo_clip_logs) / len(cispo_clip_logs)) if cispo_clip_logs else None
+        ),
+        "cispo_clip_ratio_last": cispo_clip_logs[-1] if cispo_clip_logs else None,
+        "frac_reward_zero_std_mean": (
+            (sum(zero_std_logs) / len(zero_std_logs)) if zero_std_logs else None
+        ),
+        "frac_reward_zero_std_last": zero_std_logs[-1] if zero_std_logs else None,
+    }
+
+
+def mask_zero_std_groups_in_inputs(
+    inputs: Mapping[str, Any],
+    *,
+    num_generations: int,
+    eps: float = 1e-8,
+) -> tuple[dict[str, Any], int, int, bool]:
+    """Zero out `completion_mask` for zero-variance prompt groups and adjust `num_items_in_batch`.
+
+    Returns `(filtered_inputs, dead_group_count, total_groups, all_dead)`.
+    Works on both real `torch.Tensor` objects and lightweight test tensors exposing
+    `.shape`, `.clone()`, `.abs()`, `.sum()`, `.item()`, and row indexing.
+    """
+    out = dict(inputs)
+    advantages = out.get("advantages")
+    completion_mask = out.get("completion_mask")
+    if advantages is None or completion_mask is None:
+        return out, 0, 0, False
+
+    batch_size = int(completion_mask.shape[0])
+    if batch_size <= 0:
+        return out, 0, 0, True
+
+    g = max(1, int(num_generations))
+    if g >= 2 and batch_size % g == 0:
+        num_groups = batch_size // g
+        group_size = g
+    else:
+        num_groups = 1
+        group_size = batch_size
+
+    dead_groups: list[int] = []
+    for grp_idx in range(num_groups):
+        r0 = grp_idx * group_size
+        r1 = r0 + group_size
+        grp_adv = advantages[r0:r1]
+        max_abs = float(grp_adv.abs().max().item())
+        if max_abs <= eps:
+            dead_groups.append(grp_idx)
+
+    if not dead_groups:
+        return out, 0, num_groups, False
+
+    new_mask = completion_mask.clone()
+    dropped_tokens = 0.0
+    for grp_idx in dead_groups:
+        r0 = grp_idx * group_size
+        r1 = r0 + group_size
+        dropped_tokens += float(new_mask[r0:r1].sum().item())
+        new_mask[r0:r1] = 0
+
+    out["completion_mask"] = new_mask
+    if "num_items_in_batch" in out and out["num_items_in_batch"] is not None:
+        old_n = out["num_items_in_batch"]
+        if hasattr(old_n, "clamp"):
+            out["num_items_in_batch"] = (old_n - dropped_tokens).clamp(min=1.0)
+        elif hasattr(old_n, "item"):
+            new_val = max(1.0, float(old_n.item()) - dropped_tokens)
+            out["num_items_in_batch"] = old_n * 0 + new_val
+        else:
+            out["num_items_in_batch"] = max(1.0, float(old_n) - dropped_tokens)
+
+    remaining_tokens = float(new_mask.sum().item())
+    all_dead = len(dead_groups) >= num_groups or remaining_tokens <= 0.0
+    return out, len(dead_groups), num_groups, all_dead
+
+
+def _make_differentiable_zero_loss(model: Any, reference_tensor: Any = None) -> Any:
+    """Construct a differentiable 0.0 scalar loss attached to trainable parameters when a microbatch is all-dead."""
+    if model is not None and hasattr(model, "parameters"):
+        for param in model.parameters():
+            if getattr(param, "requires_grad", False):
+                return param.sum() * 0.0
+    if reference_tensor is not None and hasattr(reference_tensor, "sum"):
+        zero_t = reference_tensor.sum() * 0.0
+        if hasattr(zero_t, "float"):
+            zero_t = zero_t.float()
+        return zero_t
+    return 0.0
+
+
+def build_filtered_cispo_trainer_class(base_trainer_cls: type) -> type:
+    """Create `FilteredCISPOTrainer(base_trainer_cls)` masking dead zero-std groups before loss computation."""
+
+    class FilteredCISPOTrainer(base_trainer_cls):  # type: ignore[valid-type,misc]
+        """GRPOTrainer subclass that zeros dead (`std == 0`) prompt groups and adjusts `num_items_in_batch`."""
+
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            self.filtered_zero_std_groups: int = 0
+            self.filtered_zero_std_microbatches: int = 0
+            self.total_observed_groups: int = 0
+            super().__init__(*args, **kwargs)
+
+        def _compute_loss(self, model: Any, inputs: Any, *args: Any, **kwargs: Any) -> Any:
+            if isinstance(inputs, Mapping):
+                num_gen = int(
+                    getattr(self, "num_generations", None)
+                    or getattr(getattr(self, "args", None), "num_generations", 1)
+                    or 1
+                )
+                filtered_inputs, dead_grps, total_grps, all_dead = mask_zero_std_groups_in_inputs(
+                    inputs, num_generations=num_gen
+                )
+                self.total_observed_groups += total_grps
+                self.filtered_zero_std_groups += dead_grps
+                if all_dead:
+                    self.filtered_zero_std_microbatches += 1
+                    return _make_differentiable_zero_loss(
+                        model, reference_tensor=filtered_inputs.get("completion_mask")
+                    )
+                inputs = filtered_inputs
+            return super()._compute_loss(model, inputs, *args, **kwargs)
+
+    FilteredCISPOTrainer.__name__ = "FilteredCISPOTrainer"
+    return FilteredCISPOTrainer
 
 
 def _require_gpu_ml_stack(*, need_trl: bool = True) -> dict[str, Any]:
@@ -1506,6 +2823,7 @@ class LoadedStagingSplits:
     sft_rows: list[dict[str, Any]]
     rl_train_rows: list[dict[str, Any]]
     rl_val_rows: list[dict[str, Any]]
+    cpt_docs_rows: tuple[dict[str, Any], ...] = ()
 
 
 def _collect_parquet_files(base_dir: Path, config_name: str) -> list[Path]:
@@ -1599,6 +2917,7 @@ def load_staging_corpus_splits(staging_dir: Path) -> LoadedStagingSplits:
         sft_rows=sft_rows,
         rl_train_rows=rl_train_rows,
         rl_val_rows=rl_val_rows,
+        cpt_docs_rows=tuple(cpt_docs_rows),
     )
 
 
@@ -2063,6 +3382,7 @@ class HfPeftTrlProxyRunner:
         messages: Sequence[Mapping[str, Any]],
         *,
         add_generation_prompt: bool = True,
+        enable_thinking: bool | None = None,
     ) -> str:
         """Format chat messages using `tokenizer.chat_template` when available, or deterministic fallback."""
         norm_msgs = [
@@ -2073,12 +3393,12 @@ class HfPeftTrlProxyRunner:
             for m in messages
         ]
         if getattr(tokenizer, "chat_template", None):
-            return str(
-                tokenizer.apply_chat_template(
-                    norm_msgs,
-                    tokenize=False,
-                    add_generation_prompt=add_generation_prompt,
-                )
+            return _safe_apply_chat_template(
+                tokenizer,
+                norm_msgs,
+                tokenize=False,
+                add_generation_prompt=add_generation_prompt,
+                enable_thinking=enable_thinking,
             )
         chunks = [f"### {m['role'].capitalize()}:\n{m['content']}" for m in norm_msgs]
         if add_generation_prompt:
@@ -2086,17 +3406,50 @@ class HfPeftTrlProxyRunner:
         return "\n\n".join(chunks)
 
     @classmethod
-    def _prepare_rl_prompt_for_grpo(cls, tokenizer: Any, prompt_obj: Any) -> Any:
-        """Keep conversational `list[dict]` prompts when `tokenizer.chat_template` is defined;
-        otherwise flatten to a deterministic string matching Stage 3 SFT fallback so TRL
-        `GRPOTrainer` never crashes on base checkpoints (`Seed-Coder-8B-Base`, `Gemma-4-12B`).
+    def _prepare_rl_prompt_for_grpo(
+        cls,
+        tokenizer: Any,
+        prompt_obj: Any,
+        *,
+        enable_thinking: bool | None = None,
+    ) -> Any:
+        """Prepare RLVR prompts for TRL `GRPOTrainer`:
+        - When `enable_thinking` is explicitly `True` or `False` on a thinking-capable chat template
+          (containing `enable_thinking`, e.g. Qwen3/Qwen3.5), pre-render with `enable_thinking` so
+          completions honor the exact thinking toggle across TRL versions.
+        - Otherwise, when `tokenizer.chat_template` is defined, keep conversational `list[dict]`
+          untouched (100% backward compatible).
+        - For base checkpoints without `chat_template` (`Seed-Coder-8B-Base`, `Gemma-4-12B`),
+          flatten deterministically to match Stage 3 SFT fallback.
         """
-        if getattr(tokenizer, "chat_template", None):
+        chat_tpl = getattr(tokenizer, "chat_template", None)
+        is_msg_seq = isinstance(prompt_obj, Sequence) and not isinstance(
+            prompt_obj, (str, bytes, bytearray)
+        )
+        if chat_tpl:
+            if (
+                enable_thinking is not None
+                and is_msg_seq
+                and "enable_thinking" in str(chat_tpl)
+            ):
+                turns = [m for m in prompt_obj if isinstance(m, Mapping)]
+                if turns:
+                    return cls._render_chat_messages(
+                        tokenizer,
+                        turns,
+                        add_generation_prompt=True,
+                        enable_thinking=enable_thinking,
+                    )
             return prompt_obj
-        if isinstance(prompt_obj, Sequence) and not isinstance(prompt_obj, (str, bytes, bytearray)):
+        if is_msg_seq:
             turns = [m for m in prompt_obj if isinstance(m, Mapping)]
             if turns:
-                return cls._render_chat_messages(tokenizer, turns, add_generation_prompt=True)
+                return cls._render_chat_messages(
+                    tokenizer,
+                    turns,
+                    add_generation_prompt=True,
+                    enable_thinking=enable_thinking,
+                )
         return str(prompt_obj)
 
     @classmethod
@@ -2106,6 +3459,7 @@ class HfPeftTrlProxyRunner:
         task: HoldoutBenchmarkTask,
         *,
         use_chat_template: bool,
+        enable_thinking: bool | None = None,
     ) -> str:
         if not use_chat_template:
             return task.raw_prompt
@@ -2120,7 +3474,12 @@ class HfPeftTrlProxyRunner:
             },
             {"role": "user", "content": user_msg},
         ]
-        return cls._render_chat_messages(tokenizer, messages, add_generation_prompt=True)
+        return cls._render_chat_messages(
+            tokenizer,
+            messages,
+            add_generation_prompt=True,
+            enable_thinking=enable_thinking,
+        )
 
     @staticmethod
     def _bound_rl_prompt_scaffold_preview(
@@ -2269,6 +3628,7 @@ class HfPeftTrlProxyRunner:
 
         if isinstance(prompt_obj, str):
             gen_suffixes = (
+                "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
                 "<|im_end|>\n<|im_start|>assistant\n",
                 "<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n",
                 "<end_of_turn>\n<start_of_turn>model\n",
@@ -2352,7 +3712,10 @@ class HfPeftTrlProxyRunner:
 
         def _generate(task: HoldoutBenchmarkTask) -> str:
             prompt_str = self._build_holdout_prompt_text(
-                tokenizer, task, use_chat_template=use_chat_template
+                tokenizer,
+                task,
+                use_chat_template=use_chat_template,
+                enable_thinking=self.config.enable_thinking,
             )
             enc = tokenizer(
                 prompt_str,
@@ -2424,7 +3787,10 @@ class HfPeftTrlProxyRunner:
                         chunk = tasks[start : start + batch_size]
                         prompts = [
                             self._build_holdout_prompt_text(
-                                tokenizer, t, use_chat_template=use_chat_template
+                                tokenizer,
+                                t,
+                                use_chat_template=use_chat_template,
+                                enable_thinking=self.config.enable_thinking,
                             )
                             for t in chunk
                         ]
@@ -2483,7 +3849,10 @@ class HfPeftTrlProxyRunner:
                 {
                     "task_id": task.task_id,
                     "prompt": self._build_holdout_prompt_text(
-                        tokenizer, task, use_chat_template=use_chat_template
+                        tokenizer,
+                        task,
+                        use_chat_template=use_chat_template,
+                        enable_thinking=self.config.enable_thinking,
                     ),
                 }
                 for task in tasks
@@ -2523,6 +3892,10 @@ class HfPeftTrlProxyRunner:
                 cmd.extend(["--lora-path", str(Path(lora_adapter_dir).resolve())])
             if self.config.vllm_enforce_eager:
                 cmd.append("--enforce-eager")
+            if self.config.enable_thinking is True:
+                cmd.append("--enable-thinking")
+            elif self.config.enable_thinking is False:
+                cmd.append("--no-enable-thinking")
 
             proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
             if proc.returncode != 0 or not out_jsonl.is_file():
@@ -2542,23 +3915,137 @@ class HfPeftTrlProxyRunner:
             return results
 
     @staticmethod
-    def _resolve_lora_target_modules(base_model: Any) -> list[str] | str:
-        """Return text-only regex target_modules for multimodal unified models (e.g. Gemma 4)
-        so LoRA never attaches unused adapters to vision/audio towers; standard list for CausalLMs.
+    def _inspect_model_tower_structure(
+        base_model: Any,
+    ) -> tuple[bool, bool, list[str]]:
+        """Inspect `base_model` via `named_modules()` and attributes to detect:
+        `(has_language_model_subtree, has_aux_towers, discovered_language_projections)`.
         """
-        proj_names = (
-            "q_proj",
-            "k_proj",
-            "v_proj",
-            "o_proj",
-            "gate_proj",
-            "up_proj",
-            "down_proj",
-        )
         inner_model = getattr(base_model, "model", None)
-        if hasattr(inner_model, "language_model") or hasattr(base_model, "language_model"):
-            return rf".*language_model.*\.({'|'.join(proj_names)})$"
-        return list(proj_names)
+        module_names: list[str] = []
+        if hasattr(base_model, "named_modules") and callable(base_model.named_modules):
+            try:
+                module_names = [str(n) for n, _ in base_model.named_modules() if n]
+            except Exception:
+                module_names = []
+
+        has_language_model_subtree = bool(
+            hasattr(inner_model, "language_model")
+            or hasattr(base_model, "language_model")
+            or any("language_model" in n.split(".") for n in module_names)
+        )
+        has_aux_towers = bool(
+            any(
+                hasattr(inner_model, aux) or hasattr(base_model, aux)
+                for aux in _FROZEN_AUX_SUBMODULE_NAMES
+            )
+            or any(
+                any(part in _FROZEN_AUX_SUBMODULE_NAMES for part in n.split("."))
+                for n in module_names
+            )
+        )
+
+        found_leaves: set[str] = set()
+        for mod_name in module_names:
+            parts = mod_name.split(".")
+            leaf = parts[-1]
+            if leaf in _FORBIDDEN_LORA_LEAVES:
+                continue
+            if any(part in _FROZEN_AUX_SUBMODULE_NAMES for part in parts):
+                continue
+            if has_language_model_subtree and "language_model" not in parts:
+                continue
+            if leaf in _ALL_LANGUAGE_LORA_PROJECTIONS:
+                found_leaves.add(leaf)
+
+        if found_leaves:
+            selected = [p for p in _ALL_LANGUAGE_LORA_PROJECTIONS if p in found_leaves]
+        else:
+            mtypes, _ = _extract_model_types_and_archs(None, model=base_model)
+            if any(mt.startswith("qwen3_5") for mt in mtypes):
+                selected = list(_ALL_LANGUAGE_LORA_PROJECTIONS)
+            else:
+                selected = list(_STANDARD_LORA_PROJECTIONS)
+        return has_language_model_subtree, has_aux_towers, selected
+
+    @classmethod
+    def _resolve_lora_target_modules(
+        cls,
+        base_model: Any,
+        *,
+        override: Sequence[str] | None = None,
+    ) -> list[str] | str:
+        """Return language-tower-only LoRA `target_modules` covering both full-attention/MLP
+        projections (`q/k/v/o/gate/up/down_proj`) and Gated DeltaNet projections
+        (`in_proj_qkv/in_proj_z/in_proj_a/in_proj_b/out_proj`), while strictly excluding
+        `model.visual.*`, `vision_tower.*`, `audio_tower.*`, `mtp.*`, `lm_head`, and `embed_tokens`.
+        """
+        if override:
+            return [str(x).strip() for x in override if str(x).strip()]
+        has_lang, has_aux, selected = cls._inspect_model_tower_structure(base_model)
+        proj_alt = "|".join(selected)
+        if has_lang:
+            return rf"^(?:.*\.)?language_model\..*\.({proj_alt})$"
+        if has_aux:
+            aux_alt = "|".join(sorted(_FROZEN_AUX_SUBMODULE_NAMES))
+            return rf"^(?!.*(?:^|\.)(?:{aux_alt})(?:\.|$)).*\.({proj_alt})$"
+        return list(selected)
+
+    @classmethod
+    def _resolve_lora_exclude_modules(cls, base_model: Any) -> str | None:
+        """Return a PEFT `exclude_modules` regex shielding auxiliary towers (`visual`, `mtp`, etc.),
+        `lm_head`, and `embed_tokens` on multimodal/hybrid architectures.
+        """
+        has_lang, has_aux, _ = cls._inspect_model_tower_structure(base_model)
+        if not (has_lang or has_aux):
+            return None
+        aux_alt = "|".join(sorted(_FROZEN_AUX_SUBMODULE_NAMES))
+        leaf_alt = "|".join(sorted(_FORBIDDEN_LORA_LEAVES))
+        return rf"^(?:.*\.)?(?:{aux_alt})(?:\..*|$)|^(?:.*\.)?(?:{leaf_alt})$"
+
+    @classmethod
+    def _build_lora_config(
+        cls,
+        peft_mod: Any,
+        base_model: Any,
+        config: ProxyTrainingConfig,
+    ) -> Any:
+        """Construct `peft.LoraConfig` with language-only `target_modules` and `exclude_modules`."""
+        kwargs: dict[str, Any] = {
+            "r": config.lora_r,
+            "lora_alpha": config.lora_alpha,
+            "lora_dropout": config.lora_dropout,
+            "bias": "none",
+            "task_type": "CAUSAL_LM",
+            "target_modules": cls._resolve_lora_target_modules(
+                base_model, override=config.lora_target_modules
+            ),
+        }
+        exclude_pat = cls._resolve_lora_exclude_modules(base_model)
+        if exclude_pat is not None:
+            supports_exclude = False
+            try:
+                sig_params = inspect.signature(peft_mod.LoraConfig.__init__).parameters
+                supports_exclude = "exclude_modules" in sig_params or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig_params.values()
+                )
+            except Exception:
+                dc_fields = getattr(peft_mod.LoraConfig, "__dataclass_fields__", None)
+                supports_exclude = isinstance(dc_fields, Mapping) and "exclude_modules" in dc_fields
+            if supports_exclude:
+                kwargs["exclude_modules"] = exclude_pat
+        return peft_mod.LoraConfig(**kwargs)
+
+    @staticmethod
+    def _resolve_merged_dir(
+        ckpt_root: Path,
+        merged_cache_dir: Path | None,
+        name: str,
+    ) -> Path:
+        """Resolve local merged weight directory (`merged_cache_dir / name` when configured, else `ckpt_root / name`)."""
+        if merged_cache_dir is not None:
+            return Path(merged_cache_dir).resolve() / name
+        return ckpt_root / name
 
     def _load_base_model(
         self,
@@ -2570,7 +4057,7 @@ class HfPeftTrlProxyRunner:
         model_path_override: str | None = None,
         load_in_4bit_override: bool | None = None,
     ) -> Any:
-        """Load causal LM (or multimodal unified LM like Gemma 4) with optional 4-bit QLoRA quantization."""
+        """Load causal LM or multimodal unified LM (`Qwen3.5`, `Gemma 4`) with optional 4-bit QLoRA quantization."""
         target_model = model_path_override or self.config.base_model
         effective_4bit = (
             self.config.load_in_4bit
@@ -2600,18 +4087,7 @@ class HfPeftTrlProxyRunner:
             else:
                 load_kwargs["torch_dtype"] = torch_dtype
 
-        try:
-            return transformers.AutoModelForCausalLM.from_pretrained(
-                target_model,
-                **load_kwargs,
-            )
-        except ValueError:
-            if hasattr(transformers, "AutoModelForImageTextToText"):
-                return transformers.AutoModelForImageTextToText.from_pretrained(
-                    target_model,
-                    **load_kwargs,
-                )
-            raise
+        return _load_pretrained_text_or_vlm_model(target_model, transformers, **load_kwargs)
 
     def _resolve_sandbox_pool_size(self) -> int:
         if int(self.config.sandbox_pool_size) > 0:
@@ -2785,13 +4261,16 @@ class HfPeftTrlProxyRunner:
         tokenizer: Any,
         messages: Sequence[Mapping[str, str]],
         max_seq_length: int,
+        *,
+        enable_thinking: bool | None = None,
     ) -> dict[str, list[int]] | None:
         """Tokenize single- or multi-turn SFT messages while masking prompt tokens with `-100`.
 
-        For multi-turn SFT samples (`len(messages) >= 5` or `>= 2` assistant turns), returns
-        `None` whenever the total token length exceeds `max_seq_length` so the caller filters
-        out the whole sample rather than mid-truncating away `system + user[0]` or `user[-1]`
-        compiler diagnostics.
+        Preserves `<think>...</think>` blocks verbatim when `enable_thinking=True` (e.g. for
+        self-distilled reasoning replay samples). For multi-turn SFT samples (`len(messages) >= 5`
+        or `>= 2` assistant turns), returns `None` whenever the total token length exceeds
+        `max_seq_length` so the caller filters out the whole sample rather than mid-truncating away
+        `system + user[0]` or `user[-1]` compiler diagnostics.
         """
         prefix_msgs = list(messages[:-1])
         assistant_content = messages[-1]["content"]
@@ -2801,11 +4280,19 @@ class HfPeftTrlProxyRunner:
         )
 
         if getattr(tokenizer, "chat_template", None):
-            prefix_text = tokenizer.apply_chat_template(
-                prefix_msgs, tokenize=False, add_generation_prompt=True
+            prefix_text = _safe_apply_chat_template(
+                tokenizer,
+                prefix_msgs,
+                tokenize=False,
+                add_generation_prompt=True,
+                enable_thinking=enable_thinking,
             )
-            full_text = tokenizer.apply_chat_template(
-                list(messages), tokenize=False, add_generation_prompt=False
+            full_text = _safe_apply_chat_template(
+                tokenizer,
+                list(messages),
+                tokenize=False,
+                add_generation_prompt=False,
+                enable_thinking=enable_thinking,
             )
             raw_prompt_ids = list(tokenizer.encode(prefix_text, add_special_tokens=False))
             full_ids = list(tokenizer.encode(full_text, add_special_tokens=False))
@@ -2861,12 +4348,25 @@ class HfPeftTrlProxyRunner:
         tokenizer: Any,
         sft_examples: Sequence[Mapping[str, Any]],
         max_seq_length: int,
+        *,
+        default_enable_thinking: bool | None = None,
     ) -> tuple[list[dict[str, list[int]]], int]:
-        """Encode SFT examples while filtering out any over-length multi-turn trajectories."""
+        """Encode SFT examples (honoring per-example `enable_thinking` flags) while filtering out
+        any over-length multi-turn trajectories.
+        """
         encoded_rows: list[dict[str, list[int]]] = []
         skipped_over_length = 0
         for ex in sft_examples:
-            enc = cls._encode_sft_masked_chat(tokenizer, ex["messages"], max_seq_length)
+            raw_th = ex.get("enable_thinking")
+            row_thinking: bool | None = (
+                bool(raw_th) if raw_th is not None else default_enable_thinking
+            )
+            enc = cls._encode_sft_masked_chat(
+                tokenizer,
+                ex["messages"],
+                max_seq_length,
+                enable_thinking=row_thinking,
+            )
             if enc is None:
                 skipped_over_length += 1
                 continue
@@ -2879,9 +4379,11 @@ class HfPeftTrlProxyRunner:
         sft_examples: Sequence[Mapping[str, Any]],
         rl_train_rows: Sequence[Mapping[str, Any]],
         rl_val_rows: Sequence[Mapping[str, Any]] = (),
+        cpt_docs_rows: Sequence[Mapping[str, Any]] = (),
     ) -> list[str]:
-        """Collect all texts across CPT, ALL SFT `user + assistant` turns, and ALL RL (`rl_train` + `rl_val`) fields."""
+        """Collect all texts across CPT (+ optional CPT docs), ALL SFT `user + assistant` turns, and ALL RL fields."""
         texts: list[str] = [str(r["text"]) for r in cpt_rows if r.get("text")]
+        texts.extend(str(r["text"]) for r in cpt_docs_rows if r.get("text"))
         for ex in sft_examples:
             for msg in ex.get("messages") or ():
                 if isinstance(msg, Mapping) and msg.get("role") in ("user", "assistant") and msg.get("content"):
@@ -2923,6 +4425,73 @@ class HfPeftTrlProxyRunner:
         for r in rl_val_rows:
             _append_rl_row(r)
         return texts
+
+    def _build_cpt_tokenized_dataset(
+        self,
+        rows: Sequence[Mapping[str, Any]],
+        *,
+        tokenizer: Any,
+        datasets_mod: Any,
+        fim_rate: float,
+        fim_prefix_tok: str,
+        fim_suffix_tok: str,
+        fim_middle_tok: str,
+        replay_texts: Sequence[str],
+        replay_ratio: float,
+        seed: int,
+    ) -> tuple[Any, int]:
+        """Build windowed FIM + replay-mixed + token-packed CPT dataset; returns `(dataset, chunk_count)`."""
+        rng = random.Random(seed)
+        max_win_bytes = max(2048, int(self.config.max_seq_length) * 3)
+        formatted_docs: list[str] = []
+        for row in rows:
+            raw_text = str(row["text"])
+            raw_spans = _to_list(row["fim_spans"] if row.get("fim_spans") is not None else [])
+            if self.config.pack_cpt_sequences:
+                doc_windows = slice_cpt_document_windows(
+                    raw_text, raw_spans, max_window_bytes=max_win_bytes
+                )
+            else:
+                doc_windows = [(raw_text, raw_spans)]
+            for win_text, win_spans in doc_windows:
+                formatted_docs.append(
+                    format_cpt_fim_example(
+                        win_text,
+                        win_spans,
+                        fim_rate=fim_rate,
+                        prefix_token=fim_prefix_tok,
+                        suffix_token=fim_suffix_tok,
+                        middle_token=fim_middle_tok,
+                        rng=rng,
+                    )
+                )
+        mixed_texts = mix_cpt_with_replay(
+            formatted_docs,
+            replay_texts,
+            replay_ratio=replay_ratio,
+            seed=seed,
+        )
+        if self.config.pack_cpt_sequences:
+            packed_chunks = pack_cpt_token_chunks(
+                mixed_texts,
+                tokenizer,
+                max_seq_length=self.config.max_seq_length,
+            )
+            return datasets_mod.Dataset.from_list(packed_chunks), len(packed_chunks)
+
+        def _tok_cpt(batch: Mapping[str, Sequence[str]]) -> dict[str, Any]:
+            enc = tokenizer(
+                list(batch["text"]),
+                truncation=True,
+                max_length=self.config.max_seq_length,
+            )
+            enc["labels"] = [list(ids) for ids in enc["input_ids"]]
+            return dict(enc)
+
+        ds = datasets_mod.Dataset.from_dict({"text": mixed_texts}).map(
+            _tok_cpt, batched=True, remove_columns=["text"]
+        )
+        return ds, len(mixed_texts)
 
     @staticmethod
     def _resolve_cuda_amp_and_dtype(
@@ -3197,6 +4766,7 @@ class HfPeftTrlProxyRunner:
             tokenizer=tokenizer,
             use_chat_template=self.config.baseline_use_chat_template,
             max_prompt_tokens=val_prompt_budget,
+            enable_thinking=self.config.enable_thinking,
         )
 
         use_bf16, use_fp16, torch_dtype = self._resolve_cuda_amp_and_dtype(self.config, torch)
@@ -3262,6 +4832,7 @@ class HfPeftTrlProxyRunner:
         holdout_tasks: Sequence[HoldoutBenchmarkTask] | None = None,
         holdout_config_path: Path | None = None,
         replay_texts: Sequence[str] = (),
+        sft_replay_examples: Sequence[Mapping[str, Any]] = (),
         pool: SnippetSandboxPool | None = None,
     ) -> ProxyAblationVerdict:
         """Execute full 4-stage proxy ablation (`Baseline` -> `+CPT` -> `+SFT` -> `+RLVR`) on GPU."""
@@ -3277,7 +4848,22 @@ class HfPeftTrlProxyRunner:
             os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 
         splits = load_staging_corpus_splits(staging_dir)
-        sft_examples = prepare_sft_chat_examples(splits.sft_rows)
+        moonbit_sft_examples = prepare_sft_chat_examples(splits.sft_rows)
+        loaded_sft_replay: list[dict[str, Any]] = [dict(x) for x in sft_replay_examples]
+        if self.config.sft_replay_jsonl is not None:
+            loaded_sft_replay.extend(load_sft_replay_examples(self.config.sft_replay_jsonl))
+        sft_examples, sft_replay_telemetry = mix_sft_with_replay(
+            moonbit_sft_examples,
+            loaded_sft_replay,
+            replay_ratio=self.config.sft_replay_ratio,
+            seed=self.config.seed,
+        )
+        if sft_replay_telemetry:
+            print(
+                f"[proxy_eval] Mixed SFT replay: {sft_replay_telemetry}",
+                file=sys.stderr,
+                flush=True,
+            )
 
         tokenizer = transformers.AutoTokenizer.from_pretrained(
             self.config.base_model, trust_remote_code=True
@@ -3291,12 +4877,14 @@ class HfPeftTrlProxyRunner:
             tokenizer=tokenizer,
             use_chat_template=False,
             max_prompt_tokens=val_prompt_budget,
+            enable_thinking=self.config.enable_thinking,
         )
         val_pairs_chat = prepare_rl_val_perplexity_pairs(
             splits.rl_val_rows,
             tokenizer=tokenizer,
             use_chat_template=True,
             max_prompt_tokens=val_prompt_budget,
+            enable_thinking=self.config.enable_thinking,
         )
         val_pairs_base = (
             val_pairs_chat if self.config.baseline_use_chat_template else val_pairs_raw
@@ -3382,39 +4970,84 @@ class HfPeftTrlProxyRunner:
             merged_dir: Path,
         ) -> Path:
             stop_ids = self._collect_stop_token_ids(tokenizer)
-            if (merged_dir / "config.json").is_file() or (merged_dir / "merged_complete.json").is_file():
+            target_scale = float(self.config.merge_lora_scale)
+            complete_marker = merged_dir / "merged_complete.json"
+            if complete_marker.is_file():
+                try:
+                    prev_meta = json.loads(complete_marker.read_text(encoding="utf-8-sig"))
+                    prev_scale = float(prev_meta.get("merge_lora_scale", 1.0))
+                except Exception:
+                    prev_scale = 1.0
+                if math.isclose(prev_scale, target_scale, rel_tol=1e-6, abs_tol=1e-6):
+                    self._sync_generation_config_eos_token_ids(merged_dir, stop_ids)
+                    return merged_dir
+            elif (merged_dir / "config.json").is_file() and math.isclose(
+                target_scale, 1.0, rel_tol=1e-6, abs_tol=1e-6
+            ):
                 self._sync_generation_config_eos_token_ids(merged_dir, stop_ids)
                 return merged_dir
             self._release_cuda_vram(model_holder, torch)
+            # Always reload clean unquantized BF16 base on CPU before merging (never merge into NF4!)
+            merge_dev_map: Any = (
+                "cpu"
+                if (
+                    self.config.load_in_4bit
+                    or self.config.grpo_load_in_4bit
+                    or dev_map is not None
+                )
+                else dev_map
+            )
             bf16_base = self._load_base_model(
                 transformers,
                 torch,
                 torch_dtype,
-                dev_map,
+                merge_dev_map,
                 model_path_override=base_model_path,
                 load_in_4bit_override=False,
             )
             peft_loaded = peft.PeftModel.from_pretrained(
                 bf16_base, str(adapter_dir), is_trainable=False
             )
+            if not math.isclose(target_scale, 1.0, rel_tol=1e-9, abs_tol=1e-9):
+                scaled_n = scale_peft_lora_adapters(peft_loaded, target_scale)
+                if scaled_n <= 0:
+                    raise RuntimeError(
+                        f"WiSE-FT merge scaling failed: merge_lora_scale={target_scale} "
+                        f"affected {scaled_n} adapter entries; refusing to merge."
+                    )
+                print(
+                    f"[proxy_eval] WiSE-FT LoRA merge scaling: scale={target_scale} "
+                    f"(scaled {scaled_n} adapter layer/param entries before merge_and_unload).",
+                    file=sys.stderr,
+                    flush=True,
+                )
             merged_model = peft_loaded.merge_and_unload()
             self._apply_stop_token_ids_to_model(merged_model, stop_ids)
             merged_dir.mkdir(parents=True, exist_ok=True)
             merged_model.save_pretrained(str(merged_dir))
-            self._sync_generation_config_eos_token_ids(
-                merged_dir, stop_ids, model=merged_model
-            )
             if hasattr(tokenizer, "save_pretrained"):
                 try:
                     tokenizer.save_pretrained(str(merged_dir))
                 except Exception:
                     pass
+            _copy_auxiliary_model_files(
+                base_model_path,
+                merged_dir,
+                transformers,
+                is_multimodal=_is_vlm_or_conditional_generation_config(
+                    getattr(merged_model, "config", None)
+                ),
+            )
+            self._sync_generation_config_eos_token_ids(
+                merged_dir, stop_ids, model=merged_model
+            )
             write_text_lf_nobom(
-                merged_dir / "merged_complete.json",
+                complete_marker,
                 json.dumps(
                     {
                         "base_model_path": base_model_path,
                         "adapter_dir": str(adapter_dir),
+                        "merge_lora_scale": target_scale,
                         "merged": True,
                     },
                     ensure_ascii=False,
@@ -3441,13 +5074,55 @@ class HfPeftTrlProxyRunner:
                     peft_model.enable_input_require_grads()
             return peft_model
 
-        has_liger = bool(
+        raw_has_liger = bool(
             torch.cuda.is_available() and importlib.util.find_spec("liger_kernel") is not None
         )
+        base_model_cfg = None
+        if hasattr(transformers, "AutoConfig") and hasattr(
+            transformers.AutoConfig, "from_pretrained"
+        ):
+            try:
+                base_model_cfg = transformers.AutoConfig.from_pretrained(
+                    self.config.base_model, trust_remote_code=True
+                )
+            except Exception:
+                base_model_cfg = None
+        has_liger, liger_skip_reason = should_enable_liger_kernel(
+            has_liger=raw_has_liger,
+            disable_liger=self.config.disable_liger,
+            model_config=base_model_cfg,
+        )
+        if raw_has_liger and not has_liger and liger_skip_reason:
+            print(
+                f"[proxy_eval] Skipping use_liger_kernel=True: {liger_skip_reason}.",
+                file=sys.stderr,
+                flush=True,
+            )
+
+        def _effective_use_liger(active_model: Any = None) -> bool:
+            if not has_liger:
+                return False
+            allow_liger, reason = should_enable_liger_kernel(
+                has_liger=has_liger,
+                disable_liger=self.config.disable_liger,
+                model_config=base_model_cfg,
+                model=active_model,
+            )
+            if not allow_liger and reason:
+                print(
+                    f"[proxy_eval] Skipping use_liger_kernel=True: {reason}.",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            return allow_liger
+
         ta_sig_params = inspect.signature(transformers.TrainingArguments.__init__).parameters
 
         def _run_with_pool(active_pool: SnippetSandboxPool) -> ProxyAblationVerdict:
             stage_metrics: list[StageProxyMetrics] = []
+            rl_difficulty_filter_summary: dict[str, Any] = {}
+            rl_training_telemetry: dict[str, Any] = {}
+            cpt_annealing_telemetry: dict[str, Any] = {}
 
             # Stage 1: Baseline (supports resuming from `--baseline-only` cache)
             cached_base = self._load_cached_stage_metrics(
@@ -3507,119 +5182,278 @@ class HfPeftTrlProxyRunner:
                             _reload_clean_base(), str(cpt_ckpt_dir), is_trainable=False
                         )
                     else:
-                        rng = random.Random(self.config.seed)
-                        max_win_bytes = max(2048, int(self.config.max_seq_length) * 3)
-                        formatted_cpt_docs: list[str] = []
-                        for row in splits.cpt_rows:
-                            raw_text = str(row["text"])
-                            raw_spans = _to_list(row["fim_spans"] if row.get("fim_spans") is not None else [])
-                            if self.config.pack_cpt_sequences:
-                                doc_windows = slice_cpt_document_windows(
-                                    raw_text, raw_spans, max_window_bytes=max_win_bytes
+                        use_wsd_anneal = int(self.config.cpt_anneal_steps) > 0
+                        cpt_save_every = self._resolve_stage_save_steps(self.config.cpt_save_steps)
+
+                        def _make_cpt_training_args(
+                            out_dir_path: Path,
+                            *,
+                            max_steps: int,
+                            lr: float,
+                            scheduler: str,
+                            warmup_steps: int,
+                            seed_val: int,
+                        ) -> Any:
+                            kw: dict[str, Any] = {
+                                "output_dir": str(out_dir_path),
+                                "max_steps": max_steps,
+                                "per_device_train_batch_size": self.config.per_device_train_batch_size,
+                                "gradient_accumulation_steps": self.config.gradient_accumulation_steps,
+                                "learning_rate": lr,
+                                "lr_scheduler_type": scheduler,
+                                "warmup_steps": warmup_steps,
+                                "bf16": use_bf16,
+                                "fp16": use_fp16,
+                                "gradient_checkpointing": self.config.gradient_checkpointing,
+                                "logging_steps": 10,
+                                "save_strategy": "steps" if cpt_save_every > 0 else "no",
+                                "report_to": [],
+                                "seed": seed_val,
+                            }
+                            if cpt_save_every > 0:
+                                kw["save_steps"] = cpt_save_every
+                                kw["save_total_limit"] = int(self.config.save_total_limit)
+                            if (
+                                self.config.gradient_checkpointing
+                                and "gradient_checkpointing_kwargs" in ta_sig_params
+                            ):
+                                kw["gradient_checkpointing_kwargs"] = {"use_reentrant": False}
+                            if _effective_use_liger(model_holder.get("model")) and "use_liger_kernel" in ta_sig_params:
+                                kw["use_liger_kernel"] = True
+                            return transformers.TrainingArguments(**kw)
+
+                        cpt_main_source_rows = select_cpt_main_rows(
+                            splits.cpt_rows,
+                            filter_tier=self.config.cpt_filter_tier,
+                        )
+                        if self.config.cpt_filter_tier:
+                            print(
+                                f"[proxy_eval] Filtered Stage 2A CPT rows to quality_tier="
+                                f"{self.config.cpt_filter_tier!r}: {len(cpt_main_source_rows)}/{len(splits.cpt_rows)} rows.",
+                                file=sys.stderr,
+                                flush=True,
+                            )
+
+                        if not use_wsd_anneal:
+                            cpt_ds, _ = self._build_cpt_tokenized_dataset(
+                                cpt_main_source_rows,
+                                tokenizer=tokenizer,
+                                datasets_mod=datasets_mod,
+                                fim_rate=effective_fim_rate,
+                                fim_prefix_tok=fim_prefix_tok,
+                                fim_suffix_tok=fim_suffix_tok,
+                                fim_middle_tok=fim_middle_tok,
+                                replay_texts=replay_texts,
+                                replay_ratio=self.config.replay_ratio,
+                                seed=self.config.seed,
+                            )
+                            base_for_cpt = _ensure_base_loaded()
+                            lora_cfg = self._build_lora_config(peft, base_for_cpt, self.config)
+                            model_holder["model"] = _prepare_trainable_peft(
+                                peft.get_peft_model(base_for_cpt, lora_cfg)
+                            )
+                            del base_for_cpt
+
+                            cpt_args = _make_cpt_training_args(
+                                cpt_ckpt_dir,
+                                max_steps=self.config.cpt_max_steps,
+                                lr=self.config.learning_rate,
+                                scheduler=self.config.lr_scheduler_type,
+                                warmup_steps=self._compute_warmup_steps(self.config.cpt_max_steps),
+                                seed_val=self.config.seed,
+                            )
+                            cpt_trainer = transformers.Trainer(
+                                model=model_holder["model"],
+                                args=cpt_args,
+                                train_dataset=cpt_ds,
+                                data_collator=cpt_collator,
+                            )
+                            last_cpt_ckpt = self._find_last_checkpoint(cpt_ckpt_dir, transformers)
+                            self._call_trainer_train(cpt_trainer, last_cpt_ckpt)
+                            model_holder["model"].save_pretrained(str(cpt_ckpt_dir))
+                            self._write_stage_completed(
+                                cpt_ckpt_dir,
+                                stage="plus_cpt",
+                                base_model=self.config.base_model,
+                                max_steps=self.config.cpt_max_steps,
+                            )
+                            self._detach_trainer_refs(cpt_trainer)
+                            del cpt_trainer, cpt_ds
+                            gc.collect()
+                            if torch.cuda.is_available():
+                                torch.cuda.empty_cache()
+                        else:
+                            # Two-stage WSD CPT: Stage 2A (`plus_cpt_main` plateau) -> Stage 2B (`plus_cpt` decay)
+                            cpt_main_ckpt_dir = ckpt_root / "plus_cpt_main"
+                            cpt_main_completed = self._is_stage_completed(cpt_main_ckpt_dir)
+
+                            if self.config.resume and cpt_main_completed:
+                                print(
+                                    f"[proxy_eval] Resuming completed Stage 2A CPT plateau at {cpt_main_ckpt_dir}; "
+                                    "proceeding directly to Stage 2B WSD annealing.",
+                                    file=sys.stderr,
                                 )
-                            else:
-                                doc_windows = [(raw_text, raw_spans)]
-                            for win_text, win_spans in doc_windows:
-                                formatted_cpt_docs.append(
-                                    format_cpt_fim_example(
-                                        win_text,
-                                        win_spans,
-                                        fim_rate=effective_fim_rate,
-                                        prefix_token=fim_prefix_tok,
-                                        suffix_token=fim_suffix_tok,
-                                        middle_token=fim_middle_tok,
-                                        rng=rng,
+                                model_holder["model"] = _prepare_trainable_peft(
+                                    peft.PeftModel.from_pretrained(
+                                        _reload_clean_base(),
+                                        str(cpt_main_ckpt_dir),
+                                        is_trainable=True,
                                     )
                                 )
-                        mixed_cpt_texts = mix_cpt_with_replay(
-                            formatted_cpt_docs,
-                            replay_texts,
-                            replay_ratio=self.config.replay_ratio,
-                            seed=self.config.seed,
-                        )
-
-                        base_for_cpt = _ensure_base_loaded()
-                        lora_cfg = peft.LoraConfig(
-                            r=self.config.lora_r,
-                            lora_alpha=self.config.lora_alpha,
-                            lora_dropout=self.config.lora_dropout,
-                            bias="none",
-                            task_type="CAUSAL_LM",
-                            target_modules=self._resolve_lora_target_modules(base_for_cpt),
-                        )
-                        model_holder["model"] = _prepare_trainable_peft(
-                            peft.get_peft_model(base_for_cpt, lora_cfg)
-                        )
-                        del base_for_cpt
-
-                        if self.config.pack_cpt_sequences:
-                            packed_chunks = pack_cpt_token_chunks(
-                                mixed_cpt_texts,
-                                tokenizer,
-                                max_seq_length=self.config.max_seq_length,
-                            )
-                            cpt_ds = datasets_mod.Dataset.from_list(packed_chunks)
-                        else:
-                            def _tok_cpt(batch: Mapping[str, Sequence[str]]) -> dict[str, Any]:
-                                enc = tokenizer(
-                                    list(batch["text"]),
-                                    truncation=True,
-                                    max_length=self.config.max_seq_length,
+                            else:
+                                cpt_main_ds, _ = self._build_cpt_tokenized_dataset(
+                                    cpt_main_source_rows,
+                                    tokenizer=tokenizer,
+                                    datasets_mod=datasets_mod,
+                                    fim_rate=effective_fim_rate,
+                                    fim_prefix_tok=fim_prefix_tok,
+                                    fim_suffix_tok=fim_suffix_tok,
+                                    fim_middle_tok=fim_middle_tok,
+                                    replay_texts=replay_texts,
+                                    replay_ratio=self.config.replay_ratio,
+                                    seed=self.config.seed,
                                 )
-                                enc["labels"] = [list(ids) for ids in enc["input_ids"]]
-                                return dict(enc)
+                                base_for_cpt = _ensure_base_loaded()
+                                lora_cfg = self._build_lora_config(peft, base_for_cpt, self.config)
+                                model_holder["model"] = _prepare_trainable_peft(
+                                    peft.get_peft_model(base_for_cpt, lora_cfg)
+                                )
+                                del base_for_cpt
 
-                            cpt_ds = datasets_mod.Dataset.from_dict({"text": mixed_cpt_texts}).map(
-                                _tok_cpt, batched=True, remove_columns=["text"]
+                                main_scheduler = resolve_cpt_main_scheduler(self.config)
+                                cpt_main_args = _make_cpt_training_args(
+                                    cpt_main_ckpt_dir,
+                                    max_steps=self.config.cpt_max_steps,
+                                    lr=self.config.learning_rate,
+                                    scheduler=main_scheduler,
+                                    warmup_steps=self._compute_warmup_steps(self.config.cpt_max_steps),
+                                    seed_val=self.config.seed,
+                                )
+                                cpt_main_trainer = transformers.Trainer(
+                                    model=model_holder["model"],
+                                    args=cpt_main_args,
+                                    train_dataset=cpt_main_ds,
+                                    data_collator=cpt_collator,
+                                )
+                                last_main_ckpt = self._find_last_checkpoint(
+                                    cpt_main_ckpt_dir, transformers
+                                )
+                                self._call_trainer_train(cpt_main_trainer, last_main_ckpt)
+                                model_holder["model"].save_pretrained(str(cpt_main_ckpt_dir))
+                                self._write_stage_completed(
+                                    cpt_main_ckpt_dir,
+                                    stage="plus_cpt_main",
+                                    base_model=self.config.base_model,
+                                    max_steps=self.config.cpt_max_steps,
+                                )
+                                self._detach_trainer_refs(cpt_main_trainer)
+                                del cpt_main_trainer, cpt_main_ds
+                                gc.collect()
+                                if torch.cuda.is_available():
+                                    torch.cuda.empty_cache()
+
+                            # Stage 2B: High-quality WSD annealing on the SAME trainable LoRA adapter
+                            anneal_rows = select_cpt_annealing_rows(
+                                splits.cpt_rows,
+                                target_tier=self.config.cpt_anneal_tier,
+                                cpt_docs_rows=splits.cpt_docs_rows,
+                                include_docs=self.config.cpt_anneal_include_docs,
                             )
+                            eff_anneal_fim = (
+                                float(self.config.cpt_anneal_fim_rate)
+                                if self.config.cpt_anneal_fim_rate is not None
+                                else effective_fim_rate
+                            )
+                            eff_anneal_replay = (
+                                float(self.config.cpt_anneal_replay_ratio)
+                                if self.config.cpt_anneal_replay_ratio is not None
+                                else self.config.replay_ratio
+                            )
+                            eff_anneal_lr = (
+                                float(self.config.cpt_anneal_learning_rate)
+                                if self.config.cpt_anneal_learning_rate is not None
+                                else float(self.config.learning_rate)
+                            )
+                            anneal_ds, anneal_chunks = self._build_cpt_tokenized_dataset(
+                                anneal_rows,
+                                tokenizer=tokenizer,
+                                datasets_mod=datasets_mod,
+                                fim_rate=eff_anneal_fim,
+                                fim_prefix_tok=fim_prefix_tok,
+                                fim_suffix_tok=fim_suffix_tok,
+                                fim_middle_tok=fim_middle_tok,
+                                replay_texts=replay_texts,
+                                replay_ratio=eff_anneal_replay,
+                                seed=self.config.seed + 1009,
+                            )
+                            est_anneal_epochs = estimate_cpt_anneal_epochs(
+                                anneal_chunks,
+                                anneal_steps=self.config.cpt_anneal_steps,
+                                per_device_train_batch_size=self.config.per_device_train_batch_size,
+                                gradient_accumulation_steps=self.config.gradient_accumulation_steps,
+                            )
+                            print(
+                                f"[P5 CPT WSD Anneal] tier={self.config.cpt_anneal_tier!r} "
+                                f"include_docs={self.config.cpt_anneal_include_docs} "
+                                f"rows={len(anneal_rows)} chunks={anneal_chunks} "
+                                f"steps={self.config.cpt_anneal_steps} lr={eff_anneal_lr} "
+                                f"scheduler={self.config.cpt_anneal_scheduler} "
+                                f"estimated_anneal_epochs={est_anneal_epochs:.2f}",
+                                flush=True,
+                            )
+                            if est_anneal_epochs > 2.5:
+                                print(
+                                    f"[P5 CPT WSD Anneal WARNING] estimated_anneal_epochs="
+                                    f"{est_anneal_epochs:.2f} > 2.5 on tier={self.config.cpt_anneal_tier!r}; "
+                                    "risk of overfitting small annealing subset!",
+                                    file=sys.stderr,
+                                    flush=True,
+                                )
 
-                        cpt_save_every = self._resolve_stage_save_steps(self.config.cpt_save_steps)
-                        cpt_args_kwargs: dict[str, Any] = {
-                            "output_dir": str(cpt_ckpt_dir),
-                            "max_steps": self.config.cpt_max_steps,
-                            "per_device_train_batch_size": self.config.per_device_train_batch_size,
-                            "gradient_accumulation_steps": self.config.gradient_accumulation_steps,
-                            "learning_rate": self.config.learning_rate,
-                            "lr_scheduler_type": self.config.lr_scheduler_type,
-                            "warmup_steps": self._compute_warmup_steps(self.config.cpt_max_steps),
-                            "bf16": use_bf16,
-                            "fp16": use_fp16,
-                            "gradient_checkpointing": self.config.gradient_checkpointing,
-                            "logging_steps": 10,
-                            "save_strategy": "steps" if cpt_save_every > 0 else "no",
-                            "report_to": [],
-                            "seed": self.config.seed,
-                        }
-                        if cpt_save_every > 0:
-                            cpt_args_kwargs["save_steps"] = cpt_save_every
-                            cpt_args_kwargs["save_total_limit"] = int(self.config.save_total_limit)
-                        if self.config.gradient_checkpointing and "gradient_checkpointing_kwargs" in ta_sig_params:
-                            cpt_args_kwargs["gradient_checkpointing_kwargs"] = {"use_reentrant": False}
-                        if has_liger and "use_liger_kernel" in ta_sig_params:
-                            cpt_args_kwargs["use_liger_kernel"] = True
-                        cpt_args = transformers.TrainingArguments(**cpt_args_kwargs)
-                        cpt_trainer = transformers.Trainer(
-                            model=model_holder["model"],
-                            args=cpt_args,
-                            train_dataset=cpt_ds,
-                            data_collator=cpt_collator,
-                        )
-                        last_cpt_ckpt = self._find_last_checkpoint(cpt_ckpt_dir, transformers)
-                        self._call_trainer_train(cpt_trainer, last_cpt_ckpt)
-                        model_holder["model"].save_pretrained(str(cpt_ckpt_dir))
-                        self._write_stage_completed(
-                            cpt_ckpt_dir,
-                            stage="plus_cpt",
-                            base_model=self.config.base_model,
-                            max_steps=self.config.cpt_max_steps,
-                        )
-                        self._detach_trainer_refs(cpt_trainer)
-                        del cpt_trainer, cpt_ds, mixed_cpt_texts, formatted_cpt_docs
-                        if "packed_chunks" in locals():
-                            del packed_chunks
-                        gc.collect()
-                        if torch.cuda.is_available():
-                            torch.cuda.empty_cache()
+                            cpt_anneal_args = _make_cpt_training_args(
+                                cpt_ckpt_dir,
+                                max_steps=self.config.cpt_anneal_steps,
+                                lr=eff_anneal_lr,
+                                scheduler=self.config.cpt_anneal_scheduler,
+                                warmup_steps=0,
+                                seed_val=self.config.seed + 1009,
+                            )
+                            cpt_anneal_trainer = transformers.Trainer(
+                                model=model_holder["model"],
+                                args=cpt_anneal_args,
+                                train_dataset=anneal_ds,
+                                data_collator=cpt_collator,
+                            )
+                            last_anneal_ckpt = self._find_last_checkpoint(
+                                cpt_ckpt_dir, transformers
+                            )
+                            self._call_trainer_train(cpt_anneal_trainer, last_anneal_ckpt)
+                            model_holder["model"].save_pretrained(str(cpt_ckpt_dir))
+                            self._write_stage_completed(
+                                cpt_ckpt_dir,
+                                stage="plus_cpt",
+                                base_model=self.config.base_model,
+                                max_steps=self.config.cpt_anneal_steps,
+                            )
+                            cpt_annealing_telemetry.update(
+                                {
+                                    "cpt_anneal_steps": int(self.config.cpt_anneal_steps),
+                                    "cpt_anneal_tier": self.config.cpt_anneal_tier,
+                                    "cpt_anneal_include_docs": bool(
+                                        self.config.cpt_anneal_include_docs
+                                    ),
+                                    "cpt_anneal_source_rows": len(anneal_rows),
+                                    "cpt_anneal_packed_chunks": anneal_chunks,
+                                    "cpt_anneal_learning_rate": eff_anneal_lr,
+                                    "cpt_anneal_scheduler": self.config.cpt_anneal_scheduler,
+                                    "estimated_anneal_epochs": round(est_anneal_epochs, 4),
+                                }
+                            )
+                            self._detach_trainer_refs(cpt_anneal_trainer)
+                            del cpt_anneal_trainer, anneal_ds, anneal_rows
+                            gc.collect()
+                            if torch.cuda.is_available():
+                                torch.cuda.empty_cache()
 
                     cpt_ppl = self.compute_conditional_val_ppl(
                         model_holder["model"], tokenizer, val_pairs_base
@@ -3648,7 +5482,9 @@ class HfPeftTrlProxyRunner:
                     cpt_merged_dir = _ensure_merged_adapter_dir(
                         base_model_path=self.config.base_model,
                         adapter_dir=cpt_ckpt_dir,
-                        merged_dir=ckpt_root / "cpt_merged",
+                        merged_dir=self._resolve_merged_dir(
+                            ckpt_root, self.config.merged_cache_dir, "cpt_merged"
+                        ),
                     )
                     active_sft_base_model = str(cpt_merged_dir)
 
@@ -3681,14 +5517,7 @@ class HfPeftTrlProxyRunner:
                         base_for_sft = _reload_clean_base(
                             model_path_override=active_sft_base_model
                         )
-                        sft_lora_cfg = peft.LoraConfig(
-                            r=self.config.lora_r,
-                            lora_alpha=self.config.lora_alpha,
-                            lora_dropout=self.config.lora_dropout,
-                            bias="none",
-                            task_type="CAUSAL_LM",
-                            target_modules=self._resolve_lora_target_modules(base_for_sft),
-                        )
+                        sft_lora_cfg = self._build_lora_config(peft, base_for_sft, self.config)
                         model_holder["model"] = _prepare_trainable_peft(
                             peft.get_peft_model(base_for_sft, sft_lora_cfg)
                         )
@@ -3706,7 +5535,10 @@ class HfPeftTrlProxyRunner:
                     else:
                         model_holder["model"] = _prepare_trainable_peft(model_holder["model"])
                     sft_encoded, sft_skipped_over_len = self._encode_sft_dataset_masked_chat(
-                        tokenizer, sft_examples, self.config.max_seq_length
+                        tokenizer,
+                        sft_examples,
+                        self.config.max_seq_length,
+                        default_enable_thinking=self.config.enable_thinking,
                     )
                     if sft_skipped_over_len:
                         print(
@@ -3741,7 +5573,7 @@ class HfPeftTrlProxyRunner:
                         sft_args_kwargs["save_total_limit"] = int(self.config.save_total_limit)
                     if self.config.gradient_checkpointing and "gradient_checkpointing_kwargs" in ta_sig_params:
                         sft_args_kwargs["gradient_checkpointing_kwargs"] = {"use_reentrant": False}
-                    if has_liger and "use_liger_kernel" in ta_sig_params:
+                    if _effective_use_liger(model_holder.get("model")) and "use_liger_kernel" in ta_sig_params:
                         sft_args_kwargs["use_liger_kernel"] = True
                     sft_args = transformers.TrainingArguments(**sft_args_kwargs)
                     sft_trainer = transformers.Trainer(
@@ -3798,7 +5630,9 @@ class HfPeftTrlProxyRunner:
                     raise ImportError("trl is required when rlvr_max_steps > 0")
 
                 rl_ckpt_dir = ckpt_root / "plus_rlvr"
-                sft_merged_dir = ckpt_root / "sft_merged"
+                sft_merged_dir = self._resolve_merged_dir(
+                    ckpt_root, self.config.merged_cache_dir, "sft_merged"
+                )
                 rl_completed = self._is_stage_completed(rl_ckpt_dir)
                 cached_rlvr = (
                     self._load_cached_stage_metrics(
@@ -3871,14 +5705,7 @@ class HfPeftTrlProxyRunner:
                             model_path_override=rl_eval_base_model,
                             load_in_4bit_override=True,
                         )
-                        grpo_lora_cfg = peft.LoraConfig(
-                            r=self.config.lora_r,
-                            lora_alpha=self.config.lora_alpha,
-                            lora_dropout=self.config.lora_dropout,
-                            bias="none",
-                            task_type="CAUSAL_LM",
-                            target_modules=self._resolve_lora_target_modules(q4_base),
-                        )
+                        grpo_lora_cfg = self._build_lora_config(peft, q4_base, self.config)
                         model_holder["model"] = _prepare_trainable_peft(
                             peft.get_peft_model(q4_base, grpo_lora_cfg)
                         )
@@ -3932,8 +5759,30 @@ class HfPeftTrlProxyRunner:
                     )
                     max_rl_prompt_chars = max(1024, max_rl_prompt_tokens * 4)
 
+                    filtered_rl_rows, rl_diff_summary = filter_rl_train_rows_by_pass_rate(
+                        splits.rl_train_rows,
+                        manifest_path=self.config.rl_pass_rate_manifest,
+                        min_pass_rate=self.config.rl_min_pass_rate,
+                        max_pass_rate=self.config.rl_max_pass_rate,
+                    )
+                    rl_difficulty_filter_summary.update(rl_diff_summary)
+                    if (
+                        self.config.rl_pass_rate_manifest is not None
+                        or self.config.rl_min_pass_rate is not None
+                        or self.config.rl_max_pass_rate is not None
+                    ):
+                        print(
+                            "[P4 RL Difficulty Filter] "
+                            f"kept={rl_diff_summary['kept_after_difficulty_filter']}/"
+                            f"{rl_diff_summary['total_rl_train']} "
+                            f"(dropped_too_hard={rl_diff_summary['dropped_too_hard']}, "
+                            f"dropped_too_easy={rl_diff_summary['dropped_too_easy']}, "
+                            f"missing={rl_diff_summary['missing_manifest_count']})",
+                            flush=True,
+                        )
+
                     rl_records: list[dict[str, Any]] = []
-                    for idx, r in enumerate(splits.rl_train_rows):
+                    for idx, r in enumerate(filtered_rl_rows):
                         coerced_sf = _coerce_scaffold_files(r.get("scaffold_files"))
                         raw_rl_prompt = (
                             _to_list(r["prompt"])
@@ -3947,7 +5796,9 @@ class HfPeftTrlProxyRunner:
                             max_prompt_tokens=max_rl_prompt_tokens,
                         )
                         prepared_prompt = self._prepare_rl_prompt_for_grpo(
-                            tokenizer, bounded_prompt
+                            tokenizer,
+                            bounded_prompt,
+                            enable_thinking=self.config.enable_thinking,
                         )
                         rl_records.append(
                             {
@@ -4012,8 +5863,12 @@ class HfPeftTrlProxyRunner:
                         grpo_kwargs["steps_per_generation"] = effective_num_gen
                     if self.config.gradient_checkpointing and "gradient_checkpointing_kwargs" in grpo_sig_params:
                         grpo_kwargs["gradient_checkpointing_kwargs"] = {"use_reentrant": False}
-                    if has_liger and "use_liger_kernel" in grpo_sig_params:
+                    if _effective_use_liger(model_holder.get("model")) and "use_liger_kernel" in grpo_sig_params:
                         grpo_kwargs["use_liger_kernel"] = True
+                    if self.config.enable_thinking is not None and "chat_template_kwargs" in grpo_sig_params:
+                        ct_kw = dict(grpo_kwargs.get("chat_template_kwargs") or {})
+                        ct_kw.setdefault("enable_thinking", bool(self.config.enable_thinking))
+                        grpo_kwargs["chat_template_kwargs"] = ct_kw
                     if (
                         self.config.use_vllm_grpo
                         and torch.cuda.is_available()
@@ -4043,10 +5898,69 @@ class HfPeftTrlProxyRunner:
                             )
                             grpo_kwargs["generation_kwargs"] = gen_kw
 
-                    grpo_cfg = trl_mod.GRPOConfig(**grpo_kwargs)
-                    grpo_trainer = trl_mod.GRPOTrainer(
+                    resolved_mc_dir, resolved_mc_allowed = resolve_or_extract_mooncakes_cache(
+                        self.config.mooncakes_cache_dir,
+                        staging_or_parquet_dir=Path(staging_dir),
+                        extract_root=out_root / "offline_mooncakes_cache",
+                    )
+                    if resolved_mc_dir is not None:
+                        rl_verifier_cfg = RewardVerifierConfig.from_yaml(
+                            pool_size=self._resolve_sandbox_pool_size(),
+                            mooncakes_cache_dir=resolved_mc_dir,
+                            allowed_external_deps=resolved_mc_allowed,
+                        )
+                        rl_verifier_inst = RlvrRewardVerifier(config=rl_verifier_cfg)
+
+                        def _bound_trl_reward_func(
+                            prompts: Sequence[Any],
+                            completions: Sequence[Any],
+                            ground_truth: Sequence[Any] | None = None,
+                            **r_kwargs: Any,
+                        ) -> list[float]:
+                            return trl_reward_func(
+                                prompts,
+                                completions,
+                                ground_truth=ground_truth,
+                                verifier=rl_verifier_inst,
+                                **r_kwargs,
+                            )
+
+                        active_reward_funcs: list[Any] = [_bound_trl_reward_func]
+                    else:
+                        active_reward_funcs = [trl_reward_func]
+
+                    grpo_kwargs, grpo_notices = configure_grpo_loss_and_args(
+                        self.config,
+                        trl_mod.GRPOConfig,
+                        grpo_kwargs,
+                        lora_target_modules=self.config.lora_target_modules,
                         model=model_holder["model"],
-                        reward_funcs=[trl_reward_func],
+                    )
+                    for notice in grpo_notices:
+                        print(notice, flush=True)
+                    if (
+                        self.config.grpo_cast_lm_head_to_fp32
+                        and "cast_lm_head_to_fp32" not in grpo_sig_params
+                    ):
+                        lm_head_mod = getattr(model_holder["model"], "lm_head", None)
+                        if lm_head_mod is None and hasattr(model_holder["model"], "get_output_embeddings"):
+                            lm_head_mod = model_holder["model"].get_output_embeddings()
+                        if lm_head_mod is not None and hasattr(lm_head_mod, "to"):
+                            lm_head_mod.to(dtype=torch.float32)
+
+                    grpo_cfg = instantiate_grpo_config(
+                        trl_mod.GRPOConfig,
+                        grpo_kwargs,
+                        requested_loss_type=self.config.grpo_loss_type,
+                    )
+                    trainer_cls = (
+                        build_filtered_cispo_trainer_class(trl_mod.GRPOTrainer)
+                        if self.config.grpo_filter_zero_std_groups
+                        else trl_mod.GRPOTrainer
+                    )
+                    grpo_trainer = trainer_cls(
+                        model=model_holder["model"],
+                        reward_funcs=active_reward_funcs,
                         args=grpo_cfg,
                         train_dataset=rl_ds,
                         processing_class=tokenizer,
@@ -4086,11 +6000,30 @@ class HfPeftTrlProxyRunner:
                         max_steps=self.config.rlvr_max_steps,
                     )
 
-                    reward_logs = [
-                        float(entry["reward"])
-                        for entry in getattr(grpo_trainer.state, "log_history", [])
-                        if isinstance(entry, Mapping) and "reward" in entry
-                    ]
+                    log_summary = extract_grpo_log_summary(
+                        getattr(grpo_trainer.state, "log_history", [])
+                    )
+                    rl_mean = log_summary["rl_train_reward_mean"]
+                    rl_collapsed = bool(log_summary["rl_reward_collapsed"])
+                    rl_training_telemetry.update(
+                        {
+                            "grpo_loss_type": self.config.grpo_loss_type,
+                            "effective_epsilon_high": grpo_kwargs.get("epsilon_high"),
+                            "grpo_beta": grpo_kwargs.get("beta"),
+                            "grpo_num_iterations": grpo_kwargs.get("num_iterations", self.config.grpo_num_iterations),
+                            "grpo_filter_zero_std_groups": bool(self.config.grpo_filter_zero_std_groups),
+                            "cispo_clip_ratio_mean": log_summary["cispo_clip_ratio_mean"],
+                            "cispo_clip_ratio_last": log_summary["cispo_clip_ratio_last"],
+                            "frac_reward_zero_std_mean": log_summary["frac_reward_zero_std_mean"],
+                            "frac_reward_zero_std_last": log_summary["frac_reward_zero_std_last"],
+                            "filtered_zero_std_groups": int(
+                                getattr(grpo_trainer, "filtered_zero_std_groups", 0)
+                            ),
+                            "filtered_zero_std_microbatches": int(
+                                getattr(grpo_trainer, "filtered_zero_std_microbatches", 0)
+                            ),
+                        }
+                    )
 
                     # Release colocated TRL vLLM engine VRAM cleanly before eval worker runs.
                     vllm_gen = getattr(grpo_trainer, "vllm_generation", None)
@@ -4117,16 +6050,6 @@ class HfPeftTrlProxyRunner:
                             bf16_eval_base, str(rl_ckpt_dir), is_trainable=False
                         )
                         del bf16_eval_base
-
-                    rl_mean = (sum(reward_logs) / len(reward_logs)) if reward_logs else None
-                    rl_collapsed = False
-                    if len(reward_logs) >= 4:
-                        early = sum(reward_logs[: len(reward_logs) // 2]) / (len(reward_logs) // 2)
-                        late = sum(reward_logs[len(reward_logs) // 2 :]) / (
-                            len(reward_logs) - len(reward_logs) // 2
-                        )
-                        if math.isnan(late) or (early > 0.10 and late <= 0.01):
-                            rl_collapsed = True
 
                     rl_ppl = self.compute_conditional_val_ppl(
                         model_holder["model"], tokenizer, val_pairs_chat
@@ -4160,11 +6083,17 @@ class HfPeftTrlProxyRunner:
 
             all_training_texts: list[str] = []
             if not self.config.skip_post_train_decontam:
+                include_cpt_docs_decontam = (
+                    not self.config.skip_cpt
+                    and int(self.config.cpt_anneal_steps) > 0
+                    and bool(self.config.cpt_anneal_include_docs)
+                )
                 all_training_texts = self._collect_post_train_decontam_texts(
                     splits.cpt_rows,
                     sft_examples,
                     splits.rl_train_rows,
                     splits.rl_val_rows,
+                    cpt_docs_rows=splits.cpt_docs_rows if include_cpt_docs_decontam else (),
                 )
 
             stage_mcnemar = compute_stage_paired_mcnemar_from_dir(
@@ -4175,6 +6104,10 @@ class HfPeftTrlProxyRunner:
                 holdout_tasks=active_tasks,
                 training_texts=all_training_texts,
                 paired_mcnemar=stage_mcnemar,
+                rl_difficulty_filter=rl_difficulty_filter_summary,
+                rl_training_telemetry=rl_training_telemetry,
+                cpt_annealing_telemetry=cpt_annealing_telemetry,
+                sft_replay_telemetry=sft_replay_telemetry,
             )
             write_proxy_ablation_reports(verdict, out_root)
             return verdict

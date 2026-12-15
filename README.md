@@ -5,7 +5,7 @@
 > Compiler- and Wasm-sandbox-verified **MoonBit 1.0** LLM training corpus (**CPT**, single- & multi-turn **SFT**, and verifiable **RLVR**), built strictly from official and community permissive open-source MoonBit repositories.
 
 [![Live Dashboard](https://img.shields.io/badge/Dashboard-Live_Benchmarks-2563EB?style=flat&logo=googlechrome&logoColor=white)](https://wehhew.github.io/moonbit-corpus-site/)
-[![Hugging Face Dataset](https://img.shields.io/badge/Hugging_Face-Datasets_v1.5-FFD21E?style=flat&logo=huggingface&logoColor=black)](https://huggingface.co/datasets/wehhew/moonbit-corpus)
+[![Hugging Face Dataset v1.5.1](https://img.shields.io/badge/Hugging_Face-Datasets_v1.5.1_(210M_tok)-FFD21E?style=flat&logo=huggingface&logoColor=black)](https://huggingface.co/datasets/wehhew/moonbit-corpus)
 [![v1.5 GGUF (4.46 GiB)](https://img.shields.io/badge/Ollama_GGUF-v1.5_Q4__K__M-0EA5E9?style=flat)](https://huggingface.co/wehhew/Qwen2.5-Coder-7B-MoonBit-1.5-GGUF)
 [![ModelScope Mirror](https://img.shields.io/badge/ModelScope-Dataset_Mirror-624AFF?style=flat)](https://modelscope.cn/datasets/wehhew/moonbit-corpus)
 [![Afdian Sponsor](https://img.shields.io/badge/Sponsor-Afdian-946CE6?style=flat)](https://afdian.com/a/wehhew)
@@ -18,13 +18,17 @@
 
 ![Seed-Coder-8B Baseline vs +moonbit-corpus split-screen compiler and Wasm test comparison](docs/assets/before_after_demo.gif)
 
-`moonbit-corpus` constructs a reproducible, contamination-free, toolchain-verified training suite so large language models can genuinely master **MoonBit 1.0** (`moonc v1.0.0-rc1+`), paired with a 5-layer quality assurance gate, a zero-leak multi-turn `moonc` evaluation CLI (`mbcorpus eval-bench`), a zero-privilege Wasm RLVR reward server (`verl` & `TRL GRPOTrainer`), and a self-contained wheel (`pip install .`) with bundled configs and `mbt_core` Wasm.
+`moonbit-corpus` constructs a reproducible, contamination-free, toolchain-verified training suite so large language models can genuinely master **MoonBit 1.0** (`moonc v1.0.0-rc1+`), paired with a 5-layer quality assurance gate, a zero-leak multi-turn `moonc` evaluation CLI (`mbcorpus eval-bench`), a zero-privilege Wasm RLVR reward server (`verl` & `TRL GRPOTrainer` / **CISPO**), two-stage WSD `tier1_verified` CPT annealing, `Qwen3.5-27B` hybrid VLM anti-forgetting support, and a self-contained wheel (`pip install .`) with bundled configs and `mbt_core` Wasm.
+
+> **`v1.5.1` Release Note (Corpus & Toolchain Upgrade)**: `v1.5.1` scales the public MoonBit 1.0 corpus to **`210.43M` CPT tokens (`4.42×` v1.5.0)**, **`89.94M` `tier1_verified` tokens (`5.09×`)**, **`7,462` SFT rows (`1.65×`)**, and **`1,056` `rl_train` + `36` frozen `rl_val` tasks (`2.79×`, `1,092/1,092` live `{}` Wasm-verified, `0` timeouts)** alongside CISPO, offline `.mooncakes/` dependency mounting, SWE-smith logic bug-fix RLVR, and WSD annealing. The published 7B GGUF/LoRA checkpoints below (`52.04%` BF16 / `51.09%` Q4_K_M) remain the **`v1.5.0`-trained** reference weights until 80GB GPU compute is available for `v2.0` (`Qwen3.5-27B` + CISPO).
 
 ---
 
-## 1. `v1.5.0` Flagship Empirical Proof (736 Locked Holdouts · 0 Leaks)
+## 1. `v1.5.0` Model Empirical Proof (736 Locked Holdouts · 0 Leaks)
 
-Evaluated inside a real **MoonBit 1.0 Wasm sandbox** across **736 locked holdout tasks** (`HumanEval`: 154, `MBPP`: 355, `McEval-Hard`: 227) with unified BF16 precision, paired exact McNemar testing, and strict zero-leakage multi-turn compiler feedback (`check_impl_only` never mounts `*_wbtest.mbt` or leaks assertions). Post-training decontamination confirmed **`leaked_training_docs = 0`** and **`#cfg = 0`** across all SFT/RL splits.
+Evaluated inside a real **MoonBit 1.0 Wasm sandbox** across **736 locked holdout tasks** (`HumanEval`: 154, `MBPP`: 355, `McEval-Hard`: 227) sourced from Giagnorio, Martin-Lopez & Bavota (IEEE TSE 2026, *"No Resource, No Benchmarks, No Problem? Evaluating and Improving LLMs for Code Generation in No Resource Languages"*, [`arXiv:2606.16827`](https://arxiv.org/abs/2606.16827) / [`Devy99/no-resource-pl-study`](https://github.com/Devy99/no-resource-pl-study)) with unified BF16 precision, paired exact McNemar testing, and strict zero-leakage multi-turn compiler feedback (`check_impl_only` never mounts `*_wbtest.mbt` or leaks assertions). Post-training decontamination confirmed **`leaked_training_docs = 0`** and **`#cfg = 0`** across all SFT/RL splits.
+
+> **Scope & Capability Boundary (Honest Disclosure)**: The 736 holdout tasks evaluate single-file algorithm synthesis, MoonBit 1.0 idioms, and compiler-error repair. Compared with production-scale, multi-module system construction benchmarks (`1K–10K LOC`, e.g., [`moonbitlang/SWE-AGI`](https://github.com/moonbitlang/SWE-AGI), permanently excluded in our decontamination blocklist for zero contamination), 7B/8B 4K-context models are best positioned as fast local completion and single-file coding assistants rather than autonomous large-system architects. Scaling to 27B–32B backbones, long-context package packing, and multi-file Agentic / `SWE-AGI` evaluation is our next `v2.0` milestone.
 
 ### A. Clean 5-Way Ablation & `v1.5` Release (`Qwen/Qwen2.5-Coder-7B`, Single L4 24GB)
 
@@ -113,16 +117,16 @@ All **3 independent model families** (`Qwen`, `ByteDance-Seed`, `Google Gemma 4`
 
 ---
 
-## 2. Core Dataset Configurations (`v1.5` Multi-Config Parquet · `v1.0` Tag Preserved)
+## 2. Core Dataset Configurations (`v1.5.1` Multi-Config Parquet · `v1.5` & `v1.0` Tags Preserved)
 
-All four Parquet configurations share 9 provenance columns (`id`, `repo_cluster_id`, `assigned_stage`, `source_repo`, `source_version_or_sha`, `spdx_license`, `moonc_version`, `quality_tier`, `sha256`), enforce strict permissive licensing and cluster isolation (`(CPT ∪ SFT) ∩ RL = ∅`), and pass 100% of Layer 1–5 QA gates (`passed_static_gates = true`, `violations = []`, `holdout_leak_count = 0`, `forbidden_cfg_attribute = 0`).
+All four Parquet configurations (`16,885` total records) share 9 provenance columns (`id`, `repo_cluster_id`, `assigned_stage`, `source_repo`, `source_version_or_sha`, `spdx_license`, `moonc_version`, `quality_tier`, `sha256`), enforce strict permissive licensing and cluster isolation (`(CPT ∪ SFT) ∩ RL = ∅`), and pass 100% of Layer 1–5 QA gates (`passed_static_gates = true`, `violations = []`, `holdout_leak_count = 0`, `forbidden_cfg_attribute = 0`, `total_sha256_duplicates = 0`).
 
-| Config | Splits | `v1.5` Size (vs. `v1.0`) | License Regime | Purpose & `v1.5` Upgrades |
+| Config | Splits | `v1.5.1` Size (vs. `v1.5.0`) | License Regime | Purpose & `v1.5.1` Upgrades |
 | :--- | :--- | ---: | :--- | :--- |
-| **`cpt_permissive`** | `train` | **2,037 rows · 47.63M tokens** *(unchanged)* | Strictly permissive (`Apache-2.0`, `MIT`, `BSD-*`, `ISC`, `0BSD`, `Zlib`) | Base continual pre-training & AST-aligned FIM (`fim_spans`), 849 clusters (max single-cluster share `1.11% <= 8%`), 767 `tier1_verified` + 1,270 `tier2_migrated` |
-| **`cpt_docs_cc_by_sa`** | `train` | **23 rows** *(unchanged)* | Isolated `CC-BY-SA-4.0` (`>= 2024-07-04T00:00:00Z`) | Opt-in official `moonbit-docs` tutorials verified via dual `git log --follow` + `git blame` |
-| **`sft_permissive`** | `train` | **4,528 rows** *(+25.5% vs. 3,607)* | Strictly permissive (`0%` ShareAlike) | `2,726` `docstring_to_code` + `1,081` single-turn + **`721` unique on-policy multi-turn `compiler_repair` (`15.92%`)**; `93.29%` non-`[E3002]` across 24 real `moonc` codes; `1,104` `test_verified`; `0` `#cfg`; `100% <= 4,096` tok |
-| **`rl_verifiable`** | `train`, `validation` | **379 train + 36 val = 415** *(+50.9% vs. 275)* | Strictly permissive (`73` `rl_exclusive` clusters, 100% organic) | Single-`pub fn` slim tasks (**`100%`** `prompt <= 3,072 tok & ref <= 2,000 chars`, up from `0.73%`), independent `hidden_tests` N2/N3 anti-cheat probes, `0` external synthetic translations, `0` `#cfg` |
+| **`cpt_permissive`** | `train` | **8,308 packs · 210.43M tokens** *(4.42× vs. 47.63M)* | Strictly permissive (`Apache-2.0`, `MIT`, `BSD-*`, `ISC`, `0BSD`, `Zlib`) | Full-ecosystem MoonBit 1.0 CPT + AST-aligned FIM across **2,298** clusters (max single-cluster share **`1.06% <= 8%`**); **`3,540` `tier1_verified` (`89.94M` tok, `5.09×` v1.5.0)** for WSD annealing + `4,768` `tier2_migrated` (`120.49M` tok); `0` auto-gen font dumps |
+| **`cpt_docs_cc_by_sa`** | `train` | **23 rows · 7,293 tok** *(frozen)* | Isolated `CC-BY-SA-4.0` (`>= 2024-07-04T00:00:00Z`) | Opt-in official `moonbit-docs` tutorials verified via dual `git log --follow` + `git blame` |
+| **`sft_permissive`** | `train` | **7,462 rows** *(+64.8% vs. 4,528)* | Strictly permissive (`0%` ShareAlike) | `4,796` `docstring_to_code` + `1,945` single-turn + **`721` unique on-policy multi-turn `compiler_repair`**; `93.44%` non-`[E3002]` across 20+ real `moonc` codes; `1,757` `test_verified`; `0` `#cfg`; `100% <= 4,096` tok |
+| **`rl_verifiable`** | `train`, `validation` | **1,056 train + 36 val = 1,092** *(2.79× train vs. 379)* | Strictly permissive (**125** `rl_exclusive` clusters) | **`1,092 / 1,092` (`100.0%`) live `{}` zero-privilege Wasm-verified (`0` timeouts)**: `542` implement (`fn`/`Type::method`/`TopImpl`/multi-fn) + `245` offline ext-dep (`16` audited modules in `offline_mooncakes_bundle.tar.gz`) + `269` SWE-smith semantic bug-fix (incl. 2-bug combos) + **`36` byte-identical frozen `v1.5.0` `rl_val`**; `100%` `prompt <= 3,072 tok & ref <= 2,000 chars`; `0` `#cfg` |
 
 ---
 
@@ -180,17 +184,18 @@ mbcorpus eval-bench \
   --output-dir ./eval_out/v1_5_3turn
 ```
 
-### Load the Dataset (`v1.5` Default or Pinned `v1.0`)
+### Load the Dataset (`v1.5.1` Default · `v1.5` & `v1.0` Tags Preserved)
 
 ```python
 from datasets import load_dataset
 
-cpt = load_dataset("wehhew/moonbit-corpus", "cpt_permissive", split="train")
-sft = load_dataset("wehhew/moonbit-corpus", "sft_permissive", split="train")  # 4,528 rows (v1.5)
-rl  = load_dataset("wehhew/moonbit-corpus", "rl_verifiable", split="train")   # 379 train + 36 val
+cpt = load_dataset("wehhew/moonbit-corpus", "cpt_permissive", split="train")  # 8,308 packs (210.43M tok)
+sft = load_dataset("wehhew/moonbit-corpus", "sft_permissive", split="train")  # 7,462 rows (v1.5.1)
+rl  = load_dataset("wehhew/moonbit-corpus", "rl_verifiable", split="train")   # 1,056 train + 36 frozen val
 
-# Reproducibility: v1.0 remains permanently pinned via revision="v1.0"
-sft_v1 = load_dataset("wehhew/moonbit-corpus", "sft_permissive", split="train", revision="v1.0")
+# Reproducibility: earlier corpus releases remain permanently pinned by Git tag
+sft_v15 = load_dataset("wehhew/moonbit-corpus", "sft_permissive", split="train", revision="v1.5")  # 4,528 rows
+sft_v10 = load_dataset("wehhew/moonbit-corpus", "sft_permissive", split="train", revision="v1.0")  # 3,607 rows
 ```
 
 ### Reproduce the Pipeline & Sandbox Locally
@@ -218,23 +223,23 @@ uv run mbcorpus export-hf --parquet-dir ./data/parquet --staging-dir ./data/hf_s
 
 ## 4. Pipeline Architecture (Hybrid MoonBit + Python)
 
-1. **Stage 0 — Native Semantic Core (`mbt_core`) & Sandbox**: A MoonBit Wasm AST/lexer bridge (`mbt_core`) bundled into the Python wheel, bounded subprocess execution (`Win32 Job Objects` / `POSIX os.killpg`), and a pre-warmed `SnippetSandboxPool` (`check_impl_only` + `verify_submission`).
-2. **Stage 1 — Ingestion & Physical License Gate**: Dual-channel `mooncakes.io` registry sync (Git index + REST API + transitive dependency closure), official `moonbitlang/*` / `moonbit-community/*` + GitHub community repository discovery, and physical `LICENSE`/`NOTICE` + transitive copyleft screening.
-3. **Stage 2 — Decontamination & Cluster Isolation**: Exact/alpha-normalized k-gram and test-I/O fingerprint scrubbing across all SFT turns and RL fields against locked holdouts (`HumanEval-MoonBit`, `MBPP-MoonBit`, `McEval-Hard`, `SWE-AGI`), guaranteeing `(CPT ∪ SFT) ∩ RL = ∅`.
-4. **Stage 3 — CPT Builder**: `moonc` 1.0 check & AST-safe legacy bang migration, heuristic hygiene pruning, MinHash near-dedup, AST FIM span extraction, and `<= 8%` anti-dominance cluster capping.
+1. **Stage 0 — Native Semantic Core (`mbt_core`) & Sandbox**: A MoonBit Wasm AST/lexer/mutator/config-guard bridge (`mbt_core`, supporting `Type::method`, `TopImpl`, 7-category semantic logic-bug injection, and multi-line `moon.mod` DSL arrays) bundled into the Python wheel, bounded subprocess execution (`Win32 Job Objects` / `POSIX os.killpg`), and a pre-warmed `SnippetSandboxPool` with read-only `.mooncakes/` mounting (`check_impl_only` + `verify_submission`).
+2. **Stage 1 — Deep Ecosystem Discovery & Physical License Gate**: Dual-channel `mooncakes.io` registry sync (live Git index + in-cluster `--allow-version-upgrade` + transitive dependency closure), multi-channel GitHub discovery (`language:MoonBit` adaptive date slicing + `filename:moon.mod` / `moon.pkg` size-sliced Code Search + org/topic/awesome lists), and physical `LICENSE`/`NOTICE` + transitive copyleft screening.
+3. **Stage 2 — Decontamination & Frozen Cluster Isolation**: Exact/alpha-normalized k-gram and test-I/O fingerprint scrubbing across all SFT turns and RL fields against locked holdouts (`HumanEval-MoonBit`, `MBPP-MoonBit`, `McEval-Hard`, `SWE-AGI`), plus `pinned_clusters_manifest` locking `(CPT ∪ SFT) ∩ RL = ∅` and cross-generation frozen `rl_val`.
+4. **Stage 3 — CPT Builder**: Decoupled whole-module `moonc` 1.0 check (90s timeout + read-only offline `.mooncakes/` mounting) & AST-safe legacy bang migration, pack-layer data-table exclusion + giant zero-test dump blocking, quality-ranked file-level MinHash near-dedup (exempting `*.mbti` & `*_test.mbt`), AST FIM span extraction, and `<= 8%` anti-dominance cluster capping.
 5. **Stage 4 — SFT Builder (Single- & Multi-Turn)**: Source-signature extraction (`docstring_to_code`), multi-error-code compiler mutation synthesis, and zero-API-cost on-policy multi-turn `moonc` repair trajectory generation (`scripts/generate_multiturn_repair_sft.py`), dual-verified under standalone `moon check --deny-warn` + isolated package `moon test` with `#cfg(...)` strictly banned.
-6. **Stage 5 — RLVR Builder & Reward Server**: Single-`pub fn` slim organic tasks (`100% <= 3,072 tok` prompt) with independent `hidden_tests` N2/N3 anti-cheat probes, AST/lexer linting, and `configs/empty_wasm_policy.json` (`{}`) zero-privilege Wasm execution (`compute_score` for `verl`, `trl_reward_func` for `TRL`).
-7. **Stage 6 — 5-Layer QA Audit, `eval-bench` & 5-Way Ablation**: Automated `quality_report.json`, `THIRD_PARTY_NOTICES.md`, `spot_check_samples.md`, standalone `mbcorpus eval-bench` CLI (1-turn / zero-leak 3-turn / multi-sample / paired exact McNemar), and single-24GB BF16 + 4-bit QLoRA GRPO ablation harness (`proxy_eval.py`).
+6. **Stage 5 — RLVR Builder & Reward Server**: Organic `fn` / `Type::method` / `TopImpl` / cohesive multi-fn tasks + SWE-smith 1-bug & 2-bug semantic logic-fix tasks (`rl_train` only) + read-only `.mooncakes/` offline dependency bundle (`offline_mooncakes_bundle.tar.gz`) + package-level preflight short-circuiting, all gated by independent `hidden_tests` N1/N2/N3 anti-cheat probes and `configs/empty_wasm_policy.json` (`{}`) zero-privilege Wasm execution (`compute_score` for `verl`, `trl_reward_func` for `TRL`).
+7. **Stage 6 — 5-Layer QA Audit, `eval-bench`, CISPO & WSD Annealing**: Automated `quality_report.json`, `THIRD_PARTY_NOTICES.md`, standalone `mbcorpus eval-bench` CLI, offline `G=8` RL difficulty calibrator (`scripts/calibrate_rl_difficulty.py`), `FilteredCISPOTrainer` (`loss_type="cispo"`, `epsilon_high=5.0` guard, online dead-group denominator correction), two-stage WSD `tier1_verified` CPT annealing, and `Qwen3.5-27B` hybrid VLM + anti-forgetting controls (`--sft-replay-jsonl`, `--merge-lora-scale`, `scripts/eval_general_retention.py`).
 
 ---
 
 ## 5. Open Leaderboard, Roadmap & Compute Sponsorship
 
 - **Open Community Leaderboard**: Evaluate any open, frontier, or fine-tuned model (DeepSeek, Claude, GPT, Qwen, Gemma, or custom checkpoints) via `mbcorpus eval-bench` on the locked 736-task MoonBit 1.0 suite and open a PR to [`wehhew/moonbit-corpus-site`](https://github.com/wehhew/moonbit-corpus-site/pulls) (`metrics/benchmarks.json`) to appear on the live dashboard.
-- **Contribute Permissive Sources**: Suggest additional permissive MoonBit 1.0 repositories via [`configs/community_sources.yaml`](configs/community_sources.yaml) (manifest-only, screened by `mbcorpus precheck-incoming` against `reports/v1_5_dedup_index.json.gz`).
-- **`v2.0` Scaling & RLVR Roadmap**: Full-epoch CPT (`47.63M` tokens) on 14B–32B backbones, organic RLVR task expansion paired with **CISPO (`loss_type="cispo"`) + dynamic zero-variance prompt filtering**, and frontier-model benchmark baselines on the same 736-task ruler.
+- **Contribute Permissive Sources**: Suggest additional permissive MoonBit 1.0 repositories via [`configs/community_sources.yaml`](configs/community_sources.yaml) (manifest-only, screened by `mbcorpus precheck-incoming` against `reports/v1_5_1_dedup_index.json.gz`).
+- **`v2.0` Flagship Training & `SWE-AGI` Roadmap**: The `v1.5.1` corpus (`210.43M` CPT / `89.94M` `tier1_verified` / `1,056` live-Wasm-verified `rl_train`) and full training stack (**WSD `tier1_verified` CPT annealing + Self-Distillation Replay SFT + CISPO + `Qwen3.5-27B` support**) are now 100% ready on `main`. Once 80GB GPU compute (A100/H100) is secured, `v2.0` will train a capability-preserving **27B–32B** model (target: preserve native general coding/tool-use/thinking within `<= 1.5pp` on `eval_general_retention.py`) and expand evaluation beyond single-file 736 tasks to **multi-file package benchmarks and official [`moonbitlang/SWE-AGI`](https://github.com/moonbitlang/SWE-AGI)**.
 
-> **Support Open Compute & Maintenance**: If `moonbit-corpus` helps your MoonBit tooling or code-LLM research, you can sponsor GPU compute for full-epoch CPT / 14B–32B `v2.0` runs via **[Afdian (爱发电)](https://afdian.com/a/wehhew)**, or open a GitHub Issue to discuss compute grants or custom compiler-verified corpus / RLVR sandbox collaborations.
+> **Support Open Compute & Maintenance**: If `moonbit-corpus` helps your MoonBit tooling or code-LLM research, you can sponsor 80GB GPU compute for `v2.0` (`Qwen3.5-27B` WSD + CISPO) runs via **[Afdian (爱发电)](https://afdian.com/a/wehhew)**, or open a GitHub Issue to discuss compute grants or custom compiler-verified corpus / RLVR sandbox collaborations.
 
 ---
 
@@ -258,6 +263,19 @@ uv run mbcorpus export-hf --parquet-dir ./data/parquet --staging-dir ./data/hf_s
   author       = {wehhew},
   year         = {2026},
   howpublished = {\url{https://github.com/wehhew/moonbit-corpus}},
-  note         = {Dataset (v1.5): \url{https://huggingface.co/datasets/wehhew/moonbit-corpus}}
+  note         = {Dataset (v1.5.1): \url{https://huggingface.co/datasets/wehhew/moonbit-corpus}}
+}
+```
+
+If you report numbers on the locked 736-task MoonBit 1.0 holdout suite, please also cite the original benchmark paper:
+
+```bibtex
+@article{giagnorio2026noresource,
+  title   = {No Resource, No Benchmarks, No Problem? Evaluating and Improving LLMs for Code Generation in No Resource Languages},
+  author  = {Giagnorio, Alfonso and Martin-Lopez, Alberto and Bavota, Gabriele},
+  journal = {IEEE Transactions on Software Engineering},
+  year    = {2026},
+  eprint  = {2606.16827},
+  archivePrefix = {arXiv}
 }
 ```

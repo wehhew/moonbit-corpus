@@ -594,3 +594,410 @@ pub fn inject_compile_error(source : String, seed : Int32) -> ErrorMutation? {
     mutated_line: line,
   })
 }
+
+///|
+fn build_mutator_cnum_to_u16(source : String) -> Array[Int32] {
+  let cnum_to_u16 : Array[Int32] = [0]
+  let mut u16 : Int32 = 0
+  for ch in source {
+    let code = ch.to_int()
+    u16 += if code > 0xFFFF { 2 } else { 1 }
+    cnum_to_u16.push(u16)
+  }
+  cnum_to_u16
+}
+
+///|
+fn clamp_mutator_idx(idx : Int32, max_len : Int32) -> Int32 {
+  if idx < 0 {
+    0
+  } else if idx >= max_len {
+    max_len - 1
+  } else {
+    idx
+  }
+}
+
+///|
+fn collect_fn_body_u16_spans(source : String) -> Array[(Int32, Int32)] {
+  let cnum_to_u16 = build_mutator_cnum_to_u16(source)
+  let max_cnum = cnum_to_u16.length()
+  let (impls, _) = @parser.parse_string(source, name="mutate.mbt")
+  let spans : Array[(Int32, Int32)] = []
+  for imp in impls {
+    match imp {
+      @syntax.Impl::TopFuncDef(decl_body=@syntax.DeclBody::DeclBody(expr~), ..) => {
+        let bloc = @syntax.loc_of_expression(expr)
+        let b0 = cnum_to_u16[clamp_mutator_idx(bloc.start.cnum, max_cnum)]
+        let b1 = cnum_to_u16[clamp_mutator_idx(bloc.end.cnum, max_cnum)]
+        if b1 > b0 {
+          spans.push((b0, b1))
+        }
+      }
+      @syntax.Impl::TopImpl(body=@syntax.DeclBody::DeclBody(expr~), ..) => {
+        let bloc = @syntax.loc_of_expression(expr)
+        let b0 = cnum_to_u16[clamp_mutator_idx(bloc.start.cnum, max_cnum)]
+        let b1 = cnum_to_u16[clamp_mutator_idx(bloc.end.cnum, max_cnum)]
+        if b1 > b0 {
+          spans.push((b0, b1))
+        }
+      }
+      _ => ()
+    }
+  }
+  spans
+}
+
+///|
+fn token_in_spans(
+  spans : Array[(Int32, Int32)],
+  s_u16 : Int32,
+  e_u16 : Int32,
+) -> Bool {
+  for sp in spans {
+    let (b0, b1) = sp
+    if s_u16 >= b0 && e_u16 <= b1 {
+      return true
+    }
+  }
+  false
+}
+
+///|
+fn is_value_ending_tok(tok : @tokens.Token) -> Bool {
+  match tok {
+    @tokens.Token::LIDENT(_)
+    | @tokens.Token::UIDENT(_)
+    | @tokens.Token::INT(_)
+    | @tokens.Token::FLOAT(_)
+    | @tokens.Token::DOUBLE(_)
+    | @tokens.Token::RPAREN
+    | @tokens.Token::RBRACKET
+    | @tokens.Token::RBRACE
+    | @tokens.Token::DOT_LIDENT(_)
+    | @tokens.Token::DOT_INT(_) => true
+    _ => false
+  }
+}
+
+///|
+fn is_string_like_tok(tok : @tokens.Token) -> Bool {
+  match tok {
+    @tokens.Token::STRING(_)
+    | @tokens.Token::MULTILINE_STRING(_)
+    | @tokens.Token::INTERP(_)
+    | @tokens.Token::MULTILINE_INTERP(_)
+    | @tokens.Token::CHAR(_) => true
+    _ => false
+  }
+}
+
+///|
+fn is_plain_decimal_int(raw : String) -> Bool {
+  let len = raw.length()
+  if len == 0 || len > 9 {
+    return false
+  }
+  for ch in raw {
+    let c = ch.to_int()
+    if c < 48 || c > 57 {
+      return false
+    }
+  }
+  true
+}
+
+///|
+fn off_by_one_decimal_int(raw : String) -> String? {
+  if !is_plain_decimal_int(raw) {
+    return None
+  }
+  if raw == "0" {
+    return Some("1")
+  }
+  if raw == "1" {
+    return Some("2")
+  }
+  if raw == "2" {
+    return Some("3")
+  }
+  let mut v : Int32 = 0
+  for ch in raw {
+    v = v * 10 + (ch.to_int() - 48)
+  }
+  if v >= 3 {
+    Some((v - 1).to_string())
+  } else {
+    Some((v + 1).to_string())
+  }
+}
+
+///|
+fn looks_like_match_pattern_pos(
+  toks : Array[(@tokens.Token, @basic.Position, @basic.Position)],
+  idx : Int32,
+) -> Bool {
+  let n = toks.length()
+  let mut p_dep = 0
+  let mut b_dep = 0
+  let mut k = idx + 1
+  let mut steps = 0
+  while k < n && steps < 40 {
+    let (kt, _, _) = toks[k]
+    match kt {
+      @tokens.Token::LPAREN => p_dep += 1
+      @tokens.Token::RPAREN =>
+        if p_dep > 0 {
+          p_dep -= 1
+        }
+      @tokens.Token::LBRACKET => b_dep += 1
+      @tokens.Token::RBRACKET =>
+        if b_dep > 0 {
+          b_dep -= 1
+        }
+      @tokens.Token::FAT_ARROW =>
+        if p_dep == 0 && b_dep == 0 {
+          return true
+        }
+      @tokens.Token::LBRACE
+      | @tokens.Token::RBRACE
+      | @tokens.Token::SEMI(_)
+      | @tokens.Token::NEWLINE
+      | @tokens.Token::EQUAL
+      | @tokens.Token::EOF => return false
+      _ => ()
+    }
+    k += 1
+    steps += 1
+  }
+  false
+}
+
+///|
+pub fn inject_logic_bug(source : String, seed : Int32) -> ErrorMutation? {
+  let body_spans = collect_fn_body_u16_spans(source)
+  if body_spans.is_empty() {
+    return None
+  }
+
+  let lex = @lexer.tokens_from_string_with_utf16_location(
+    name="mutate.mbt",
+    comment=true,
+    source,
+  )
+  let toks = lex.tokens
+  let n = toks.length()
+
+  let cat_cmp : Array[(Int32, Int32, String, String, Int32)] = []
+  let cat_bool_op : Array[(Int32, Int32, String, String, Int32)] = []
+  let cat_bool_lit : Array[(Int32, Int32, String, String, Int32)] = []
+  let cat_arith : Array[(Int32, Int32, String, String, Int32)] = []
+  let cat_int_obo : Array[(Int32, Int32, String, String, Int32)] = []
+  let cat_loop_ctl : Array[(Int32, Int32, String, String, Int32)] = []
+  let cat_cond_neg : Array[(Int32, Int32, String, String, Int32)] = []
+
+  for i in 0..<n {
+    let (tok, p_start, p_end) = toks[i]
+    let s_idx = p_start.cnum
+    let e_idx = p_end.cnum
+    let line = p_start.lnum
+    if !token_in_spans(body_spans, s_idx, e_idx) {
+      continue
+    }
+
+    // 1. comparison_boundary_flip: < <-> <=, > <-> >=, == <-> !=
+    if tok is @tokens.Token::INFIX1(op) {
+      let flipped : String? = match op {
+        "<" => Some("<=")
+        "<=" => Some("<")
+        ">" => Some(">=")
+        ">=" => Some(">")
+        "==" => Some("!=")
+        "!=" => Some("==")
+        _ => None
+      }
+      match flipped {
+        Some(rep) =>
+          cat_cmp.push((s_idx, e_idx, rep, "comparison_boundary_flip", line))
+        None => ()
+      }
+    }
+
+    // 2. boolean_op_flip: && <-> ||
+    if tok is @tokens.Token::AMPERAMPER {
+      cat_bool_op.push((s_idx, e_idx, "||", "boolean_op_flip", line))
+    } else if tok is @tokens.Token::BARBAR {
+      cat_bool_op.push((s_idx, e_idx, "&&", "boolean_op_flip", line))
+    }
+
+    // 3. bool_literal_flip: true <-> false (skip match pattern arms)
+    if tok is @tokens.Token::TRUE && !looks_like_match_pattern_pos(toks, i) {
+      cat_bool_lit.push((s_idx, e_idx, "false", "bool_literal_flip", line))
+    } else if tok is @tokens.Token::FALSE &&
+      !looks_like_match_pattern_pos(toks, i) {
+      cat_bool_lit.push((s_idx, e_idx, "true", "bool_literal_flip", line))
+    }
+
+    // 4. arithmetic_sign_flip: binary + <-> - (skip unary signs & string concat)
+    if tok is @tokens.Token::PLUS || tok is @tokens.Token::MINUS {
+      let mut prev = i - 1
+      while prev >= 0 && is_mutator_trivia(toks[prev].0) {
+        prev -= 1
+      }
+      let mut nxt = i + 1
+      while nxt < n && is_mutator_trivia(toks[nxt].0) {
+        nxt += 1
+      }
+      if prev >= 0 && nxt < n {
+        let prev_tok = toks[prev].0
+        let nxt_tok = toks[nxt].0
+        let prev_is_to_string = prev_tok is @tokens.Token::DOT_LIDENT(m) &&
+          m == "to_string"
+        if is_value_ending_tok(prev_tok) &&
+          !is_string_like_tok(prev_tok) &&
+          !is_string_like_tok(nxt_tok) &&
+          !prev_is_to_string {
+          let rep = if tok is @tokens.Token::PLUS { "-" } else { "+" }
+          cat_arith.push((s_idx, e_idx, rep, "arithmetic_sign_flip", line))
+        }
+      }
+    }
+
+    // 5. int_literal_off_by_one: plain decimal literals (skip match patterns)
+    if tok is @tokens.Token::INT(raw) && !looks_like_match_pattern_pos(toks, i) {
+      match off_by_one_decimal_int(raw) {
+        Some(rep) =>
+          cat_int_obo.push((s_idx, e_idx, rep, "int_literal_off_by_one", line))
+        None => ()
+      }
+    }
+
+    // 6. loop_control_flip: bare break <-> continue (no payload expression on same line)
+    if tok is @tokens.Token::BREAK || tok is @tokens.Token::CONTINUE {
+      let mut nxt = i + 1
+      while nxt < n && toks[nxt].0 is @tokens.Token::COMMENT(_) {
+        nxt += 1
+      }
+      let is_bare = if nxt < n {
+        match toks[nxt].0 {
+          @tokens.Token::NEWLINE
+          | @tokens.Token::SEMI(_)
+          | @tokens.Token::RBRACE => true
+          _ => false
+        }
+      } else {
+        true
+      }
+      if is_bare {
+        let rep = if tok is @tokens.Token::BREAK { "continue" } else { "break" }
+        cat_loop_ctl.push((s_idx, e_idx, rep, "loop_control_flip", line))
+      }
+    }
+
+    // 7. cond_negate: if cond { -> if !(cond) { (skip `if ... is ...` pattern guards)
+    if tok is @tokens.Token::IF {
+      let mut scan = i + 1
+      let mut p_dep = 0
+      let mut b_dep = 0
+      let mut c_start : Int32 = -1
+      let mut c_end : Int32 = -1
+      let mut valid_cond = true
+      while scan < n {
+        let (st, ss, se) = toks[scan]
+        if st is @tokens.Token::LBRACE && p_dep == 0 && b_dep == 0 {
+          break
+        }
+        if st is @tokens.Token::EOF || st is @tokens.Token::RBRACE {
+          valid_cond = false
+          break
+        }
+        if st is @tokens.Token::LPAREN {
+          p_dep += 1
+        } else if st is @tokens.Token::RPAREN {
+          if p_dep > 0 {
+            p_dep -= 1
+          } else {
+            valid_cond = false
+            break
+          }
+        } else if st is @tokens.Token::LBRACKET {
+          b_dep += 1
+        } else if st is @tokens.Token::RBRACKET {
+          if b_dep > 0 {
+            b_dep -= 1
+          } else {
+            valid_cond = false
+            break
+          }
+        } else if p_dep == 0 &&
+          b_dep == 0 &&
+          (st is @tokens.Token::IS || st is @tokens.Token::LET) {
+          valid_cond = false
+          break
+        }
+        if !is_mutator_trivia(st) {
+          if c_start < 0 {
+            c_start = ss.cnum
+          }
+          c_end = se.cnum
+        }
+        scan += 1
+      }
+      if valid_cond &&
+        scan < n &&
+        toks[scan].0 is @tokens.Token::LBRACE &&
+        c_start >= 0 &&
+        c_end > c_start &&
+        token_in_spans(body_spans, c_start, c_end) {
+        let cond_text = source[c_start:c_end].to_owned()
+        if !cond_text.contains("#cfg") && !cond_text.contains("#warnings") {
+          cat_cond_neg.push(
+            (c_start, c_end, "!(\{cond_text})", "cond_negate", line),
+          )
+        }
+      }
+    }
+  }
+
+  let buckets : Array[Array[(Int32, Int32, String, String, Int32)]] = []
+  if !cat_cmp.is_empty() {
+    buckets.push(cat_cmp)
+  }
+  if !cat_bool_op.is_empty() {
+    buckets.push(cat_bool_op)
+  }
+  if !cat_bool_lit.is_empty() {
+    buckets.push(cat_bool_lit)
+  }
+  if !cat_arith.is_empty() {
+    buckets.push(cat_arith)
+  }
+  if !cat_int_obo.is_empty() {
+    buckets.push(cat_int_obo)
+  }
+  if !cat_loop_ctl.is_empty() {
+    buckets.push(cat_loop_ctl)
+  }
+  if !cat_cond_neg.is_empty() {
+    buckets.push(cat_cond_neg)
+  }
+
+  if buckets.is_empty() {
+    return None
+  }
+
+  let s = if seed < 0 { -seed } else { seed }
+  let bucket_idx = s % buckets.length()
+  let chosen_bucket = buckets[bucket_idx]
+  let item_idx = (s / buckets.length()) % chosen_bucket.length()
+  let (s_idx, e_idx, replacement, kind, line) = chosen_bucket[item_idx]
+  let sb = StringBuilder()
+  sb.write_string(source[:s_idx].to_owned())
+  sb.write_string(replacement)
+  sb.write_string(source[e_idx:].to_owned())
+  Some({
+    mutated_source: sb.to_string(),
+    mutation_kind: kind,
+    mutated_line: line,
+  })
+}

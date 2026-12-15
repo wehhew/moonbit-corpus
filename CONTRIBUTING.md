@@ -88,10 +88,10 @@ Before external repositories enter expensive `moonc 1.0` compilation, AST migrat
 4. **Layer 3 (RL-Exclusive Cluster Isolation)**: Any incoming repository matching an existing `rl_verifiable` URL, file SHA-256, or MinHash signature is **hard-blocked from entering CPT/SFT**, preserving `(CPT ∪ SFT) ∩ RL = ∅`.
 
 ```bash
-# 1a. Download the pre-built v1.5 read-only fingerprint index (hashes & MinHash signatures only, zero source code)
-huggingface-cli download wehhew/moonbit-corpus reports/v1_5_dedup_index.json.gz \
+# 1a. Download the pre-built v1.5.1 read-only fingerprint index (hashes & MinHash signatures only, zero source code)
+huggingface-cli download wehhew/moonbit-corpus reports/v1_5_1_dedup_index.json.gz \
   --repo-type dataset --local-dir data
-# (Or direct HTTPS: https://huggingface.co/datasets/wehhew/moonbit-corpus/resolve/main/reports/v1_5_dedup_index.json.gz)
+# (Or direct HTTPS: https://huggingface.co/datasets/wehhew/moonbit-corpus/resolve/main/reports/v1_5_1_dedup_index.json.gz)
 
 # 1b. Or rebuild the lightweight fingerprint index locally from your own staging artifacts
 uv run mbcorpus build-dedup-index \
@@ -99,17 +99,17 @@ uv run mbcorpus build-dedup-index \
   --manifests-dir data/full_scale/manifests \
   --raw-dir data/full_scale/raw/mooncakes_unpacked \
   --raw-dir data/full_scale/raw/community_repos \
-  --output data/reports/v1_5_dedup_index.json.gz
+  --output data/reports/v1_5_1_dedup_index.json.gz
 
 # 2a. Precheck a community YAML manifest (CI gate mode: exits 1 if any entry is rejected)
 uv run mbcorpus precheck-incoming \
-  --index data/reports/v1_5_dedup_index.json.gz \
+  --index data/reports/v1_5_1_dedup_index.json.gz \
   --sources-yaml configs/community_sources.yaml \
   --fail-on-reject
 
-# 2b. Precheck a local drop-in source bundle BEFORE cleaning
+# 2b. Precheck a local drop-in source bundle BEFORE cleaning (pass --allow-version-upgrade for in-cluster mooncakes upgrades)
 uv run mbcorpus precheck-incoming \
-  --index data/reports/v1_5_dedup_index.json.gz \
+  --index data/reports/v1_5_1_dedup_index.json.gz \
   --incoming-dir data/incoming/batch_01 \
   --output-dir data/reports/precheck_batch_01
 ```

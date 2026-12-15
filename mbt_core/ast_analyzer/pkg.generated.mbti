@@ -60,6 +60,10 @@ pub(all) struct SymbolItem {
   decl_end_byte : Int32
   body_start_byte : Int32
   body_end_byte : Int32
+  owner_type : String
+  trait_name : String
+  self_type : String
+  method_name : String
 }
 
 // Type aliases

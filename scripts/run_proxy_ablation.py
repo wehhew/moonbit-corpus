@@ -60,6 +60,14 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--lora-r", type=int, default=16, help="PEFT LoRA rank r")
     parser.add_argument("--lora-alpha", type=int, default=32, help="PEFT LoRA alpha")
     parser.add_argument("--cpt-max-steps", type=int, default=200, help="LoRA CPT optimization steps")
+    parser.add_argument("--cpt-filter-tier", default=None, help="Optional quality_tier filter for Stage 2A main CPT (e.g. tier1_verified)")
+    parser.add_argument("--cpt-anneal-steps", type=int, default=0, help="Stage 2B WSD CPT annealing steps on high-quality tier (0 = disabled)")
+    parser.add_argument("--cpt-anneal-learning-rate", type=float, default=None, help="Starting LR for Stage 2B CPT annealing (defaults to --learning-rate)")
+    parser.add_argument("--cpt-anneal-scheduler", default="linear", choices=["linear", "cosine"], help="LR decay schedule for Stage 2B CPT annealing")
+    parser.add_argument("--cpt-anneal-tier", default="tier1_verified", help="quality_tier filter for Stage 2B CPT annealing")
+    parser.add_argument("--cpt-anneal-include-docs", action="store_true", help="Include cpt_docs_cc_by_sa official docs in Stage 2B CPT annealing")
+    parser.add_argument("--cpt-anneal-replay-ratio", type=float, default=None, help="Optional replay_ratio override for Stage 2B CPT annealing")
+    parser.add_argument("--cpt-anneal-fim-rate", type=float, default=None, help="Optional FIM rate override for Stage 2B CPT annealing")
     parser.add_argument("--sft-max-steps", type=int, default=200, help="LoRA SFT optimization steps")
     parser.add_argument("--rlvr-max-steps", type=int, default=60, help="TRL GRPO optimization steps")
     parser.add_argument("--learning-rate", type=float, default=2e-4, help="Base LoRA learning rate")
@@ -73,6 +81,18 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--grpo-load-in-4bit", action="store_true", help="Enable BF16 SFT -> 4-bit NF4 QLoRA GRPO -> BF16 eval handoff (incompatible with --use-vllm-grpo)")
     parser.add_argument("--grpo-optim", default=None, help="Optional GRPO optimizer (e.g. paged_adamw_8bit; auto-selected when --grpo-load-in-4bit is enabled)")
     parser.add_argument("--grpo-grad-accum", type=int, default=None, help="Explicit GRPO gradient_accumulation_steps")
+    parser.add_argument("--grpo-loss-type", default="grpo", choices=["grpo", "cispo", "dr_grpo", "dapo", "bnpo"], help="TRL GRPO/CISPO loss objective (Colab production CISPO recommends trl>=1.18.0)")
+    parser.add_argument("--grpo-beta", type=float, default=None, help="KL penalty beta for GRPO/CISPO (0.0 recommended for CISPO/DAPO)")
+    parser.add_argument("--grpo-num-iterations", type=int, default=1, help="Policy optimization epochs per rollout batch (2 recommended for CISPO)")
+    parser.add_argument("--grpo-epsilon", type=float, default=None, help="Lower clipping epsilon for GRPO/CISPO")
+    parser.add_argument("--grpo-epsilon-high", type=float, default=None, help="Upper clipping epsilon (auto-set to 5.0 when --grpo-loss-type=cispo if omitted)")
+    parser.add_argument("--grpo-scale-rewards", default=None, choices=["group", "batch", "none", "true", "false"], help="TRL reward scaling mode")
+    parser.add_argument("--grpo-mask-truncated-completions", action="store_true", help="Mask truncated completions from RLVR policy loss")
+    parser.add_argument("--grpo-cast-lm-head-to-fp32", action="store_true", help="Cast lm_head logits to fp32 during RLVR")
+    parser.add_argument("--grpo-filter-zero-std-groups", action="store_true", help="Enable FilteredCISPOTrainer to mask dead zero-variance groups")
+    parser.add_argument("--rl-pass-rate-manifest", default=None, help="Optional JSON/JSONL difficulty calibration manifest mapping task_id -> pass_rate")
+    parser.add_argument("--rl-min-pass-rate", type=float, default=None, help="Minimum offline pass_rate to retain in rl_train (e.g. 0.125)")
+    parser.add_argument("--rl-max-pass-rate", type=float, default=None, help="Maximum offline pass_rate to retain in rl_train (e.g. 0.875)")
     parser.add_argument("--fim-rate", type=float, default=0.5, help="FIM formatting probability during CPT")
     parser.add_argument(
         "--replay-jsonl",
@@ -123,11 +143,22 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--skip-cpt", action="store_true", help="Skip Stage 2 CPT cleanly for SFT-only ablation")
     parser.add_argument("--baseline-use-chat-template", action="store_true", help="Evaluate baseline with chat template and chat-aligned val_ppl")
     parser.add_argument("--merge-cpt-before-sft", action="store_true", help="Merge CPT LoRA into BF16 base before SFT")
+    parser.add_argument("--merged-cache-dir", default=None, help="Optional fast local disk directory for large BF16 merged checkpoints (cpt_merged, sft_merged)")
+    parser.add_argument("--merge-lora-scale", type=float, default=1.0, help="WiSE-FT LoRA delta scaling multiplier applied before merge_and_unload (default: 1.0)")
+    parser.add_argument("--disable-liger", action="store_true", help="Force-disable Liger fused kernels (auto-disabled for qwen3_5, qwen3_5_moe, gemma4, and ForConditionalGeneration models)")
+    parser.add_argument("--enable-thinking", action=argparse.BooleanOptionalAction, default=None, help="Explicitly set enable_thinking in chat templates / eval / RLVR (omit by default for backward compatibility)")
+    parser.add_argument("--sft-replay-jsonl", default=None, help="Optional ChatML JSONL of general/self-distilled SFT replay examples (preserves <think> blocks)")
+    parser.add_argument("--sft-replay-ratio", type=float, default=0.0, help="Target general/self-distilled replay fraction in [0.0, 1.0) during Stage 3 SFT")
     parser.add_argument("--save-steps", type=int, default=0, help="Default step checkpoint interval across stages (0 = disable)")
     parser.add_argument("--cpt-save-steps", type=int, default=None, help="Optional CPT step checkpoint interval override (e.g. 100)")
     parser.add_argument("--sft-save-steps", type=int, default=None, help="Optional SFT step checkpoint interval override (e.g. 50)")
     parser.add_argument("--rlvr-save-steps", type=int, default=None, help="Optional GRPO RLVR step checkpoint interval override (e.g. 20)")
     parser.add_argument("--save-total-limit", type=int, default=2, help="Maximum retained step checkpoints per stage")
+    parser.add_argument(
+        "--mooncakes-cache-dir",
+        default=None,
+        help="Optional offline read-only .mooncakes cache dir or offline_mooncakes_bundle.tar.gz for RLVR",
+    )
     parser.add_argument("--no-pack-cpt", action="store_true", help="Disable token-level CPT packing/windowing")
     parser.add_argument("--no-resume", action="store_true", help="Ignore cached stage checkpoints and metrics")
     parser.add_argument("--skip-post-train-decontam", action="store_true", help="Skip redundant post-train full corpus decontam scan")
@@ -169,6 +200,14 @@ def main(argv: Sequence[str] | None = None) -> int:
             lora_r=args.lora_r,
             lora_alpha=args.lora_alpha,
             cpt_max_steps=args.cpt_max_steps,
+            cpt_filter_tier=args.cpt_filter_tier,
+            cpt_anneal_steps=args.cpt_anneal_steps,
+            cpt_anneal_learning_rate=args.cpt_anneal_learning_rate,
+            cpt_anneal_scheduler=args.cpt_anneal_scheduler,
+            cpt_anneal_tier=args.cpt_anneal_tier,
+            cpt_anneal_include_docs=bool(args.cpt_anneal_include_docs),
+            cpt_anneal_replay_ratio=args.cpt_anneal_replay_ratio,
+            cpt_anneal_fim_rate=args.cpt_anneal_fim_rate,
             sft_max_steps=args.sft_max_steps,
             rlvr_max_steps=args.rlvr_max_steps,
             learning_rate=args.learning_rate,
@@ -181,6 +220,18 @@ def main(argv: Sequence[str] | None = None) -> int:
             grpo_load_in_4bit=bool(args.grpo_load_in_4bit),
             grpo_optim=args.grpo_optim,
             grpo_grad_accum=args.grpo_grad_accum,
+            grpo_loss_type=args.grpo_loss_type,
+            grpo_beta=args.grpo_beta,
+            grpo_num_iterations=args.grpo_num_iterations,
+            grpo_epsilon=args.grpo_epsilon,
+            grpo_epsilon_high=args.grpo_epsilon_high,
+            grpo_scale_rewards=args.grpo_scale_rewards,
+            grpo_mask_truncated_completions=bool(args.grpo_mask_truncated_completions),
+            grpo_cast_lm_head_to_fp32=bool(args.grpo_cast_lm_head_to_fp32),
+            grpo_filter_zero_std_groups=bool(args.grpo_filter_zero_std_groups),
+            rl_pass_rate_manifest=Path(args.rl_pass_rate_manifest) if args.rl_pass_rate_manifest else None,
+            rl_min_pass_rate=args.rl_min_pass_rate,
+            rl_max_pass_rate=args.rl_max_pass_rate,
             gradient_checkpointing=bool(args.gradient_checkpointing),
             max_eval_tasks=args.max_eval_tasks,
             eval_batch_size=args.eval_batch_size,
@@ -202,6 +253,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             skip_cpt=bool(args.skip_cpt),
             baseline_use_chat_template=bool(args.baseline_use_chat_template),
             merge_cpt_before_sft=bool(args.merge_cpt_before_sft),
+            merged_cache_dir=Path(args.merged_cache_dir) if args.merged_cache_dir else None,
+            merge_lora_scale=args.merge_lora_scale,
+            disable_liger=bool(args.disable_liger),
+            enable_thinking=args.enable_thinking,
+            sft_replay_jsonl=Path(args.sft_replay_jsonl) if args.sft_replay_jsonl else None,
+            sft_replay_ratio=args.sft_replay_ratio,
             save_steps=args.save_steps,
             cpt_save_steps=args.cpt_save_steps,
             sft_save_steps=args.sft_save_steps,
@@ -210,6 +267,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             resume=not bool(args.no_resume),
             skip_post_train_decontam=bool(args.skip_post_train_decontam),
             sandbox_pool_size=args.sandbox_pool_size,
+            mooncakes_cache_dir=Path(args.mooncakes_cache_dir) if args.mooncakes_cache_dir else None,
             seed=args.seed,
         )
         runner = HfPeftTrlProxyRunner(config=cfg)
