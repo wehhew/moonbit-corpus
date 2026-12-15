@@ -87,6 +87,7 @@ def sample_openai_chat_completions(
     max_new_tokens: int,
     api_key: str = "EMPTY",
     timeout_sec: float = 120.0,
+    enable_thinking: bool | None = None,
 ) -> list[str]:
     """Query an OpenAI-compatible `/v1/chat/completions` endpoint for `n = num_samples` completions."""
     endpoint = base_url.rstrip("/")
@@ -103,14 +104,42 @@ def sample_openai_chat_completions(
         "temperature": float(temperature),
         "max_tokens": int(max_new_tokens),
     }
-    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    if enable_thinking is not None:
+        payload["chat_template_kwargs"] = {"enable_thinking": bool(enable_thinking)}
     headers = {
         "Content-Type": "application/json",
         "Authorization": f"Bearer {api_key or 'EMPTY'}",
     }
-    req = urllib.request.Request(endpoint, data=body, headers=headers, method="POST")
-    with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
-        raw = resp.read().decode("utf-8")
+
+    def _send(req_payload: Mapping[str, Any]) -> str:
+        body = json.dumps(req_payload, ensure_ascii=False).encode("utf-8")
+        req = urllib.request.Request(endpoint, data=body, headers=headers, method="POST")
+        with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+            return resp.read().decode("utf-8")
+
+    try:
+        raw = _send(payload)
+    except urllib.error.HTTPError as exc:
+        err_body = ""
+        try:
+            err_body = exc.read().decode("utf-8", errors="replace")
+        except Exception:
+            err_body = ""
+        err_text = f"{exc} {err_body}"
+        if (
+            "chat_template_kwargs" in payload
+            and exc.code == 400
+            and (
+                "chat_template_kwargs" in err_text
+                or "Unrecognized request argument" in err_text
+                or "Extra inputs are not permitted" in err_text
+            )
+        ):
+            fallback_payload = dict(payload)
+            fallback_payload.pop("chat_template_kwargs", None)
+            raw = _send(fallback_payload)
+        else:
+            raise
     data = json.loads(raw)
     choices = data.get("choices") or []
     completions: list[str] = []
@@ -285,6 +314,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--min-golden-pass-rate", type=float, default=0.125, help="Lower bound for golden pool (1/8)")
     parser.add_argument("--max-golden-pass-rate", type=float, default=0.875, help="Upper bound for golden pool (7/8)")
     parser.add_argument("--max-tasks", type=int, default=None, help="Optional cap on tasks to calibrate")
+    parser.add_argument(
+        "--enable-thinking",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Explicitly set chat_template_kwargs.enable_thinking (omit by default for backward compatibility)",
+    )
     return parser
 
 
@@ -320,6 +355,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             max_new_tokens=args.max_new_tokens,
             api_key=args.api_key,
             timeout_sec=args.timeout_sec,
+            enable_thinking=args.enable_thinking,
         )
 
     def _score(data_source: str, completion: str, gt: Mapping[str, Any] | str) -> float:

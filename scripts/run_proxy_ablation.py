@@ -60,6 +60,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--lora-r", type=int, default=16, help="PEFT LoRA rank r")
     parser.add_argument("--lora-alpha", type=int, default=32, help="PEFT LoRA alpha")
     parser.add_argument("--cpt-max-steps", type=int, default=200, help="LoRA CPT optimization steps")
+    parser.add_argument("--cpt-filter-tier", default=None, help="Optional quality_tier filter for Stage 2A main CPT (e.g. tier1_verified)")
     parser.add_argument("--cpt-anneal-steps", type=int, default=0, help="Stage 2B WSD CPT annealing steps on high-quality tier (0 = disabled)")
     parser.add_argument("--cpt-anneal-learning-rate", type=float, default=None, help="Starting LR for Stage 2B CPT annealing (defaults to --learning-rate)")
     parser.add_argument("--cpt-anneal-scheduler", default="linear", choices=["linear", "cosine"], help="LR decay schedule for Stage 2B CPT annealing")
@@ -142,6 +143,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--skip-cpt", action="store_true", help="Skip Stage 2 CPT cleanly for SFT-only ablation")
     parser.add_argument("--baseline-use-chat-template", action="store_true", help="Evaluate baseline with chat template and chat-aligned val_ppl")
     parser.add_argument("--merge-cpt-before-sft", action="store_true", help="Merge CPT LoRA into BF16 base before SFT")
+    parser.add_argument("--merged-cache-dir", default=None, help="Optional fast local disk directory for large BF16 merged checkpoints (cpt_merged, sft_merged)")
+    parser.add_argument("--merge-lora-scale", type=float, default=1.0, help="WiSE-FT LoRA delta scaling multiplier applied before merge_and_unload (default: 1.0)")
+    parser.add_argument("--disable-liger", action="store_true", help="Force-disable Liger fused kernels (auto-disabled for qwen3_5, qwen3_5_moe, gemma4, and ForConditionalGeneration models)")
+    parser.add_argument("--enable-thinking", action=argparse.BooleanOptionalAction, default=None, help="Explicitly set enable_thinking in chat templates / eval / RLVR (omit by default for backward compatibility)")
+    parser.add_argument("--sft-replay-jsonl", default=None, help="Optional ChatML JSONL of general/self-distilled SFT replay examples (preserves <think> blocks)")
+    parser.add_argument("--sft-replay-ratio", type=float, default=0.0, help="Target general/self-distilled replay fraction in [0.0, 1.0) during Stage 3 SFT")
     parser.add_argument("--save-steps", type=int, default=0, help="Default step checkpoint interval across stages (0 = disable)")
     parser.add_argument("--cpt-save-steps", type=int, default=None, help="Optional CPT step checkpoint interval override (e.g. 100)")
     parser.add_argument("--sft-save-steps", type=int, default=None, help="Optional SFT step checkpoint interval override (e.g. 50)")
@@ -193,6 +200,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             lora_r=args.lora_r,
             lora_alpha=args.lora_alpha,
             cpt_max_steps=args.cpt_max_steps,
+            cpt_filter_tier=args.cpt_filter_tier,
             cpt_anneal_steps=args.cpt_anneal_steps,
             cpt_anneal_learning_rate=args.cpt_anneal_learning_rate,
             cpt_anneal_scheduler=args.cpt_anneal_scheduler,
@@ -245,6 +253,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             skip_cpt=bool(args.skip_cpt),
             baseline_use_chat_template=bool(args.baseline_use_chat_template),
             merge_cpt_before_sft=bool(args.merge_cpt_before_sft),
+            merged_cache_dir=Path(args.merged_cache_dir) if args.merged_cache_dir else None,
+            merge_lora_scale=args.merge_lora_scale,
+            disable_liger=bool(args.disable_liger),
+            enable_thinking=args.enable_thinking,
+            sft_replay_jsonl=Path(args.sft_replay_jsonl) if args.sft_replay_jsonl else None,
+            sft_replay_ratio=args.sft_replay_ratio,
             save_steps=args.save_steps,
             cpt_save_steps=args.cpt_save_steps,
             sft_save_steps=args.sft_save_steps,
