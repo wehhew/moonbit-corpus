@@ -1213,7 +1213,7 @@ def route_candidates(
     file_counts: list[tuple[int, int, int]] = []
     direct_pin_cids: list[str | None] = []
 
-    for idx, cand in enumerate(clean_cands):
+    for cand in clean_cands:
         n_url = _canonical_cluster_repo_url(cand.repo_url)
         author = cand.author.strip().lower() or _infer_author(cand.module_or_repo, n_url)
         r_prefix = _root_module_prefix(cand.module_or_repo, author)
