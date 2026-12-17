@@ -48,6 +48,7 @@ class MbtCoreBridge:
         self.mbt_core_dir = self.repo_root / "mbt_core"
         self.moon_bin, self.moonrun_bin = find_moon_binaries()
         self._wasm_path: Path | None = None
+        self._build_lock = threading.Lock()
         self._cache_capacity = max(0, cache_capacity)
         self._cache_lock = threading.Lock()
         self._cache: OrderedDict[tuple[str, str, str, bool, int], dict[str, Any]] = OrderedDict()
@@ -66,45 +67,49 @@ class MbtCoreBridge:
         if self._wasm_path and self._wasm_path.exists():
             return self._wasm_path
 
-        # Single source-first invariant: whenever `mbt_core/moon.mod` exists on disk,
-        # always compile/use the live local build rather than shadowing source edits
-        # with any bundled wheel binary.
-        source_mbt_core = find_mbt_core_source_dir(self.repo_root)
-        if source_mbt_core is not None:
-            candidates = [
-                source_mbt_core / "_build" / "wasm" / "release" / "build" / "cmd" / "main" / "main.wasm",
-                source_mbt_core / "_build" / "wasm" / "debug" / "build" / "cmd" / "main" / "main.wasm",
-            ]
-            res = run_bounded_subprocess(
-                [str(self.moon_bin), "-C", str(source_mbt_core), "build", "--target", "wasm", "--release"],
-                timeout_sec=60.0,
+        with self._build_lock:
+            if self._wasm_path and self._wasm_path.exists():
+                return self._wasm_path
+
+            # Single source-first invariant: whenever `mbt_core/moon.mod` exists on disk,
+            # always compile/use the live local build rather than shadowing source edits
+            # with any bundled wheel binary.
+            source_mbt_core = find_mbt_core_source_dir(self.repo_root)
+            if source_mbt_core is not None:
+                candidates = [
+                    source_mbt_core / "_build" / "wasm" / "release" / "build" / "cmd" / "main" / "main.wasm",
+                    source_mbt_core / "_build" / "wasm" / "debug" / "build" / "cmd" / "main" / "main.wasm",
+                ]
+                res = run_bounded_subprocess(
+                    [str(self.moon_bin), "-C", str(source_mbt_core), "build", "--target", "wasm", "--release"],
+                    timeout_sec=60.0,
+                )
+                if res.returncode != 0:
+                    raise RuntimeError(
+                        f"Failed to build mbt_core (rc={res.returncode}):\n{res.stdout}\n{res.stderr}"
+                    )
+                for cand in candidates:
+                    if cand.exists():
+                        self._wasm_path = cand.resolve()
+                        return self._wasm_path
+                found = list((source_mbt_core / "_build").rglob("main.wasm"))
+                if not found:
+                    raise FileNotFoundError(
+                        f"Built mbt_core but could not locate main.wasm under {source_mbt_core / '_build'}"
+                    )
+                self._wasm_path = found[0].resolve()
+                return self._wasm_path
+
+            # Installed wheel fallback (no `mbt_core/moon.mod` source checkout present):
+            bundled_wasm = get_bundled_mbt_core_wasm()
+            if bundled_wasm is not None and bundled_wasm.is_file():
+                self._wasm_path = bundled_wasm
+                return self._wasm_path
+
+            raise FileNotFoundError(
+                f"Neither source mbt_core ({self.mbt_core_dir / 'moon.mod'}) nor bundled "
+                "mbcorpus/_bundled/mbt_core/main.wasm was found."
             )
-            if res.returncode != 0:
-                raise RuntimeError(
-                    f"Failed to build mbt_core (rc={res.returncode}):\n{res.stdout}\n{res.stderr}"
-                )
-            for cand in candidates:
-                if cand.exists():
-                    self._wasm_path = cand.resolve()
-                    return self._wasm_path
-            found = list((source_mbt_core / "_build").rglob("main.wasm"))
-            if not found:
-                raise FileNotFoundError(
-                    f"Built mbt_core but could not locate main.wasm under {source_mbt_core / '_build'}"
-                )
-            self._wasm_path = found[0].resolve()
-            return self._wasm_path
-
-        # Installed wheel fallback (no `mbt_core/moon.mod` source checkout present):
-        bundled_wasm = get_bundled_mbt_core_wasm()
-        if bundled_wasm is not None and bundled_wasm.is_file():
-            self._wasm_path = bundled_wasm
-            return self._wasm_path
-
-        raise FileNotFoundError(
-            f"Neither source mbt_core ({self.mbt_core_dir / 'moon.mod'}) nor bundled "
-            "mbcorpus/_bundled/mbt_core/main.wasm was found."
-        )
 
     def execute_batch(self, requests: list[dict[str, Any]], timeout_sec: float = 30.0) -> list[dict[str, Any]]:
         if not requests:
@@ -114,9 +119,9 @@ class MbtCoreBridge:
             return self._execute_uncached_batch(requests, timeout_sec=timeout_sec)
 
         results: list[dict[str, Any] | None] = [None] * len(requests)
-        miss_indices: list[int] = []
         miss_reqs: list[dict[str, Any]] = []
         miss_keys: list[tuple[str, str, str, bool, int]] = []
+        pending_by_key: dict[tuple[str, str, str, bool, int], list[tuple[int, dict[str, Any]]]] = {}
 
         with self._cache_lock:
             for idx, req in enumerate(requests):
@@ -128,16 +133,23 @@ class MbtCoreBridge:
                     if "id" in req:
                         hit["id"] = req["id"]
                     results[idx] = hit
+                elif ck in pending_by_key:
+                    pending_by_key[ck].append((idx, req))
                 else:
-                    miss_indices.append(idx)
+                    pending_by_key[ck] = [(idx, req)]
                     miss_reqs.append(req)
                     miss_keys.append(ck)
 
         if miss_reqs:
             computed = self._execute_uncached_batch(miss_reqs, timeout_sec=timeout_sec)
             with self._cache_lock:
-                for orig_idx, ck, resp in zip(miss_indices, miss_keys, computed):
-                    results[orig_idx] = resp
+                for ck, resp in zip(miss_keys, computed, strict=True):
+                    waiters = pending_by_key[ck]
+                    for w_pos, (orig_idx, orig_req) in enumerate(waiters):
+                        item = resp if w_pos == 0 else copy.deepcopy(resp)
+                        if "id" in orig_req:
+                            item["id"] = orig_req["id"]
+                        results[orig_idx] = item
                     if resp.get("ok"):
                         self._cache[ck] = copy.deepcopy(resp)
                         self._cache.move_to_end(ck)
@@ -247,14 +259,19 @@ class MbtCoreBridge:
         with tempfile.TemporaryDirectory(prefix="mbt_bridge_") as tmpdir:
             tmp = Path(tmpdir)
             for c_idx, chunk in enumerate(chunks):
-                parsed, had_err = self._run_single_chunk_subprocess(
-                    wasm_bin,
-                    chunk,
-                    tmp,
-                    tag=str(c_idx),
-                    chunk_idx=c_idx,
-                    timeout_sec=chunk_timeout,
-                )
+                try:
+                    parsed, had_err = self._run_single_chunk_subprocess(
+                        wasm_bin,
+                        chunk,
+                        tmp,
+                        tag=str(c_idx),
+                        chunk_idx=c_idx,
+                        timeout_sec=chunk_timeout,
+                    )
+                except Exception:
+                    if len(chunk) <= 1:
+                        raise
+                    parsed, had_err = [], True
                 if not had_err and len(parsed) == len(chunk):
                     all_out.extend(parsed)
                     continue

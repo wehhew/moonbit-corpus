@@ -26,7 +26,6 @@ Builds verifiable reinforcement learning (`rl_verifiable`) tasks strictly from
 from __future__ import annotations
 
 from dataclasses import dataclass
-import hashlib
 from pathlib import Path
 import re
 import shutil
@@ -40,7 +39,6 @@ from mbcorpus.io_utils import (
     iter_project_files,
     read_text_bom_safe,
     sha256_bytes,
-    write_text_lf_nobom,
 )
 from mbcorpus._resources import get_config_path
 from mbcorpus.builders.sft_builder import (
@@ -1645,7 +1643,6 @@ def parse_pub_impl_signature(
     rest = sig[pos:].strip()
     # Locate top-level `with` separating `Trait [for SelfType]` from `[fn] method(...)`
     with_idx = -1
-    dp = db = 0
     for m in re.finditer(r"\bwith\b", rest):
         prefix = rest[: m.start()]
         if prefix.count("(") == prefix.count(")") and prefix.count("[") == prefix.count("]"):

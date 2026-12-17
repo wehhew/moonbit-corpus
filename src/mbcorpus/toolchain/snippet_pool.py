@@ -30,7 +30,25 @@ _PREFERRED_WASM_GC_RE = re.compile(
 _SUPPORTED_TARGETS_RE = re.compile(
     r'(?m)(?:^[ \t]*supported[_-]targets[ \t]*=[ \t]*"([^"\r\n]+)"|"supported[_-]targets"\s*:\s*"([^"\r\n]+)")'
 )
+_SUPPORTED_TARGETS_ARRAY_RE = re.compile(
+    r'(?ms)(?:^[ \t]*supported[_-]targets[ \t]*=[ \t]*\[([^\]]*)\]|"supported[_-]targets"\s*:\s*\[([^\]]*)\])'
+)
+_WHOLE_LINE_COMMENT_RE = re.compile(r"(?m)^[ \t]*//[^\n]*$")
+_QUOTED_STR_RE = re.compile(r'"([^"\r\n]+)"')
 _STANDALONE_WASM_RE = re.compile(r"(?<![A-Za-z0-9_-])wasm(?!-gc)(?![A-Za-z0-9_-])")
+
+
+def _extract_supported_targets_text(mod_text: str) -> str:
+    """Extract normalized target spec text from string or array `supported_targets`."""
+    m_sup = _SUPPORTED_TARGETS_RE.search(mod_text)
+    if m_sup:
+        return (m_sup.group(1) or m_sup.group(2) or "").lower()
+    m_arr = _SUPPORTED_TARGETS_ARRAY_RE.search(mod_text)
+    if m_arr:
+        raw_arr = _WHOLE_LINE_COMMENT_RE.sub("", m_arr.group(1) or m_arr.group(2) or "")
+        items = [s.strip().lower() for s in _QUOTED_STR_RE.findall(raw_arr) if s.strip()]
+        return " ".join(items)
+    return ""
 
 
 def resolve_sandbox_wasm_target(
@@ -46,13 +64,12 @@ def resolve_sandbox_wasm_target(
     mod_text = str(scaffold_files.get("moon.mod") or scaffold_files.get("moon.mod.json") or "")
     if not mod_text:
         return "wasm"
-    if _PREFERRED_WASM_GC_RE.search(mod_text):
+    scrubbed = _WHOLE_LINE_COMMENT_RE.sub("", mod_text)
+    if _PREFERRED_WASM_GC_RE.search(scrubbed):
         return "wasm-gc"
-    m_sup = _SUPPORTED_TARGETS_RE.search(mod_text)
-    if m_sup:
-        val = (m_sup.group(1) or m_sup.group(2) or "").lower()
-        if "wasm-gc" in val and not _STANDALONE_WASM_RE.search(val):
-            return "wasm-gc"
+    val = _extract_supported_targets_text(scrubbed)
+    if val and "wasm-gc" in val and not _STANDALONE_WASM_RE.search(val):
+        return "wasm-gc"
     return "wasm"
 
 

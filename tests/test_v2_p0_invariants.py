@@ -11,7 +11,6 @@ import json
 from pathlib import Path
 
 import polars as pl
-import pytest
 
 from mbcorpus.builders.cpt_builder import (
     CptBuilderConfig,

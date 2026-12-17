@@ -27,7 +27,6 @@ from mbcorpus.builders.rl_builder import (
     _parse_local_traits_from_sources,
     _parse_local_types_from_sources,
     _prune_unused_private_helpers_from_scaffold,
-    _rewrite_pub_fn_bodies,
     _sanitize_rl_moon_mod,
     _split_file_for_single_pub_fn,
     _summarize_mbt_file_interface,

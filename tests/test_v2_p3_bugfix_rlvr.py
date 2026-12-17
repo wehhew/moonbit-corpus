@@ -11,8 +11,6 @@ import pytest
 from mbcorpus.builders.rl_builder import (
     RLVR_BUGFIX_DATA_SOURCE,
     RLVR_DATA_SOURCE,
-    HollowedPackageSpec,
-    RlvrTaskRecord,
     _assert_no_bugfix_prompt_leakage,
     _extract_sanitized_public_failure_summary,
     _sanitize_rl_moon_mod,
