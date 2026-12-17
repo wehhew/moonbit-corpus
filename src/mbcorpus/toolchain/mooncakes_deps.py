@@ -17,7 +17,7 @@ Guarantees:
 
 from __future__ import annotations
 
-from collections import deque
+from collections import OrderedDict, deque
 from dataclasses import dataclass, field
 import gzip
 import hashlib
@@ -27,7 +27,10 @@ import os
 from pathlib import Path, PurePosixPath
 import re
 import shutil
+import stat
 import tarfile
+import threading
+import time
 from typing import TYPE_CHECKING, Any, Iterable, Mapping, Sequence
 
 from mbcorpus.io_utils import (
@@ -236,6 +239,89 @@ def _has_usable_moon_mod(dep_dir: Path) -> bool:
     return dep_dir.is_dir() and (dep_dir / "moon.mod").is_file()
 
 
+_LOOKUP_CACHE_MAX_ROOTS: int = 32
+# Avoid trusting stat mtime within the OS coarse filesystem tick window (15.6ms on Windows NTFS,
+# ~4ms on Linux ext4) — mirrors Git's racy-stat invariant so rapid back-to-back writes never serve
+# stale directory or manifest cache entries.
+_RACY_MTIME_SETTLE_NS: int = 100_000_000
+_LOOKUP_CACHE_LOCK = threading.Lock()
+_FLAT_DEP_INDEX_CACHE: OrderedDict[
+    Path,
+    tuple[tuple[int, int, int], dict[str, tuple[tuple[str, str, Path], ...]]],
+] = OrderedDict()
+_MANIFEST_ALLOWLIST_CACHE: OrderedDict[
+    Path,
+    tuple[tuple[int, int], frozenset[str] | None],
+] = OrderedDict()
+
+
+def clear_mooncakes_lookup_caches() -> None:
+    """Clear in-process caches for flat `.mooncakes` lookup and manifest allowlists."""
+    with _LOOKUP_CACHE_LOCK:
+        _FLAT_DEP_INDEX_CACHE.clear()
+        _MANIFEST_ALLOWLIST_CACHE.clear()
+
+
+def _is_mtime_settled(mtime_ns: int) -> bool:
+    return (time.time_ns() - mtime_ns) >= _RACY_MTIME_SETTLE_NS
+
+
+def _get_flat_dep_index(cache_root: Path) -> dict[str, tuple[tuple[str, str, Path], ...]] | None:
+    """Return an mtime-validated lookup map for flat `<author>__<mod>__<version>` directories."""
+    try:
+        st = cache_root.stat()
+    except OSError:
+        return None
+    dir_stamp = (st.st_mtime_ns, st.st_ctime_ns, st.st_nlink)
+    settled = _is_mtime_settled(st.st_mtime_ns)
+
+    if settled:
+        with _LOOKUP_CACHE_LOCK:
+            cached = _FLAT_DEP_INDEX_CACHE.get(cache_root)
+            if cached is not None and cached[0] == dir_stamp:
+                _FLAT_DEP_INDEX_CACHE.move_to_end(cache_root)
+                return cached[1]
+
+    buckets: dict[str, list[tuple[str, str, Path]]] = {}
+    try:
+        with os.scandir(cache_root) as it:
+            for entry in it:
+                ename = entry.name
+                first_sep = ename.find("__")
+                if first_sep <= 0:
+                    continue
+                second_sep = ename.find("__", first_sep + 2)
+                if second_sep <= first_sep + 2:
+                    continue
+                try:
+                    if entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
+                        continue
+                except OSError:
+                    continue
+                entry_path = Path(entry.path)
+                # Record every valid `<author>__<mod>__` prefix split so names containing `__`
+                # match with 100% parity against `startswith(f"{author}__{mod}__")`.
+                sep_pos = second_sep
+                while sep_pos != -1:
+                    raw_prefix = ename[: sep_pos + 2]
+                    ver_tail = ename[sep_pos + 2 :]
+                    buckets.setdefault(raw_prefix.lower(), []).append((raw_prefix, ver_tail, entry_path))
+                    sep_pos = ename.find("__", sep_pos + 2)
+    except OSError:
+        return None
+
+    frozen_index: dict[str, tuple[tuple[str, str, Path], ...]] = {
+        k: tuple(v) for k, v in buckets.items()
+    }
+    if settled:
+        with _LOOKUP_CACHE_LOCK:
+            _FLAT_DEP_INDEX_CACHE[cache_root] = (dir_stamp, frozen_index)
+            _FLAT_DEP_INDEX_CACHE.move_to_end(cache_root)
+            while len(_FLAT_DEP_INDEX_CACHE) > _LOOKUP_CACHE_MAX_ROOTS:
+                _FLAT_DEP_INDEX_CACHE.popitem(last=False)
+    return frozen_index
+
+
 def find_cached_dep_dir(
     cache_dir: Path,
     module_name: str,
@@ -266,32 +352,29 @@ def find_cached_dep_dir(
         if _has_usable_moon_mod(exact_flat) and _is_path_within(exact_flat, cache_root):
             return exact_flat.resolve()
 
+    flat_index = _get_flat_dep_index(cache_root)
+    if flat_index is None:
+        return None
+
     prefix_exact = f"{author}__{mod}__"
-    prefix_lower = prefix_exact.lower()
+    candidates = flat_index.get(prefix_exact.lower())
+    if not candidates:
+        return None
+
     exact_matches: list[tuple[str, Path]] = []
     ci_matches: list[tuple[str, Path]] = []
-    try:
-        with os.scandir(cache_root) as it:
-            for entry in it:
-                ename = entry.name
-                is_exact = ename.startswith(prefix_exact)
-                if not is_exact and not ename.lower().startswith(prefix_lower):
-                    continue
-                try:
-                    if entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
-                        continue
-                except OSError:
-                    continue
-                entry_path = Path(entry.path)
-                if not _has_usable_moon_mod(entry_path) or not _is_path_within(entry_path, cache_root):
-                    continue
-                ver_tail = ename[len(prefix_exact) :]
-                if is_exact:
-                    exact_matches.append((ver_tail, entry_path.resolve()))
-                else:
-                    ci_matches.append((ver_tail, entry_path.resolve()))
-    except OSError:
-        return None
+    for raw_prefix, ver_tail, entry_path in candidates:
+        try:
+            if entry_path.is_symlink():
+                continue
+        except OSError:
+            continue
+        if not _has_usable_moon_mod(entry_path) or not _is_path_within(entry_path, cache_root):
+            continue
+        if raw_prefix == prefix_exact:
+            exact_matches.append((ver_tail, entry_path.resolve()))
+        else:
+            ci_matches.append((ver_tail, entry_path.resolve()))
 
     pool = exact_matches or ci_matches
     if not pool:
@@ -303,24 +386,45 @@ def find_cached_dep_dir(
 def load_manifest_allowed_modules(cache_dir: Path) -> frozenset[str] | None:
     """Load verified module allowlist from `<cache_dir>/offline_mooncakes_manifest.json` if present."""
     manifest_p = Path(cache_dir).resolve() / OFFLINE_MANIFEST_FILENAME
-    if not manifest_p.is_file():
+    try:
+        st = manifest_p.stat()
+    except OSError:
         return None
+    if not stat.S_ISREG(st.st_mode):
+        return None
+    file_stamp = (st.st_mtime_ns, st.st_size)
+    settled = _is_mtime_settled(st.st_mtime_ns)
+
+    if settled:
+        with _LOOKUP_CACHE_LOCK:
+            cached = _MANIFEST_ALLOWLIST_CACHE.get(manifest_p)
+            if cached is not None and cached[0] == file_stamp:
+                _MANIFEST_ALLOWLIST_CACHE.move_to_end(manifest_p)
+                return cached[1]
+
+    result: frozenset[str] | None = None
     try:
         data = json.loads(read_text_bom_safe(manifest_p))
     except (OSError, json.JSONDecodeError):
-        return None
-    if not isinstance(data, Mapping):
-        return None
-    mods = data.get("modules")
-    if not isinstance(mods, list):
-        return None
-    allowed: set[str] = set()
-    for item in mods:
-        if isinstance(item, Mapping):
-            mname = str(item.get("module") or "").strip()
-            if is_safe_dep_module_name(mname):
-                allowed.add(mname)
-    return frozenset(allowed)
+        data = None
+    if isinstance(data, Mapping):
+        mods = data.get("modules")
+        if isinstance(mods, list):
+            allowed: set[str] = set()
+            for item in mods:
+                if isinstance(item, Mapping):
+                    mname = str(item.get("module") or "").strip()
+                    if is_safe_dep_module_name(mname):
+                        allowed.add(mname)
+            result = frozenset(allowed)
+
+    if settled:
+        with _LOOKUP_CACHE_LOCK:
+            _MANIFEST_ALLOWLIST_CACHE[manifest_p] = (file_stamp, result)
+            _MANIFEST_ALLOWLIST_CACHE.move_to_end(manifest_p)
+            while len(_MANIFEST_ALLOWLIST_CACHE) > _LOOKUP_CACHE_MAX_ROOTS:
+                _MANIFEST_ALLOWLIST_CACHE.popitem(last=False)
+    return result
 
 
 @dataclass(frozen=True)

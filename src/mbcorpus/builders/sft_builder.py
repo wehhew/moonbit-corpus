@@ -19,8 +19,7 @@ from __future__ import annotations
 
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
-import hashlib
+from dataclasses import dataclass
 import json
 import math
 import os
@@ -29,7 +28,7 @@ import random
 import re
 import shutil
 import tempfile
-from typing import Any, Callable, Iterable, Literal, Mapping, Protocol, Sequence, runtime_checkable
+from typing import Any, Iterable, Literal, Mapping, Protocol, Sequence, runtime_checkable
 
 import httpx
 import pyarrow as pa

@@ -54,7 +54,7 @@ def _render_worker_prompt(
         ]
         tok_for_tpl = tokenizer
         if tok_for_tpl is not None and not getattr(tok_for_tpl, "chat_template", None) and hasattr(tok_for_tpl, "tokenizer"):
-            tok_for_tpl = getattr(tok_for_tpl, "tokenizer")
+            tok_for_tpl = tok_for_tpl.tokenizer
         if norm_msgs and tok_for_tpl is not None and getattr(tok_for_tpl, "chat_template", None):
             if enable_thinking is None:
                 return str(
@@ -95,7 +95,7 @@ def _truncate_prompts_to_budget(
     if max_prompt_tokens <= 0 or tokenizer is None:
         return prompts
     if not hasattr(tokenizer, "encode") and hasattr(tokenizer, "tokenizer"):
-        tokenizer = getattr(tokenizer, "tokenizer")
+        tokenizer = tokenizer.tokenizer
     bos_tok = getattr(tokenizer, "bos_token", None)
     adds_bos = bool(getattr(tokenizer, "add_bos_token", False))
     bounded: list[str] = []
