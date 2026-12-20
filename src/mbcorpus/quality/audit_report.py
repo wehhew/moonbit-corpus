@@ -10,7 +10,7 @@ Implements the complete 5-layer quality verification pipeline defined in
     blocks, `0` code lines `> 1000` chars (excluding Markdown prose), and `0` raw
     `inspect(..., content=...)` snapshot literals `> 1024` bytes.
   - Layer 3 (`layer3_distribution_and_isolation`): Exact `cpt_permissive` `repo_cluster_id`
-    token-share anti-dominance cap (`<= 8%`), 12-feature MoonBit 1.0 core syntax coverage
+    token-share anti-dominance cap (`<= 8%`), 15-feature MoonBit 1.0 core syntax coverage
     matrix across CPT + SFT + RLVR, exact `sha256` deduplication assertions, global
     cross-stage `(CPT | SFT) & RL == 0` cluster disjointness, `rl_train` vs `rl_val` ID
     disjointness, and optional `HoldoutDecontamIndex` zero-leakage verification.
@@ -86,6 +86,9 @@ CORE_SYNTAX_FEATURES: tuple[str, ...] = (
     "for_in_loop",
     "labeled_optional_params",
     "test_inspect_quickcheck",
+    "async_fn",
+    "view_types",
+    "lexmatch",
 )
 
 _FILE_SEGMENT_HEADER_RE = re.compile(
@@ -142,6 +145,11 @@ _SYNTAX_LABELED_OPT_PARAMS_RE = re.compile(
 _SYNTAX_TEST_INSPECT_QC_SCUBBED_RE = re.compile(
     r'(?:\btest(?:[ \t]+"|[ \t]*\{)|\b(?:inspect|json_inspect|debug_inspect)[ \t]*\(|@[A-Za-z0-9_/-]*quickcheck\b|\bquickcheck\b)'
 )
+_SYNTAX_ASYNC_FN_RE = re.compile(
+    r"(?:\basync[ \t]+(?:fn|test)\b|@[A-Za-z0-9_/-]*async\b)"
+)
+_SYNTAX_VIEW_TYPES_RE = re.compile(r"\b(?:StringView|BytesView|ArrayView)\b")
+_SYNTAX_LEXMATCH_RE = re.compile(r"\blexmatch\b")
 
 
 def _normalize_lf(text: str) -> str:
@@ -398,7 +406,7 @@ def _count_syntax_features_in_code_views(
     mbt_views: Sequence[str],
     mbti_views: Sequence[str],
 ) -> dict[str, int]:
-    """Count occurrences of all 12 MoonBit 1.0 core syntax features across a document's code views."""
+    """Count occurrences of all 15 MoonBit 1.0 core syntax features across a document's code views."""
     counts: dict[str, int] = {feat: 0 for feat in CORE_SYNTAX_FEATURES}
     if mbti_views:
         counts["mbti_interface"] += len(mbti_views)
@@ -422,6 +430,9 @@ def _count_syntax_features_in_code_views(
         counts["test_inspect_quickcheck"] += len(
             _SYNTAX_TEST_INSPECT_QC_SCUBBED_RE.findall(scrubbed)
         )
+        counts["async_fn"] += len(_SYNTAX_ASYNC_FN_RE.findall(scrubbed))
+        counts["view_types"] += len(_SYNTAX_VIEW_TYPES_RE.findall(scrubbed))
+        counts["lexmatch"] += len(_SYNTAX_LEXMATCH_RE.findall(scrubbed))
 
     for raw_code in mbt_views:
         if _MBTI_INTERFACE_HEADER_RE.search(raw_code):
@@ -935,6 +946,7 @@ def build_quality_report(
     sft_compile_ok_count = 0
     sft_test_bearing_count = 0
     sft_test_bearing_ok_count = 0
+    sft_total_test_verified_count = 0
     sft_legacy_bang_violations = 0
     sft_multiturn_count = 0
     sft_mechanical_getter_count = 0
@@ -956,6 +968,9 @@ def build_quality_report(
             sft_compile_ok_count += 1
         else:
             l1_violations.append(f"layer1:sft_permissive:compile_unverified:{rec_id}")
+
+        if r.get("test_verified") is True:
+            sft_total_test_verified_count += 1
 
         msgs = [m for m in _to_python_list(r.get("messages")) if isinstance(m, Mapping)]
         est_tok = estimate_sft_messages_tokens(msgs)
@@ -1021,6 +1036,9 @@ def build_quality_report(
     )
     sft_mechanical_getter_share = (
         (sft_mechanical_getter_count / len(sft_rows)) if sft_rows else 0.0
+    )
+    sft_total_test_verified_share = (
+        (sft_total_test_verified_count / len(sft_rows)) if sft_rows else 0.0
     )
 
     # RLVR Layer 1 verification
@@ -1109,6 +1127,8 @@ def build_quality_report(
             "test_bearing_count": sft_test_bearing_count,
             "test_verified_count": sft_test_bearing_ok_count,
             "test_verified_rate": sft_test_rate,
+            "total_test_verified_count": sft_total_test_verified_count,
+            "total_test_verified_share": sft_total_test_verified_share,
             "legacy_bang_violation_count": sft_legacy_bang_violations,
             "mechanical_getter_count": sft_mechanical_getter_count,
             "mechanical_getter_share": sft_mechanical_getter_share,
