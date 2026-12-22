@@ -1,10 +1,11 @@
-"""Stage 4 SFT dataset builder (`sft_permissive`) for MoonBit 1.0 RC1.
+"""Stage 4 SFT dataset builder (`sft_permissive`) for MoonBit 1.0.
 
-Implements three compiler- and test-verified Supervised Fine-Tuning pipelines gated by
-strict repository-cluster isolation (`cpt_cluster` only) and permissive license checks:
+Implements five compiler- and test-verified Supervised Fine-Tuning pipelines gated by
+strict repository-cluster isolation (`cpt_cluster` only, disjoint from `rl_exclusive_clusters`)
+and permissive license checks:
   1. `docstring_to_code` — Parameter-preserving `.mbt` source signatures + docstrings
-     (with optional sibling type context & target-pruned `.mbti` context) -> zero-warning
-     MoonBit 1.0 implementations (`moon check --deny-warn`).
+     (with optional same-package sibling type context & target-pruned `.mbti` context) ->
+     zero-warning MoonBit 1.0 implementations (`moon check --deny-warn`).
   2. `compiler_repair` — Real pre-1.0 migration failures (`assert_eq!`, `inspect!`,
      `fn foo[T](...)`) and controlled error mutations (`MbtCoreBridge.mutate_error` +
      LLM hallucination mutators such as missing `raise`, Rust primitive types `i32`, and
@@ -12,7 +13,14 @@ strict repository-cluster isolation (`cpt_cluster` only) and permissive license 
      zero-warning MoonBit 1.0 code.
   3. `verified_translation` — Pluggable `TranslationProvider` protocol + concrete
      `OpenAICompatibleTranslator` (`httpx.Client`), HoldoutDecontamIndex screening,
-     Gate 4 antipattern guard, and zero-privilege `SnippetSandboxPool` unit-test gating.
+     Gate 4 antipattern guard, and mandatory zero-privilege `SnippetSandboxPool` unit-test
+     gating (`test_verified=True`).
+  4. `code_to_test` — Real package implementations paired with isolated `*_test.mbt` /
+     `*_wbtest.mbt` snapshot tests under zero-warning compile and zero-privilege Wasm test
+     execution (`test_verified=True`).
+  5. `semantic_bugfix` — Two-sided oracle semantic bug-fix pairs strictly from `cpt_cluster`
+     via `MbtCoreBridge.mutate_logic_bug` (buggy code compiles & fails tests; reference
+     compiles zero-warning & passes tests, `test_verified=True`).
 """
 
 from __future__ import annotations
@@ -1244,7 +1252,7 @@ def analyze_source_fallback(filename: str, content: str) -> dict[str, Any]:
 
     top_decl_re = re.compile(
         r"^(?P<vis>pub(?:\([^)]*\))?\s+|priv\s+)?(?P<async>async\s+)?"
-        r"(?P<kw>fn|struct|enum|suberror|typealias|type|trait)\b(?P<rest>.*)$"
+        r"(?P<kw>fn|struct|enum|suberror|type|trait)\b(?P<rest>.*)$"
     )
 
     i = 0
@@ -1302,18 +1310,14 @@ def analyze_source_fallback(filename: str, content: str) -> dict[str, Any]:
             elif ch == "{" and dp == 0 and db == 0:
                 open_brace_char = scan_c
                 break
-            elif ch == "\n" and kw in ("type", "typealias") and dp == 0 and db == 0:
+            elif ch == "\n" and kw == "type" and dp == 0 and db == 0:
                 break
             scan_c += 1
 
         if open_brace_char == -1:
             end_char = line_start_char[i] + len(lines[i])
             sig = norm[line_start_char[i] : end_char].strip()
-            rest_str = m.group("rest")
-            if kw == "typealias" and " as " in rest_str:
-                name_m = re.search(r"\bas\s+([A-Za-z_][A-Za-z0-9_]*)", rest_str)
-            else:
-                name_m = re.search(r"\b([A-Za-z_][A-Za-z0-9_]*)", rest_str)
+            name_m = re.search(r"\b([A-Za-z_][A-Za-z0-9_]*)", m.group("rest"))
             sym_name = name_m.group(1) if name_m else kw
             symbols.append(
                 {
@@ -1657,8 +1661,34 @@ def _upgrade_context_types_to_pub_all(context_code: str) -> str:
 
 
 _CONTEXT_TYPE_KINDS: frozenset[str] = frozenset(
-    {"struct", "enum", "suberror", "type", "typealias", "trait"}
+    {"struct", "enum", "suberror", "type", "trait"}
 )
+
+
+def _preceding_attrs_have_cfg(src_bytes: bytes, decl_start_byte: int) -> bool:
+    """Return True if contiguous `#attribute` lines immediately preceding `decl_start_byte`
+    contain `#cfg(...)` (defends against AST spans that start after leading attributes).
+    """
+    if decl_start_byte <= 0:
+        return False
+    prefix = _normalize_lf(src_bytes[:decl_start_byte].decode("utf-8", errors="replace"))
+    lines = prefix.split("\n")
+    if lines:
+        lines.pop()
+    attr_lines: list[str] = []
+    for ln in reversed(lines):
+        s = ln.strip()
+        if not s or s.startswith("///|"):
+            break
+        if s.startswith("#"):
+            attr_lines.append(s)
+        elif s.startswith("///"):
+            continue
+        else:
+            break
+    if not attr_lines:
+        return False
+    return has_cfg_attribute("\n".join(reversed(attr_lines)))
 
 
 def _promote_context_type_decl(raw_sym_decl: str, *, is_pub: bool) -> str:
@@ -1674,7 +1704,7 @@ def _promote_context_type_decl(raw_sym_decl: str, *, is_pub: bool) -> str:
     if promoted != raw_sym_decl:
         return promoted
     return re.sub(
-        r"^(\s*)(?:priv\s+)?(typealias|type|trait)\b",
+        r"^(\s*)(?:priv\s+)?(type|trait)\b",
         r"\1pub \2",
         raw_sym_decl,
         count=1,
@@ -1700,7 +1730,7 @@ def _collect_sibling_context_declarations(
     target_sym: Mapping[str, Any],
     decl_code: str,
 ) -> str:
-    """Extract sibling `struct`/`enum`/`suberror`/`type`/`typealias`/`trait` declarations from
+    """Extract sibling `struct`/`enum`/`suberror`/`type`/`trait` declarations from
     the same `.mbt` file that are referenced by `decl_code`.
     """
     ident_tokens = set(re.findall(r"\b[A-Za-z_][A-Za-z0-9_]*\b", decl_code))
@@ -1714,6 +1744,8 @@ def _collect_sibling_context_declarations(
         ds = int(sym.get("decl_start_byte", -1))
         de = int(sym.get("decl_end_byte", -1))
         if ds < 0 or de <= ds or de > len(src_bytes):
+            continue
+        if _preceding_attrs_have_cfg(src_bytes, ds):
             continue
         raw_sym_decl = _normalize_lf(src_bytes[ds:de].decode("utf-8", errors="replace")).strip()
         sym_idents = set(re.findall(r"\b[A-Z][A-Za-z0-9_]*\b", raw_sym_decl))
@@ -1765,7 +1797,7 @@ def _collect_package_context_declarations(
     # Also treat capitalized declarations already present in base_ctx as satisfied
     for m_decl in re.finditer(
         r"(?m)^\s*(?:pub(?:\([^)]*\))?\s+)?(?:priv\s+)?(?:extern\s+)?"
-        r"(?:struct|enum|suberror|typealias|type|trait)\s+([A-Z][A-Za-z0-9_]*)\b",
+        r"(?:struct|enum|suberror|type|trait)\s+([A-Z][A-Za-z0-9_]*)\b",
         base_ctx,
     ):
         declared_names.add(m_decl.group(1))
@@ -1799,6 +1831,8 @@ def _collect_package_context_declarations(
             ds = int(sym.get("decl_start_byte", -1))
             de = int(sym.get("decl_end_byte", -1))
             if ds < 0 or de <= ds or de > len(f_bytes):
+                continue
+            if _preceding_attrs_have_cfg(f_bytes, ds):
                 continue
             raw_decl = _normalize_lf(f_bytes[ds:de].decode("utf-8", errors="replace")).strip()
             if not _is_clean_context_decl(raw_decl):
@@ -1954,12 +1988,16 @@ def build_docstring_to_code_pairs(
     max_sft_tokens: int = DEFAULT_MAX_SFT_TOKENS,
     max_mbti_tokens: int = DEFAULT_MAX_MBTI_TOKENS,
     always_prune_unreferenced_mbti: bool = False,
+    rl_exclusive_clusters: Iterable[str] | None = None,
     stats: dict[str, int] | None = None,
 ) -> list[SftRecord]:
     """Pipeline A (`docstring_to_code`): Build zero-warning compiler-verified SFT pairs
     preserving exact `.mbt` positional, labeled, optional, and `raise`/`noraise` signatures.
     """
-    provenance = validate_sft_routing_gate(routed_candidate)
+    provenance = validate_sft_routing_gate(
+        routed_candidate,
+        rl_exclusive_clusters=rl_exclusive_clusters,
+    )
     active_bridge = bridge if bridge is not None else getattr(pool, "bridge", None)
     active_moonc = moonc_version or detect_moonc_version()
     cand_files = _coerce_candidate_files(files, bridge=active_bridge)
@@ -2030,7 +2068,7 @@ def build_docstring_to_code_pairs(
             raw_decl = _normalize_lf(src_bytes[ds:de].decode("utf-8", errors="replace")).strip()
             if not raw_sig or not raw_decl:
                 continue
-            if has_cfg_attribute(raw_decl) or has_cfg_attribute(raw_sig):
+            if has_cfg_attribute(raw_decl) or has_cfg_attribute(raw_sig) or _preceding_attrs_have_cfg(src_bytes, ds):
                 continue
 
             is_pub = bool(sym.get("is_pub", False))
@@ -2982,7 +3020,7 @@ def build_compiler_repair_pairs(
                 if ds < 0 or de <= ds or de > len(src_bytes):
                     continue
                 raw_decl = _normalize_lf(src_bytes[ds:de].decode("utf-8", errors="replace")).strip()
-                if not raw_decl or has_cfg_attribute(raw_decl):
+                if not raw_decl or has_cfg_attribute(raw_decl) or _preceding_attrs_have_cfg(src_bytes, ds):
                     continue
                 target_decl = raw_decl if bool(sym.get("is_pub", False)) else _promote_private_fn_header(raw_decl)
                 fmt_fn = _format_with_pool_safe(pool, f"///|\n{target_decl}\n")
@@ -4178,6 +4216,7 @@ def build_sft_dataset(
             synthesize_spec_when_undocumented=synthesize_spec_when_undocumented,
             max_sft_tokens=max_sft_tokens,
             max_mbti_tokens=max_mbti_tokens,
+            rl_exclusive_clusters=rl_exclusive_clusters,
             stats=hygiene_stats,
         )
         rep_recs = build_compiler_repair_pairs(

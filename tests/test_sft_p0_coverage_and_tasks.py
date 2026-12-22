@@ -1,4 +1,4 @@
-"""Offline regression tests for Issue #99 P0 SFT cluster coverage, task diversity, and multi-turn prep."""
+"""Offline and live-toolchain regression tests for Issue #99 P0 SFT cluster coverage, task diversity, and multi-turn prep."""
 
 from __future__ import annotations
 
@@ -13,6 +13,7 @@ import pytest
 
 from mbcorpus.builders.sft_builder import (
     SFT_PERMISSIVE_ARROW_SCHEMA,
+    SftCandidateInput,
     SftRecord,
     build_code_to_test_pairs,
     build_compiler_repair_pairs,
@@ -25,6 +26,7 @@ from mbcorpus.builders.sft_builder import (
 )
 from mbcorpus.export.eval_harness import OpenAICompatibleEvalClient
 from mbcorpus.export.hf_exporter import render_dataset_card
+from mbcorpus.mbt_bridge import MbtCoreBridge, find_moon_binaries
 from mbcorpus.quality.audit_report import (
     QualityAuditConfig,
     _audit_sft_record_layer4,
@@ -45,9 +47,21 @@ from mbcorpus.toolchain.snippet_pool import (
     CompilerDiagnostic,
     ImplCheckResult,
     SnippetEvalResult,
+    SnippetSandboxPool,
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+def _has_live_moon_toolchain() -> bool:
+    try:
+        find_moon_binaries()
+        return True
+    except FileNotFoundError:
+        return False
+
+
+HAS_MOON = _has_live_moon_toolchain()
 
 
 def _load_script_module(script_name: str) -> Any:
@@ -382,7 +396,7 @@ def test_multifile_sibling_context_rescues_docstring_and_compiler_repair() -> No
     files = {
         "types.mbt": (
             "///|\n"
-            "typealias Int as RawId\n\n"
+            "type RawId = Int\n\n"
             "///|\n"
             "struct Pair {\n"
             "  left : RawId\n"
@@ -408,15 +422,20 @@ def test_multifile_sibling_context_rescues_docstring_and_compiler_repair() -> No
         ),
     }
     pool = _FakePool(require_context_substring="struct Pair")
-    doc_recs = build_docstring_to_code_pairs(routed, files, pool=pool)
+    doc_recs = build_docstring_to_code_pairs(
+        routed,
+        files,
+        pool=pool,
+        rl_exclusive_clusters={"other_rl_cluster"},
+    )
     assert len(doc_recs) == 1
     user_prompt = doc_recs[0].messages[1]["content"]
     assert "### Context Declarations" in user_prompt
     assert "pub(all) struct Pair" in user_prompt
-    assert "pub typealias" in user_prompt
+    assert "pub type RawId = Int" in user_prompt
 
     # Partial #cfg file must still rescue `clean_inc` via fn-level fallback without leaking #cfg,
-    # and `ops.mbt` must attach sibling `pub(all) struct Pair` when standalone check requires it.
+    # and `ops.mbt` must attach sibling `pub(all) struct Pair` + `pub type RawId = Int` when standalone check requires it.
     class _CtxAwarePool(_FakePool):
         def check_snippet(
             self,
@@ -453,9 +472,13 @@ def test_multifile_sibling_context_rescues_docstring_and_compiler_repair() -> No
         for m in rec.messages:
             assert "#cfg" not in m["content"]
     assert any("clean_inc" in r.messages[-1]["content"] for r in rep_recs)
-    assert any("pub(all) struct Pair" in r.messages[1]["content"] for r in rep_recs)
+    assert any(
+        "pub(all) struct Pair" in r.messages[1]["content"]
+        and "pub type RawId = Int" in r.messages[1]["content"]
+        for r in rep_recs
+    )
 
-    # Defense-in-depth: RL cluster overlap must raise ValueError
+    # Defense-in-depth: RL cluster overlap must raise ValueError across builders
     with pytest.raises(ValueError, match="rl_exclusive_clusters"):
         build_compiler_repair_pairs(
             routed,
@@ -463,6 +486,135 @@ def test_multifile_sibling_context_rescues_docstring_and_compiler_repair() -> No
             pool=rep_pool,
             rl_exclusive_clusters={routed.repo_cluster_id},
         )
+
+
+def test_docstring_to_code_blocks_rl_exclusive_clusters() -> None:
+    routed = _make_cpt_routing(cid="cand_doc_rl_overlap", cluster_id="cluster_overlap_01")
+    files = {
+        "lib.mbt": (
+            "///|\n"
+            "/// Double an integer.\n"
+            "pub fn dbl(x : Int) -> Int {\n"
+            "  x * 2\n"
+            "}\n"
+        ),
+    }
+    pool = _FakePool()
+
+    # Disjoint rl_exclusive_clusters passes cleanly
+    ok_recs = build_docstring_to_code_pairs(
+        routed,
+        files,
+        pool=pool,
+        rl_exclusive_clusters={"cluster_rl_disjoint"},
+    )
+    assert len(ok_recs) == 1
+
+    # Overlapping repo_cluster_id must be intercepted by validate_sft_routing_gate
+    with pytest.raises(ValueError, match="rl_exclusive_clusters"):
+        build_docstring_to_code_pairs(
+            routed,
+            files,
+            pool=pool,
+            rl_exclusive_clusters={routed.repo_cluster_id},
+        )
+
+    # build_sft_dataset must also propagate rl_exclusive_clusters into build_docstring_to_code_pairs
+    with pytest.raises(ValueError, match="rl_exclusive_clusters"):
+        build_sft_dataset(
+            [SftCandidateInput(routing=routed, files=files)],
+            pool=pool,
+            rl_exclusive_clusters={routed.repo_cluster_id},
+        )
+
+
+@pytest.mark.skipif(
+    not HAS_MOON,
+    reason="MoonBit `moon` / `moonrun` toolchain not installed on this runner",
+)
+def test_live_moon_multifile_sibling_context_and_verify_sft_records(tmp_path: Path) -> None:
+    """Real `MbtCoreBridge` + real `SnippetSandboxPool` regression proving valid MoonBit 1.0
+    cross-file `type RawId = Int` + `struct Pair` context resolution and `verify_sft_records`.
+    """
+    bridge = MbtCoreBridge(repo_root=REPO_ROOT)
+    bridge.ensure_built()
+    pool = SnippetSandboxPool(
+        pool_dir=tmp_path / "live_p0_sft_pool",
+        bridge=bridge,
+        pool_size=1,
+        test_timeout_sec=15.0,
+        memory_limit_mb=1024,
+        max_output_bytes=262_144,
+    )
+    routed = _make_cpt_routing(cid="cand_live_p0_ctx", cluster_id="cluster_live_p0_ctx")
+    files = {
+        "types.mbt": (
+            "///|\n"
+            "type RawId = Int\n\n"
+            "///|\n"
+            "struct Pair {\n"
+            "  left : RawId\n"
+            "  right : Int\n"
+            "}\n"
+        ),
+        "ops.mbt": (
+            "///|\n"
+            "/// Sum both elements of a `Pair`.\n"
+            "pub fn sum_pair(p : Pair) -> Int {\n"
+            "  p.left + p.right\n"
+            "}\n"
+        ),
+        "partial_cfg.mbt": (
+            '#cfg(target="js")\n'
+            "pub fn js_only(x : Int) -> Int {\n"
+            "  x\n"
+            "}\n\n"
+            "///|\n"
+            "pub fn clean_inc(n : Int) -> Int {\n"
+            "  n + 1\n"
+            "}\n"
+        ),
+    }
+
+    # 1. Real MbtCoreBridge + SnippetSandboxPool docstring_to_code with cross-file type alias + struct
+    doc_recs = build_docstring_to_code_pairs(
+        routed,
+        files,
+        pool=pool,
+        bridge=bridge,
+        rl_exclusive_clusters={"cluster_rl_other"},
+    )
+    assert len(doc_recs) == 1
+    doc_prompt = doc_recs[0].messages[1]["content"]
+    assert "### Context Declarations" in doc_prompt
+    assert "pub(all) struct Pair" in doc_prompt
+    assert "pub type RawId = Int" in doc_prompt
+    doc_verify = verify_sft_records(doc_recs, pool)
+    assert doc_verify["total_verified"] == 1
+
+    # 2. Real MbtCoreBridge + SnippetSandboxPool compiler_repair with cross-file context & partial-#cfg rescue
+    rep_recs = build_compiler_repair_pairs(
+        routed,
+        files,
+        pool=pool,
+        bridge=bridge,
+        max_mutations_per_file=2,
+        rl_exclusive_clusters={"cluster_rl_other"},
+    )
+    assert len(rep_recs) >= 1
+    for rec in rep_recs:
+        for m in rec.messages:
+            assert "#cfg" not in m["content"]
+            assert "js_only" not in m["content"]
+    assert any(
+        "sum_pair" in r.messages[-1]["content"]
+        and "pub(all) struct Pair" in r.messages[1]["content"]
+        and "pub type RawId = Int" in r.messages[1]["content"]
+        for r in rep_recs
+    )
+    assert any("clean_inc" in r.messages[-1]["content"] for r in rep_recs)
+    rep_verify = verify_sft_records(rep_recs, pool)
+    assert rep_verify["total_verified"] == len(rep_recs)
 
 
 def test_code_to_test_gating_decontam_schema_and_audit(tmp_path: Path) -> None:

@@ -2226,6 +2226,7 @@ def run_full_harvest(args: argparse.Namespace) -> dict[str, Any]:
                 synthesize_spec_when_undocumented=sft_synth_undoc,
                 max_sft_tokens=DEFAULT_MAX_SFT_TOKENS,
                 max_mbti_tokens=DEFAULT_MAX_MBTI_TOKENS,
+                rl_exclusive_clusters=rl_exclusive_clusters,
                 stats=mod_stats,
             )
             rep_recs = build_compiler_repair_pairs(

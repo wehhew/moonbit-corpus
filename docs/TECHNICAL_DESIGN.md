@@ -174,8 +174,8 @@ moonbit-corpus/
   - `token_count` (`int32`)：基于主力目标模型分词器统计的 Token 数。
 - **`sft_permissive`**：
   - `messages` (`list<struct<role: string, content: string>>`)：标准多轮对话格式（Prompt 中的函数签名统一来自 `.mbt` 源码，完整保留位置参数名与标签参数）；
-  - `task_type` (`string`)：`docstring_to_code` | `compiler_repair` | `verified_translation`；
-  - `compile_verified` (`bool`) / `test_verified` (`bool`)。
+  - `task_type` (`string`)：`docstring_to_code` | `compiler_repair` | `verified_translation` | `code_to_test` | `semantic_bugfix`；
+  - `compile_verified` (`bool`) / `test_verified` (`bool`)（其中 `verified_translation`、`code_to_test` 与 `semantic_bugfix` 同级强制 `test_verified=True`，须通过零权限 Wasm 沙箱测试验证）。
 - **`rl_verifiable`**（原生兼容 `verl` RLVR 格式）：
   - `data_source` (`string`)：`moonbit_corpus_rlvr`；
   - `prompt` (`list<struct<role: string, content: string>>`)：题目规格与源码级接口约束；
