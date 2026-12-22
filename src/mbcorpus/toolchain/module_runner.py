@@ -6,11 +6,17 @@ from dataclasses import dataclass, field
 import json
 from pathlib import Path
 import re
-from typing import Any, Sequence
+from typing import Any, Iterable, Sequence
 
 from mbcorpus._resources import get_config_path
 from mbcorpus.io_utils import iter_project_files, normalize_file_in_place, read_text_bom_safe
 from mbcorpus.mbt_bridge import MbtCoreBridge, find_moon_binaries
+from mbcorpus.toolchain.mooncakes_deps import (
+    audit_dep_dir_hooks_and_extern_c,
+    resolve_offline_mooncakes_deps,
+    sync_worker_mooncakes_mount,
+    unmount_worker_mooncakes,
+)
 from mbcorpus.toolchain.win_job import SubprocessResult, run_bounded_subprocess
 
 _MOON_TEST_SUMMARY_RE = re.compile(
@@ -56,11 +62,70 @@ class ModuleWorkspaceRunner:
         bridge: MbtCoreBridge | None = None,
         timeout_sec: float = 45.0,
         memory_limit_mb: int = 1024,
+        mooncakes_cache_dir: Path | None = None,
+        allowed_external_deps: frozenset[str] | Iterable[str] | None = None,
     ) -> None:
         self.bridge = bridge or MbtCoreBridge()
         self.moon_bin, _ = find_moon_binaries()
         self.timeout_sec = timeout_sec
         self.memory_limit_mb = memory_limit_mb
+        self.mooncakes_cache_dir: Path | None = (
+            Path(mooncakes_cache_dir).resolve() if mooncakes_cache_dir is not None else None
+        )
+        self.allowed_external_deps: frozenset[str] | None = (
+            frozenset(str(d).strip() for d in allowed_external_deps if str(d).strip())
+            if allowed_external_deps is not None
+            else None
+        )
+
+    def _mount_offline_deps(
+        self,
+        resolved_dir: Path,
+    ) -> tuple[bool, list[str], bool]:
+        """Mount audited read-only `.mooncakes/` deps into `resolved_dir` when configured.
+
+        Returns `(mounted_by_us, quarantine_reasons, has_workspace_mounts)`. Leaves any
+        pre-existing `moon.work` workspace untouched and never mutates `mooncakes_cache_dir`.
+        """
+        if (resolved_dir / "moon.work").is_file():
+            return False, [], True
+        if self.mooncakes_cache_dir is None:
+            return False, [], False
+
+        mod_file: Path | None = None
+        for cand in ("moon.mod", "moon.mod.json"):
+            p = resolved_dir / cand
+            if p.is_file():
+                mod_file = p
+                break
+        if mod_file is None:
+            return False, [], False
+
+        mod_text = read_text_bom_safe(mod_file)
+        plan = resolve_offline_mooncakes_deps(
+            mod_text,
+            cache_dir=self.mooncakes_cache_dir,
+            allowed_deps=self.allowed_external_deps,
+        )
+        if plan.has_security_violation:
+            return False, [plan.error or "disallowed_external_dep"], False
+        if not plan.ok or not plan.mounts:
+            return False, [], False
+
+        dep_reasons: list[str] = []
+        for mount in plan.mounts:
+            has_hooks, _any_ext_c, _sub_ext_c, hook_reason = audit_dep_dir_hooks_and_extern_c(
+                mount.source_dir,
+                mount.module_name,
+                bridge=self.bridge,
+            )
+            if has_hooks:
+                dep_reasons.append(f".mooncakes/{mount.module_name}: {hook_reason}")
+        if dep_reasons:
+            return False, dep_reasons, False
+
+        sync_worker_mooncakes_mount(resolved_dir, plan)
+        return True, [], True
 
     def inspect_security_and_metadata(
         self,
@@ -220,72 +285,84 @@ class ModuleWorkspaceRunner:
                 module_report=mod_report,
             )
 
-        has_workspace_mounts = (resolved_dir / "moon.work").is_file()
-        pkg_selectors = (
-            self._discover_local_package_selectors(resolved_dir)
-            if has_workspace_mounts
-            else []
-        )
-        targets = self._select_targets(mod_report)
-        last_res: SubprocessResult | None = None
-        last_target = targets[0]
-        last_diags: list[dict[str, Any]] = []
-
-        for target in targets[:2]:
-            last_target = target
-            cmd = [
-                str(self.moon_bin),
-                "-C",
-                str(resolved_dir),
-                "check",
-                "--output-json",
-                "--target",
-                target,
-            ]
-            if frozen:
-                cmd.append("--frozen")
-            if deny_warn and not has_workspace_mounts:
-                cmd.append("--deny-warn")
-            if pkg_selectors:
-                cmd.extend(pkg_selectors)
-
-            res = run_bounded_subprocess(
-                cmd,
-                timeout_sec=self.timeout_sec,
-                memory_limit_mb=self.memory_limit_mb,
-                scrub_sensitive_env=True,
+        mounted, dep_reasons, has_workspace_mounts = self._mount_offline_deps(resolved_dir)
+        if dep_reasons:
+            return ModuleCheckResult(
+                module_dir=resolved_dir,
+                quarantined=True,
+                quarantine_reasons=dep_reasons,
+                module_report=mod_report,
             )
-            last_res = res
-            diags = self._parse_json_diagnostics(res.stdout + "\n" + res.stderr)
-            last_diags = diags
-            if res.returncode == 0 and not res.timed_out:
-                if deny_warn and has_workspace_mounts:
-                    if self._has_root_module_warning_or_error(diags, resolved_dir):
-                        continue
-                return ModuleCheckResult(
-                    module_dir=resolved_dir,
-                    quarantined=False,
-                    passed=True,
-                    target_used=target,
-                    returncode=0,
-                    timed_out=False,
-                    diagnostics=diags,
-                    raw_stderr=res.stderr,
-                    module_report=mod_report,
-                )
 
-        assert last_res is not None
-        return ModuleCheckResult(
-            module_dir=resolved_dir,
-            quarantined=False,
-            passed=False,
-            target_used=last_target,
-            returncode=last_res.returncode,
-            timed_out=last_res.timed_out,
-            diagnostics=last_diags,
-            raw_stderr=last_res.stderr,
-            module_report=mod_report,
-        )
+        try:
+            pkg_selectors = (
+                self._discover_local_package_selectors(resolved_dir)
+                if has_workspace_mounts
+                else []
+            )
+            targets = self._select_targets(mod_report)
+            last_res: SubprocessResult | None = None
+            last_target = targets[0]
+            last_diags: list[dict[str, Any]] = []
+
+            for target in targets[:2]:
+                last_target = target
+                cmd = [
+                    str(self.moon_bin),
+                    "-C",
+                    str(resolved_dir),
+                    "check",
+                    "--output-json",
+                    "--target",
+                    target,
+                ]
+                if frozen:
+                    cmd.append("--frozen")
+                if deny_warn and not has_workspace_mounts:
+                    cmd.append("--deny-warn")
+                if pkg_selectors:
+                    cmd.extend(pkg_selectors)
+
+                res = run_bounded_subprocess(
+                    cmd,
+                    timeout_sec=self.timeout_sec,
+                    memory_limit_mb=self.memory_limit_mb,
+                    scrub_sensitive_env=True,
+                )
+                last_res = res
+                diags = self._parse_json_diagnostics(res.stdout + "\n" + res.stderr)
+                last_diags = diags
+                if res.returncode == 0 and not res.timed_out:
+                    if deny_warn and has_workspace_mounts:
+                        if self._has_root_module_warning_or_error(diags, resolved_dir):
+                            continue
+                    return ModuleCheckResult(
+                        module_dir=resolved_dir,
+                        quarantined=False,
+                        passed=True,
+                        target_used=target,
+                        returncode=0,
+                        timed_out=False,
+                        diagnostics=diags,
+                        raw_stderr=res.stderr,
+                        module_report=mod_report,
+                    )
+
+            assert last_res is not None
+            return ModuleCheckResult(
+                module_dir=resolved_dir,
+                quarantined=False,
+                passed=False,
+                target_used=last_target,
+                returncode=last_res.returncode,
+                timed_out=last_res.timed_out,
+                diagnostics=last_diags,
+                raw_stderr=last_res.stderr,
+                module_report=mod_report,
+            )
+        finally:
+            if mounted:
+                unmount_worker_mooncakes(resolved_dir)
 
     @staticmethod
     def _select_wasm_test_targets(
@@ -330,94 +407,114 @@ class ModuleWorkspaceRunner:
                 module_report=mod_report,
             )
 
-        policy_path = (wasm_policy_path or get_config_path("empty_wasm_policy.json")).resolve()
-        wasm_targets = self._select_wasm_test_targets(mod_report, explicit_targets=targets)
-        last_res: SubprocessResult | None = None
-        last_target = wasm_targets[0]
-        last_combined = ""
-        last_total = 0
-        last_passed = 0
-        last_failed = 0
-
-        for target in wasm_targets:
-            last_target = target
-            cmd = [
-                str(self.moon_bin),
-                "-C",
-                str(resolved_dir),
-                "test",
-                "--no-render",
-                "--test-failure-json",
-                "--target",
-                target,
-                "--wasm-policy",
-                str(policy_path),
-            ]
-            if frozen:
-                cmd.append("--frozen")
-
-            res = run_bounded_subprocess(
-                cmd,
-                timeout_sec=self.timeout_sec,
-                memory_limit_mb=self.memory_limit_mb,
-                scrub_sensitive_env=True,
+        mounted, dep_reasons, has_workspace_mounts = self._mount_offline_deps(resolved_dir)
+        if dep_reasons:
+            return ModuleTestResult(
+                module_dir=resolved_dir,
+                quarantined=True,
+                quarantine_reasons=dep_reasons,
+                module_report=mod_report,
             )
-            last_res = res
-            combined = f"{res.stdout}\n{res.stderr}"
-            last_combined = combined
-            total_tests = 0
-            passed_tests = 0
-            failed_tests = 0
-            for m in _MOON_TEST_SUMMARY_RE.finditer(combined):
-                total_tests += int(m.group(1))
-                passed_tests += int(m.group(2))
-                failed_tests += int(m.group(3))
-            last_total = total_tests
-            last_passed = passed_tests
-            last_failed = failed_tests
 
-            failure_objs = [
-                obj
-                for obj in self._parse_json_diagnostics(combined)
-                if "message" in obj and ("package" in obj or "test_name" in obj)
-            ]
-            if (
-                res.returncode == 0
-                and not res.timed_out
-                and not res.output_truncated
-                and total_tests >= 1
-                and failed_tests == 0
-                and passed_tests == total_tests
-                and len(failure_objs) == 0
-            ):
-                return ModuleTestResult(
-                    module_dir=resolved_dir,
-                    quarantined=False,
-                    passed=True,
-                    target_used=target,
-                    returncode=0,
-                    timed_out=False,
-                    total_tests=total_tests,
-                    passed_tests=passed_tests,
-                    failed_tests=0,
-                    raw_output=combined,
-                    module_report=mod_report,
+        try:
+            pkg_selectors = (
+                self._discover_local_package_selectors(resolved_dir)
+                if has_workspace_mounts
+                else []
+            )
+            policy_path = (wasm_policy_path or get_config_path("empty_wasm_policy.json")).resolve()
+            wasm_targets = self._select_wasm_test_targets(mod_report, explicit_targets=targets)
+            last_res: SubprocessResult | None = None
+            last_target = wasm_targets[0]
+            last_combined = ""
+            last_total = 0
+            last_passed = 0
+            last_failed = 0
+
+            for target in wasm_targets:
+                last_target = target
+                cmd = [
+                    str(self.moon_bin),
+                    "-C",
+                    str(resolved_dir),
+                    "test",
+                    "--no-render",
+                    "--test-failure-json",
+                    "--target",
+                    target,
+                    "--wasm-policy",
+                    str(policy_path),
+                ]
+                if frozen:
+                    cmd.append("--frozen")
+                if pkg_selectors:
+                    cmd.extend(pkg_selectors)
+
+                res = run_bounded_subprocess(
+                    cmd,
+                    timeout_sec=self.timeout_sec,
+                    memory_limit_mb=self.memory_limit_mb,
+                    scrub_sensitive_env=True,
                 )
+                last_res = res
+                combined = f"{res.stdout}\n{res.stderr}"
+                last_combined = combined
+                total_tests = 0
+                passed_tests = 0
+                failed_tests = 0
+                for m in _MOON_TEST_SUMMARY_RE.finditer(combined):
+                    total_tests += int(m.group(1))
+                    passed_tests += int(m.group(2))
+                    failed_tests += int(m.group(3))
+                last_total = total_tests
+                last_passed = passed_tests
+                last_failed = failed_tests
 
-        assert last_res is not None
-        return ModuleTestResult(
-            module_dir=resolved_dir,
-            quarantined=False,
-            passed=False,
-            target_used=last_target,
-            returncode=last_res.returncode,
-            timed_out=last_res.timed_out,
-            total_tests=last_total,
-            passed_tests=last_passed,
-            failed_tests=last_failed,
-            raw_output=last_combined,
-            module_report=mod_report,
-        )
+                failure_objs = [
+                    obj
+                    for obj in self._parse_json_diagnostics(combined)
+                    if "message" in obj and ("package" in obj or "test_name" in obj)
+                ]
+                if (
+                    res.returncode == 0
+                    and not res.timed_out
+                    and not res.output_truncated
+                    and total_tests >= 1
+                    and failed_tests == 0
+                    and passed_tests == total_tests
+                    and len(failure_objs) == 0
+                ):
+                    return ModuleTestResult(
+                        module_dir=resolved_dir,
+                        quarantined=False,
+                        passed=True,
+                        target_used=target,
+                        returncode=0,
+                        timed_out=False,
+                        total_tests=total_tests,
+                        passed_tests=passed_tests,
+                        failed_tests=0,
+                        raw_output=combined,
+                        module_report=mod_report,
+                    )
+
+            assert last_res is not None
+            return ModuleTestResult(
+                module_dir=resolved_dir,
+                quarantined=False,
+                passed=False,
+                target_used=last_target,
+                returncode=last_res.returncode,
+                timed_out=last_res.timed_out,
+                total_tests=last_total,
+                passed_tests=last_passed,
+                failed_tests=last_failed,
+                raw_output=last_combined,
+                module_report=mod_report,
+            )
+        finally:
+            if mounted:
+                unmount_worker_mooncakes(resolved_dir)
 
     def generate_package_symbols(self, pkg_dir: Path) -> list[dict[str, Any]]:
         """Invoke native `moon ide gen-symbols` inside a checked package directory."""

@@ -1,10 +1,11 @@
-"""Stage 4 SFT dataset builder (`sft_permissive`) for MoonBit 1.0 RC1.
+"""Stage 4 SFT dataset builder (`sft_permissive`) for MoonBit 1.0.
 
-Implements three compiler- and test-verified Supervised Fine-Tuning pipelines gated by
-strict repository-cluster isolation (`cpt_cluster` only) and permissive license checks:
+Implements five compiler- and test-verified Supervised Fine-Tuning pipelines gated by
+strict repository-cluster isolation (`cpt_cluster` only, disjoint from `rl_exclusive_clusters`)
+and permissive license checks:
   1. `docstring_to_code` — Parameter-preserving `.mbt` source signatures + docstrings
-     (with optional sibling type context & target-pruned `.mbti` context) -> zero-warning
-     MoonBit 1.0 implementations (`moon check --deny-warn`).
+     (with optional same-package sibling type context & target-pruned `.mbti` context) ->
+     zero-warning MoonBit 1.0 implementations (`moon check --deny-warn`).
   2. `compiler_repair` — Real pre-1.0 migration failures (`assert_eq!`, `inspect!`,
      `fn foo[T](...)`) and controlled error mutations (`MbtCoreBridge.mutate_error` +
      LLM hallucination mutators such as missing `raise`, Rust primitive types `i32`, and
@@ -12,7 +13,14 @@ strict repository-cluster isolation (`cpt_cluster` only) and permissive license 
      zero-warning MoonBit 1.0 code.
   3. `verified_translation` — Pluggable `TranslationProvider` protocol + concrete
      `OpenAICompatibleTranslator` (`httpx.Client`), HoldoutDecontamIndex screening,
-     Gate 4 antipattern guard, and zero-privilege `SnippetSandboxPool` unit-test gating.
+     Gate 4 antipattern guard, and mandatory zero-privilege `SnippetSandboxPool` unit-test
+     gating (`test_verified=True`).
+  4. `code_to_test` — Real package implementations paired with isolated `*_test.mbt` /
+     `*_wbtest.mbt` snapshot tests under zero-warning compile and zero-privilege Wasm test
+     execution (`test_verified=True`).
+  5. `semantic_bugfix` — Two-sided oracle semantic bug-fix pairs strictly from `cpt_cluster`
+     via `MbtCoreBridge.mutate_logic_bug` (buggy code compiles & fails tests; reference
+     compiles zero-warning & passes tests, `test_verified=True`).
 """
 
 from __future__ import annotations
@@ -45,6 +53,7 @@ from mbcorpus.io_utils import (
 )
 from mbcorpus.mbt_bridge import MbtCoreBridge, find_moon_binaries
 from mbcorpus.quality.decontaminate import CandidateFileInput, HoldoutDecontamIndex
+from mbcorpus.quality.heuristics import _extract_snapshot_literals_in_test_body
 from mbcorpus.quality.split_router import RoutedCandidateRecord
 from mbcorpus.toolchain.module_runner import ModuleWorkspaceRunner
 from mbcorpus.toolchain.snippet_pool import (
@@ -56,12 +65,32 @@ from mbcorpus.toolchain.snippet_pool import (
 )
 from mbcorpus.toolchain.win_job import run_bounded_subprocess
 
-SftTaskType = Literal["docstring_to_code", "compiler_repair", "verified_translation"]
+VALID_SFT_TASK_TYPES: tuple[str, ...] = (
+    "docstring_to_code",
+    "compiler_repair",
+    "verified_translation",
+    "code_to_test",
+    "semantic_bugfix",
+)
+TEST_VERIFIED_REQUIRED_SFT_TASK_TYPES: tuple[str, ...] = (
+    "verified_translation",
+    "code_to_test",
+    "semantic_bugfix",
+)
+SftTaskType = Literal[
+    "docstring_to_code",
+    "compiler_repair",
+    "verified_translation",
+    "code_to_test",
+    "semantic_bugfix",
+]
 
 DEFAULT_SOURCES_CONFIG: Path = get_config_path("sources.yaml")
 DEFAULT_MOONC_VERSION: str = "v1.0.0-rc1+3c0520448"
 DEFAULT_MAX_SFT_TOKENS: int = 4096
 DEFAULT_MAX_MBTI_TOKENS: int = 512
+DEFAULT_MAX_CONTEXT_TOKENS: int = 768
+DEFAULT_MAX_SNAPSHOT_BYTES: int = 1024
 DEFAULT_MECHANICAL_GETTER_MAX_LINES: int = 4
 DEFAULT_MECHANICAL_GETTER_MAX_RATIO: float = 0.15
 
@@ -81,6 +110,18 @@ SYSTEM_PROMPT_VERIFIED_TRANSLATION: str = (
     "You are an expert polyglot and MoonBit 1.0 engineer. Translate the given source "
     "program into idiomatic, self-contained MoonBit 1.0 code that compiles with zero "
     "warnings and passes comprehensive unit tests."
+)
+
+SYSTEM_PROMPT_CODE_TO_TEST: str = (
+    "You are an expert MoonBit 1.0 testing engineer. Write concise, idiomatic MoonBit 1.0 "
+    "`test \"...\" { ... }` unit tests (using `assert_eq` / `inspect` without legacy `!`) "
+    "that compile with zero warnings and pass against the given implementation."
+)
+
+SYSTEM_PROMPT_SEMANTIC_BUGFIX: str = (
+    "You are an expert MoonBit 1.0 debugging engineer. Identify and fix the semantic logic "
+    "bug in code that compiles cleanly but fails unit tests, returning zero-warning MoonBit 1.0 "
+    "code that preserves the intended contract and passes all tests."
 )
 
 SFT_PERMISSIVE_ARROW_SCHEMA: pa.Schema = pa.schema(
@@ -220,12 +261,12 @@ class SftRecord:
     def __post_init__(self) -> None:
         if self.assigned_stage != "sft":
             raise ValueError(f"SftRecord.assigned_stage must be 'sft', got {self.assigned_stage!r}")
-        if self.task_type not in ("docstring_to_code", "compiler_repair", "verified_translation"):
+        if self.task_type not in VALID_SFT_TASK_TYPES:
             raise ValueError(f"Invalid SftRecord.task_type: {self.task_type!r}")
         if not self.compile_verified:
             raise ValueError(f"SftRecord {self.id!r} must have compile_verified=True")
-        if self.task_type == "verified_translation" and not self.test_verified:
-            raise ValueError(f"verified_translation SftRecord {self.id!r} must have test_verified=True")
+        if self.task_type in TEST_VERIFIED_REQUIRED_SFT_TASK_TYPES and not self.test_verified:
+            raise ValueError(f"{self.task_type} SftRecord {self.id!r} must have test_verified=True")
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -336,6 +377,8 @@ def detect_moonc_version(sources_yaml: Path | None = None) -> str:
 
 def validate_sft_routing_gate(
     routed: RoutedCandidateRecord | Mapping[str, Any],
+    *,
+    rl_exclusive_clusters: Iterable[str] | None = None,
 ) -> dict[str, Any]:
     """Enforce hard Stage 4 split-isolation and permissive-license boundaries.
 
@@ -425,6 +468,13 @@ def validate_sft_routing_gate(
 
     if not repo_cluster_id:
         raise ValueError(f"SFT candidate {cand_id!r} is missing non-empty repo_cluster_id")
+    if rl_exclusive_clusters is not None:
+        rl_set = {str(c).strip() for c in rl_exclusive_clusters if str(c).strip()}
+        if repo_cluster_id in rl_set:
+            raise ValueError(
+                f"SFT split-isolation violation for candidate {cand_id!r}: "
+                f"repo_cluster_id={repo_cluster_id!r} intersects rl_exclusive_clusters"
+            )
 
     source_repo = str(
         row.get("module_or_repo") or row.get("normalized_repo_url") or row.get("source_repo") or cand_id
@@ -1610,14 +1660,78 @@ def _upgrade_context_types_to_pub_all(context_code: str) -> str:
     )
 
 
+_CONTEXT_TYPE_KINDS: frozenset[str] = frozenset(
+    {"struct", "enum", "suberror", "type", "trait"}
+)
+
+
+def _preceding_attrs_have_cfg(src_bytes: bytes, decl_start_byte: int) -> bool:
+    """Return True if contiguous `#attribute` lines immediately preceding `decl_start_byte`
+    contain `#cfg(...)` (defends against AST spans that start after leading attributes).
+    """
+    if decl_start_byte <= 0:
+        return False
+    prefix = _normalize_lf(src_bytes[:decl_start_byte].decode("utf-8", errors="replace"))
+    lines = prefix.split("\n")
+    if lines:
+        lines.pop()
+    attr_lines: list[str] = []
+    for ln in reversed(lines):
+        s = ln.strip()
+        if not s or s.startswith("///|"):
+            break
+        if s.startswith("#"):
+            attr_lines.append(s)
+        elif s.startswith("///"):
+            continue
+        else:
+            break
+    if not attr_lines:
+        return False
+    return has_cfg_attribute("\n".join(reversed(attr_lines)))
+
+
+def _promote_context_type_decl(raw_sym_decl: str, *, is_pub: bool) -> str:
+    """Ensure sibling context type declarations are visible inside standalone `context.mbt`."""
+    if is_pub:
+        return raw_sym_decl
+    promoted = re.sub(
+        r"^(\s*)(?:priv\s+)?(struct|enum|suberror)\b",
+        r"\1pub(all) \2",
+        raw_sym_decl,
+        count=1,
+    )
+    if promoted != raw_sym_decl:
+        return promoted
+    return re.sub(
+        r"^(\s*)(?:priv\s+)?(type|trait)\b",
+        r"\1pub \2",
+        raw_sym_decl,
+        count=1,
+    )
+
+
+def _is_clean_context_decl(decl_text: str) -> bool:
+    if not decl_text.strip():
+        return False
+    if has_cfg_attribute(decl_text) or has_double_option_antipattern(decl_text) or has_legacy_bang_call(decl_text):
+        return False
+    scrubbed = _strip_comments_and_strings_keep_layout(decl_text)
+    if _INTERNAL_PACKAGE_TYPE_RE.search(scrubbed):
+        return False
+    if _ABORT_OR_TODO_STUB_RE.search(scrubbed):
+        return False
+    return True
+
+
 def _collect_sibling_context_declarations(
     src_bytes: bytes,
     symbols: Sequence[Mapping[str, Any]],
     target_sym: Mapping[str, Any],
     decl_code: str,
 ) -> str:
-    """Extract sibling `struct`/`enum`/`suberror`/`type`/`trait` declarations from the same
-    `.mbt` file that are referenced by `decl_code`.
+    """Extract sibling `struct`/`enum`/`suberror`/`type`/`trait` declarations from
+    the same `.mbt` file that are referenced by `decl_code`.
     """
     ident_tokens = set(re.findall(r"\b[A-Za-z_][A-Za-z0-9_]*\b", decl_code))
     chunks: list[str] = []
@@ -1625,25 +1739,222 @@ def _collect_sibling_context_declarations(
         if sym is target_sym:
             continue
         kind = str(sym.get("kind") or "")
-        if kind not in ("struct", "enum", "suberror", "type", "trait"):
+        if kind not in _CONTEXT_TYPE_KINDS:
             continue
         ds = int(sym.get("decl_start_byte", -1))
         de = int(sym.get("decl_end_byte", -1))
         if ds < 0 or de <= ds or de > len(src_bytes):
             continue
-        raw_sym_decl = src_bytes[ds:de].decode("utf-8", errors="replace").strip()
+        if _preceding_attrs_have_cfg(src_bytes, ds):
+            continue
+        raw_sym_decl = _normalize_lf(src_bytes[ds:de].decode("utf-8", errors="replace")).strip()
         sym_idents = set(re.findall(r"\b[A-Z][A-Za-z0-9_]*\b", raw_sym_decl))
         sym_name = str(sym.get("name") or "")
         if sym_name in ident_tokens or bool(sym_idents & ident_tokens):
-            if not sym.get("is_pub", False):
-                raw_sym_decl = re.sub(
-                    r"^(\s*)(?:priv\s+)?(struct|enum|suberror|type|trait)\b",
-                    r"\1pub(all) \2",
-                    raw_sym_decl,
-                    count=1,
-                )
+            raw_sym_decl = _promote_context_type_decl(raw_sym_decl, is_pub=bool(sym.get("is_pub", False)))
             chunks.append(f"///|\n{raw_sym_decl}")
     return ("\n\n".join(chunks) + "\n") if chunks else ""
+
+
+def _collect_package_context_declarations(
+    pkg_file_entries: Sequence[tuple[str, bytes, Sequence[Mapping[str, Any]]]] | None,
+    current_rel_path: str,
+    src_bytes: bytes,
+    symbols: Sequence[Mapping[str, Any]],
+    target_sym: Mapping[str, Any] | None,
+    decl_code: str,
+    *,
+    max_context_tokens: int = DEFAULT_MAX_CONTEXT_TOKENS,
+) -> str:
+    """Resolve same-file AND same-package sibling type declarations (1-hop transitive closure)
+    so functions/files from multi-file packages compile cleanly in standalone `check_impl_only`.
+    """
+    base_ctx = (
+        _collect_sibling_context_declarations(src_bytes, symbols, target_sym, decl_code)
+        if target_sym is not None
+        else ""
+    )
+    if not pkg_file_entries:
+        return base_ctx
+
+    chunks: list[str] = [base_ctx.strip()] if base_ctx.strip() else []
+    declared_names: set[str] = set()
+    if target_sym is None:
+        for sym in symbols:
+            if str(sym.get("kind") or "") in _CONTEXT_TYPE_KINDS:
+                sname = str(sym.get("name") or "").strip()
+                if sname:
+                    declared_names.add(sname)
+    else:
+        for sym in symbols:
+            if sym is target_sym:
+                continue
+            if str(sym.get("kind") or "") in _CONTEXT_TYPE_KINDS:
+                sname = str(sym.get("name") or "").strip()
+                if sname and sname in decl_code:
+                    declared_names.add(sname)
+
+    # Also treat capitalized declarations already present in base_ctx as satisfied
+    for m_decl in re.finditer(
+        r"(?m)^\s*(?:pub(?:\([^)]*\))?\s+)?(?:priv\s+)?(?:extern\s+)?"
+        r"(?:struct|enum|suberror|type|trait)\s+([A-Z][A-Za-z0-9_]*)\b",
+        base_ctx,
+    ):
+        declared_names.add(m_decl.group(1))
+
+    scrubbed_seed = _strip_comments_and_strings_keep_layout(f"{decl_code}\n{base_ctx}")
+    needed_types = (
+        set(re.findall(r"\b[A-Z][A-Za-z0-9_]*\b", scrubbed_seed))
+        - _BUILTIN_MBTI_TYPES
+        - declared_names
+    )
+    if not needed_types:
+        return base_ctx
+
+    pkg_dir = current_rel_path.rsplit("/", 1)[0] if "/" in current_rel_path else ""
+    candidates: list[tuple[str, str, set[str]]] = []
+    for rel_p, f_bytes, f_syms in pkg_file_entries:
+        if rel_p == current_rel_path:
+            continue
+        other_dir = rel_p.rsplit("/", 1)[0] if "/" in rel_p else ""
+        if other_dir != pkg_dir:
+            continue
+        for sym in f_syms:
+            kind = str(sym.get("kind") or "")
+            if kind not in _CONTEXT_TYPE_KINDS:
+                continue
+            if sym.get("is_deprecated", False):
+                continue
+            sname = str(sym.get("name") or "").strip()
+            if not sname or sname in declared_names:
+                continue
+            ds = int(sym.get("decl_start_byte", -1))
+            de = int(sym.get("decl_end_byte", -1))
+            if ds < 0 or de <= ds or de > len(f_bytes):
+                continue
+            if _preceding_attrs_have_cfg(f_bytes, ds):
+                continue
+            raw_decl = _normalize_lf(f_bytes[ds:de].decode("utf-8", errors="replace")).strip()
+            if not _is_clean_context_decl(raw_decl):
+                continue
+            promoted = _promote_context_type_decl(raw_decl, is_pub=bool(sym.get("is_pub", False)))
+            ref_types = (
+                set(re.findall(r"\b[A-Z][A-Za-z0-9_]*\b", _strip_comments_and_strings_keep_layout(promoted)))
+                - _BUILTIN_MBTI_TYPES
+                - {sname}
+            )
+            candidates.append((sname, f"///|\n{promoted}", ref_types))
+
+    added_names: set[str] = set()
+    frontier = set(needed_types)
+    for _hop in range(2):
+        next_frontier: set[str] = set()
+        for sname, chunk_txt, ref_types in candidates:
+            if sname in added_names or sname not in frontier:
+                continue
+            trial = "\n\n".join([*chunks, chunk_txt]) + "\n"
+            if estimate_code_tokens(trial) > max_context_tokens:
+                continue
+            chunks.append(chunk_txt)
+            added_names.add(sname)
+            declared_names.add(sname)
+            next_frontier.update(ref_types - declared_names)
+        frontier = next_frontier
+        if not frontier:
+            break
+
+    return ("\n\n".join(chunks) + "\n") if chunks else ""
+
+
+def _collect_package_test_context(
+    pkg_file_entries: Sequence[tuple[str, bytes, Sequence[Mapping[str, Any]]]],
+    pkg_dir: str,
+    test_code: str,
+    *,
+    max_context_tokens: int = DEFAULT_MAX_CONTEXT_TOKENS,
+) -> tuple[str, list[str]]:
+    """Collect minimal standalone implementation + type context referenced by `test_code`."""
+    scrubbed_test = _strip_comments_and_strings_keep_layout(test_code)
+    test_idents = set(re.findall(r"\b[a-z_][A-Za-z0-9_]*\b", scrubbed_test))
+    if not test_idents:
+        return "", []
+
+    matched_fns: list[tuple[str, str, str, bytes, Sequence[Mapping[str, Any]], Mapping[str, Any]]] = []
+    seen_fn_keys: set[tuple[str, str]] = set()
+    for rel_p, f_bytes, f_syms in pkg_file_entries:
+        other_dir = rel_p.rsplit("/", 1)[0] if "/" in rel_p else ""
+        if other_dir != pkg_dir:
+            continue
+        for sym in f_syms:
+            kind = str(sym.get("kind") or "")
+            if kind not in ("fn", "method"):
+                continue
+            if sym.get("is_deprecated", False):
+                continue
+            sym_name = str(sym.get("name") or "").strip()
+            if sym_name in ("", "init", "main"):
+                continue
+            short = re.sub(r"^\s*\[[^\]]*\]\s*", "", sym_name)
+            if "::" in short:
+                short = short.split("::", 1)[1]
+            short = re.sub(r"\[[^\]]*\]", "", short).strip()
+            if not short or short not in test_idents:
+                continue
+            ds = int(sym.get("decl_start_byte", -1))
+            de = int(sym.get("decl_end_byte", -1))
+            if ds < 0 or de <= ds or de > len(f_bytes):
+                continue
+            raw_decl = _normalize_lf(f_bytes[ds:de].decode("utf-8", errors="replace")).strip()
+            if not _is_clean_context_decl(raw_decl):
+                continue
+            if not bool(sym.get("is_pub", False)):
+                raw_decl = _promote_private_fn_header(raw_decl)
+            key = (rel_p, sym_name)
+            if key not in seen_fn_keys:
+                seen_fn_keys.add(key)
+                matched_fns.append((rel_p, sym_name, raw_decl, f_bytes, f_syms, sym))
+
+    if not matched_fns:
+        return "", []
+
+    fn_chunks: list[str] = []
+    fn_names: list[str] = []
+    type_chunks: list[str] = []
+    seen_type_chunks: set[str] = set()
+    for rel_p, sym_name, raw_decl, f_bytes, f_syms, sym in matched_fns:
+        t_ctx = _collect_package_context_declarations(
+            pkg_file_entries,
+            rel_p,
+            f_bytes,
+            f_syms,
+            sym,
+            raw_decl,
+            max_context_tokens=max_context_tokens,
+        )
+        new_fn_chunk = f"///|\n{raw_decl}"
+        extra_types: list[str] = []
+        if t_ctx.strip():
+            for blk in t_ctx.strip().split("\n\n///|\n"):
+                clean_blk = blk.strip()
+                if clean_blk.startswith("///|"):
+                    norm_blk = clean_blk
+                else:
+                    norm_blk = f"///|\n{clean_blk}"
+                if norm_blk not in seen_type_chunks:
+                    extra_types.append(norm_blk)
+        trial = "\n\n".join([*type_chunks, *extra_types, *fn_chunks, new_fn_chunk]) + "\n"
+        if estimate_code_tokens(trial) > max_context_tokens:
+            if not fn_chunks:
+                return "", []
+            break
+        for tb in extra_types:
+            seen_type_chunks.add(tb)
+            type_chunks.append(tb)
+        fn_chunks.append(new_fn_chunk)
+        fn_names.append(sym_name)
+
+    combined = "\n\n".join([*type_chunks, *fn_chunks]).strip()
+    return (combined + "\n") if combined else "", fn_names
 
 
 def _synthesize_structured_spec(
@@ -1677,12 +1988,16 @@ def build_docstring_to_code_pairs(
     max_sft_tokens: int = DEFAULT_MAX_SFT_TOKENS,
     max_mbti_tokens: int = DEFAULT_MAX_MBTI_TOKENS,
     always_prune_unreferenced_mbti: bool = False,
+    rl_exclusive_clusters: Iterable[str] | None = None,
     stats: dict[str, int] | None = None,
 ) -> list[SftRecord]:
     """Pipeline A (`docstring_to_code`): Build zero-warning compiler-verified SFT pairs
     preserving exact `.mbt` positional, labeled, optional, and `raise`/`noraise` signatures.
     """
-    provenance = validate_sft_routing_gate(routed_candidate)
+    provenance = validate_sft_routing_gate(
+        routed_candidate,
+        rl_exclusive_clusters=rl_exclusive_clusters,
+    )
     active_bridge = bridge if bridge is not None else getattr(pool, "bridge", None)
     active_moonc = moonc_version or detect_moonc_version()
     cand_files = _coerce_candidate_files(files, bridge=active_bridge)
@@ -1708,6 +2023,11 @@ def build_docstring_to_code_pairs(
             mbt_inputs.append((rel, _normalize_lf(cf.content)))
 
     analyses = _batch_analyze_sources(mbt_inputs, bridge=active_bridge)
+    pkg_file_entries: list[tuple[str, bytes, list[dict[str, Any]]]] = [
+        (rel_p, src_t.encode("utf-8"), list(ana.get("symbols") or []))
+        for (rel_p, src_t), ana in zip(mbt_inputs, analyses)
+        if not ana.get("has_parse_error")
+    ]
     records: list[SftRecord] = []
     seen_hashes: set[str] = set()
 
@@ -1747,6 +2067,8 @@ def build_docstring_to_code_pairs(
             raw_sig = _normalize_lf(str(sym.get("signature") or "")).strip()
             raw_decl = _normalize_lf(src_bytes[ds:de].decode("utf-8", errors="replace")).strip()
             if not raw_sig or not raw_decl:
+                continue
+            if has_cfg_attribute(raw_decl) or has_cfg_attribute(raw_sig) or _preceding_attrs_have_cfg(src_bytes, ds):
                 continue
 
             is_pub = bool(sym.get("is_pub", False))
@@ -1791,7 +2113,14 @@ def build_docstring_to_code_pairs(
                 continue
 
             # Re-extract clean formatted header if `moon fmt` wrapped lines, keeping exact parameter names
-            context_code = _collect_sibling_context_declarations(src_bytes, symbols, sym, target_decl)
+            context_code = _collect_package_context_declarations(
+                pkg_file_entries,
+                rel_path,
+                src_bytes,
+                symbols,
+                sym,
+                target_decl,
+            )
             if context_code:
                 ctx_scan = scan_sft_antipatterns(
                     context_code,
@@ -2147,23 +2476,75 @@ def _mutate_via_bridge_or_fallback(
     return out
 
 
-def _verify_clean_impl_with_readonly_tests(
+def _sanitize_failure_text(raw_text: str, *, reference_code: str = "", max_chars: int = 600) -> str:
+    """Strip host paths and ensure failure summary never echoes the reference implementation."""
+    text = _normalize_lf(raw_text).strip()
+    if not text:
+        return ""
+    # Replace Unix/Windows absolute temp paths with neutral workspace token
+    text = re.sub(r"(?:[A-Za-z]:\\|/)[^\s:\"'`]*?(?:mbcorpus_[^\s:\"'`/\\]*[/\\])+", "<workspace>/", text)
+    text = re.sub(r"(?:[A-Za-z]:\\Users\\[^\s:\"'`]+|/home/[^\s:\"'`]+|/tmp/[^\s:\"'`]+)", "<workspace>", text)
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    compact = "\n".join(lines[:12])
+    if len(compact) > max_chars:
+        compact = compact[: max_chars - 3].rstrip() + "..."
+    # Drop lines verbatim reproducing non-trivial lines of the reference solution body
+    if reference_code.strip():
+        ref_lines = {
+            ln.strip()
+            for ln in reference_code.splitlines()
+            if len(ln.strip()) >= 18 and not ln.strip().startswith(("///", "//"))
+        }
+        filtered = [ln for ln in compact.splitlines() if ln.strip() not in ref_lines]
+        compact = "\n".join(filtered).strip()
+    return compact
+
+
+def _format_failure_summary_from_eval(
+    *,
+    failed_tests: Sequence[Mapping[str, Any]],
+    raw_stderr: str = "",
+    reference_code: str = "",
+) -> str:
+    parts: list[str] = []
+    for obj in failed_tests[:4]:
+        tname = str(obj.get("test_name") or obj.get("name") or "").strip()
+        msg = str(obj.get("message") or obj.get("error") or "").strip()
+        if tname and msg:
+            parts.append(f"- Test `{tname}` failed: {msg}")
+        elif tname:
+            parts.append(f"- Test `{tname}` failed.")
+        elif msg:
+            parts.append(f"- Assertion failed: {msg}")
+    if not parts and raw_stderr.strip():
+        parts.append(raw_stderr.strip())
+    return _sanitize_failure_text("\n".join(parts), reference_code=reference_code)
+
+
+def _verify_impl_with_readonly_tests_detailed(
     *,
     rel_path: str,
-    clean_code: str,
+    candidate_code: str,
     readonly_test_files: Sequence[CandidateFileInput],
     pool: SnippetSandboxPool,
     package_dir: Path | None = None,
     module_runner: ModuleWorkspaceRunner | None = None,
     bridge: MbtCoreBridge | None = None,
-) -> bool:
-    """Verify `clean_code` against read-only package tests (`*_test.mbt` / `*_wbtest.mbt`)
-    without mutating or leaking any test file into the SFT prompt or single-file source list.
+    reference_code: str = "",
+    splice_span: tuple[int, int] | None = None,
+    original_file_text: str | None = None,
+    deny_warn: bool = False,
+) -> tuple[bool, bool, int, str]:
+    """Run candidate code against read-only package tests.
+
+    Returns `(compile_passed, tests_passed, executed_tests, sanitized_failure_summary)`.
+    When `splice_span` and `original_file_text` are provided alongside `package_dir`, splices
+    only that declaration into the isolated copy while leaving all test files untouched.
     """
     if not readonly_test_files:
-        return False
+        return False, False, 0, ""
 
-    # Path 1: Full isolated package copy via `ModuleWorkspaceRunner.test_module`
+    # Path 1: Full isolated package copy via `ModuleWorkspaceRunner`
     if package_dir is not None and package_dir.is_dir():
         runner = module_runner
         if runner is None and not callable(getattr(pool, "check_snippet", None)):
@@ -2172,6 +2553,8 @@ def _verify_clean_impl_with_readonly_tests(
             except FileNotFoundError:
                 runner = None
         if runner is not None:
+            if _is_test_or_deprecated_path(rel_path):
+                return False, False, 0, ""
             with tempfile.TemporaryDirectory(prefix="mbcorpus_sft_pkgtest_") as tmp_dir:
                 copy_dir = Path(tmp_dir) / "mod"
                 shutil.copytree(
@@ -2184,13 +2567,35 @@ def _verify_clean_impl_with_readonly_tests(
                 try:
                     target_fp.relative_to(copy_dir.resolve())
                 except ValueError:
-                    return False
-                if _is_test_or_deprecated_path(rel_path):
-                    return False
+                    return False, False, 0, ""
                 target_fp.parent.mkdir(parents=True, exist_ok=True)
-                write_text_lf_nobom(target_fp, clean_code)
+                if splice_span is not None and original_file_text is not None:
+                    orig_b = original_file_text.encode("utf-8")
+                    ds, de = splice_span
+                    if ds < 0 or de <= ds or de > len(orig_b):
+                        return False, False, 0, ""
+                    spliced = orig_b[:ds] + candidate_code.strip().encode("utf-8") + orig_b[de:]
+                    write_text_lf_nobom(target_fp, _normalize_lf(spliced.decode("utf-8", errors="replace")))
+                else:
+                    write_text_lf_nobom(target_fp, candidate_code)
+                chk_res = runner.check_module(copy_dir, deny_warn=deny_warn)
+                if chk_res.quarantined or not chk_res.passed:
+                    return False, False, 0, ""
                 res = runner.test_module(copy_dir)
-                return bool(res.passed and not res.quarantined and res.total_tests >= 1 and res.failed_tests == 0)
+                if res.quarantined or res.total_tests < 1:
+                    return True, False, int(res.total_tests), ""
+                if res.passed and res.failed_tests == 0:
+                    return True, True, int(res.total_tests), ""
+                fail_objs = runner._parse_json_diagnostics(res.raw_output)
+                fail_objs = [
+                    o for o in fail_objs if "message" in o and ("package" in o or "test_name" in o)
+                ]
+                summary = _format_failure_summary_from_eval(
+                    failed_tests=fail_objs,
+                    raw_stderr="" if fail_objs else res.raw_output,
+                    reference_code=reference_code,
+                )
+                return True, False, int(res.total_tests), summary
 
     # Path 2: Single-package read-only test verification via `SnippetSandboxPool.verify_submission`
     pkg_dir_rel = rel_path.rsplit("/", 1)[0] if "/" in rel_path else ""
@@ -2209,8 +2614,9 @@ def _verify_clean_impl_with_readonly_tests(
 
     verify_fn = getattr(pool, "verify_submission", None)
     if not callable(verify_fn):
-        return False
+        return False, False, 0, ""
 
+    saw_compiled_failure: tuple[bool, bool, int, str] | None = None
     for fname, chunks in (("eval_wbtest.mbt", same_pkg_wb), ("eval_test.mbt", same_pkg_bb)):
         if not chunks:
             continue
@@ -2219,16 +2625,53 @@ def _verify_clean_impl_with_readonly_tests(
             continue
         ev: SnippetEvalResult = verify_fn(
             task_id=f"sft_rotest:{rel_path}:{fname}",
-            impl_code=clean_code,
+            impl_code=candidate_code,
             test_code=combined_tests,
             test_filename=fname,
             enforce_anticheat=True,
-            deny_warn=False,
+            deny_warn=deny_warn,
         )
-        if ev.anticheat_passed and ev.compile_passed and ev.tests_passed and ev.executed_outline_count >= 1:
-            return True
+        if not ev.anticheat_passed or not ev.compile_passed:
+            continue
+        if ev.tests_passed and ev.executed_outline_count >= 1:
+            return True, True, int(ev.executed_outline_count), ""
+        if ev.executed_outline_count >= 1 and saw_compiled_failure is None:
+            summary = _format_failure_summary_from_eval(
+                failed_tests=ev.failed_tests,
+                raw_stderr=ev.stderr,
+                reference_code=reference_code,
+            )
+            saw_compiled_failure = (True, False, int(ev.executed_outline_count), summary)
 
-    return False
+    if saw_compiled_failure is not None:
+        return saw_compiled_failure
+    return False, False, 0, ""
+
+
+def _verify_clean_impl_with_readonly_tests(
+    *,
+    rel_path: str,
+    clean_code: str,
+    readonly_test_files: Sequence[CandidateFileInput],
+    pool: SnippetSandboxPool,
+    package_dir: Path | None = None,
+    module_runner: ModuleWorkspaceRunner | None = None,
+    bridge: MbtCoreBridge | None = None,
+) -> bool:
+    """Verify `clean_code` against read-only package tests (`*_test.mbt` / `*_wbtest.mbt`)
+    without mutating or leaking any test file into the SFT prompt or single-file source list.
+    """
+    compile_ok, tests_ok, executed, _ = _verify_impl_with_readonly_tests_detailed(
+        rel_path=rel_path,
+        candidate_code=clean_code,
+        readonly_test_files=readonly_test_files,
+        pool=pool,
+        package_dir=package_dir,
+        module_runner=module_runner,
+        bridge=bridge,
+        deny_warn=False,
+    )
+    return bool(compile_ok and tests_ok and executed >= 1)
 
 
 def _order_balanced_mutation_candidates(
@@ -2253,20 +2696,101 @@ def _build_repair_messages(
     broken_code: str,
     diagnostics: Sequence[CompilerDiagnostic],
     repaired_code: str,
+    *,
+    context_code: str = "",
 ) -> list[dict[str, str]]:
     diag_block = "\n\n".join(d.format_for_prompt() for d in diagnostics[:6])
-    user_content = (
+    sections = [
         "Fix the following MoonBit code so that it compiles with zero errors and zero warnings "
-        "under MoonBit 1.0 (`moon check --deny-warn`).\n\n"
-        f"### Broken Code\n```moonbit\n{broken_code.strip()}\n```\n\n"
-        f"### Compiler Diagnostics (`moonc`)\n```text\n{diag_block.strip()}\n```"
-    )
+        "under MoonBit 1.0 (`moon check --deny-warn`)."
+    ]
+    if context_code.strip():
+        sections.append(f"### Context Declarations\n```moonbit\n{context_code.strip()}\n```")
+    sections.append(f"### Broken Code\n```moonbit\n{broken_code.strip()}\n```")
+    sections.append(f"### Compiler Diagnostics (`moonc`)\n```text\n{diag_block.strip()}\n```")
     assistant_content = f"```moonbit\n{repaired_code.strip()}\n```"
     return [
         {"role": "system", "content": SYSTEM_PROMPT_COMPILER_REPAIR},
-        {"role": "user", "content": user_content},
+        {"role": "user", "content": "\n\n".join(sections)},
         {"role": "assistant", "content": assistant_content},
     ]
+
+
+def _emit_repair_mutations_for_unit(
+    *,
+    clean_code: str,
+    context_code: str,
+    test_verified: bool,
+    provenance: Mapping[str, Any],
+    active_moonc: str,
+    active_bridge: MbtCoreBridge | None,
+    pool: SnippetSandboxPool,
+    max_mutations: int,
+    max_sft_tokens: int,
+    category_counts: Counter[str],
+    seen_hashes: set[str],
+    records: list[SftRecord],
+    salt_prefix: str,
+    stats: dict[str, int] | None = None,
+) -> int:
+    raw_candidates: list[tuple[str, str]] = []
+    seen_mut_code: set[str] = set()
+    for m_src, m_kind in (
+        *_mutate_via_bridge_or_fallback(
+            clean_code,
+            bridge=active_bridge,
+            max_seeds=max(9, max_mutations * 2),
+        ),
+        *inject_llm_hallucination_mutations(clean_code),
+    ):
+        if m_src != clean_code and m_src not in seen_mut_code:
+            seen_mut_code.add(m_src)
+            raw_candidates.append((m_src, m_kind))
+
+    candidate_mutations = _order_balanced_mutation_candidates(raw_candidates, category_counts)
+    emitted = 0
+    for mut_idx, (mut_code, mut_kind) in enumerate(candidate_mutations):
+        if emitted >= max_mutations:
+            break
+        if has_double_option_antipattern(mut_code) or has_cfg_attribute(mut_code):
+            continue
+        mut_ok, _, mut_diags, _ = _run_pool_moon_check(
+            pool,
+            mut_code,
+            context_code=context_code,
+            deny_warn=False,
+        )
+        err_mut_diags = [d for d in mut_diags if d.level.lower() == "error"] or mut_diags
+        if mut_ok or not err_mut_diags or not any(d.message for d in err_mut_diags):
+            continue
+
+        msgs = _build_repair_messages(
+            mut_code,
+            err_mut_diags,
+            clean_code,
+            context_code=context_code,
+        )
+        if estimate_sft_messages_tokens(msgs) > max_sft_tokens:
+            if stats is not None:
+                stats["dropped_over_max_tokens_count"] = (
+                    stats.get("dropped_over_max_tokens_count", 0) + 1
+                )
+            continue
+        rec = _make_sft_record(
+            task_type="compiler_repair",
+            provenance=provenance,
+            moonc_version=active_moonc,
+            messages=msgs,
+            compile_verified=True,
+            test_verified=test_verified,
+            id_salt=f"{salt_prefix}:{mut_kind}:{mut_idx}",
+        )
+        if rec.sha256 not in seen_hashes:
+            seen_hashes.add(rec.sha256)
+            records.append(rec)
+            category_counts[mut_kind] += 1
+            emitted += 1
+    return emitted
 
 
 def build_compiler_repair_pairs(
@@ -2282,6 +2806,8 @@ def build_compiler_repair_pairs(
     package_dir: Path | None = None,
     module_runner: ModuleWorkspaceRunner | None = None,
     max_sft_tokens: int = DEFAULT_MAX_SFT_TOKENS,
+    rl_exclusive_clusters: Iterable[str] | None = None,
+    enable_fn_fallback: bool = True,
     stats: dict[str, int] | None = None,
 ) -> list[SftRecord]:
     """Pipeline B (`compiler_repair`): Generate `(broken MoonBit + real moonc diagnostic -> clean 1.0)`
@@ -2291,7 +2817,10 @@ def build_compiler_repair_pairs(
     single-file source list and may only be supplied via the independent read-only `readonly_test_files`
     field for out-of-band `test_verified=True` verification.
     """
-    provenance = validate_sft_routing_gate(routed_candidate)
+    provenance = validate_sft_routing_gate(
+        routed_candidate,
+        rl_exclusive_clusters=rl_exclusive_clusters,
+    )
     active_bridge = bridge if bridge is not None else getattr(pool, "bridge", None)
     active_moonc = moonc_version or detect_moonc_version()
     cand_files = _coerce_candidate_files(files, bridge=active_bridge)
@@ -2305,10 +2834,7 @@ def build_compiler_repair_pairs(
         if decontam_index.check_metadata_blocklist(module_name=provenance["source_repo"]):
             return []
 
-    records: list[SftRecord] = []
-    seen_hashes: set[str] = set()
-    category_counts: Counter[str] = Counter()
-
+    mbt_inputs: list[tuple[str, str]] = []
     for cf in cand_files:
         rel = cf.rel_path.replace("\\", "/")
         if not rel.lower().endswith(".mbt") or _is_test_or_deprecated_path(rel):
@@ -2316,159 +2842,252 @@ def build_compiler_repair_pairs(
         raw_code = _normalize_lf(cf.content)
         if not raw_code.strip():
             continue
-        if has_cfg_attribute(raw_code):
-            continue
         if decontam_index is not None and decontam_index.audit_code_text(raw_code, rel_path=rel):
             continue
+        mbt_inputs.append((rel, raw_code))
 
+    if not mbt_inputs:
+        return []
+
+    analyses = _batch_analyze_sources(mbt_inputs, bridge=active_bridge)
+    pkg_file_entries: list[tuple[str, bytes, list[dict[str, Any]]]] = [
+        (rel_p, src_t.encode("utf-8"), list(ana.get("symbols") or []))
+        for (rel_p, src_t), ana in zip(mbt_inputs, analyses)
+        if not ana.get("has_parse_error") and not has_cfg_attribute(src_t)
+    ]
+
+    records: list[SftRecord] = []
+    seen_hashes: set[str] = set()
+    category_counts: Counter[str] = Counter()
+
+    for (rel, raw_code), ana in zip(mbt_inputs, analyses):
+        src_bytes = raw_code.encode("utf-8")
+        symbols = list(ana.get("symbols") or [])
+        file_has_cfg = has_cfg_attribute(raw_code)
         clean_1_0_code: str | None = None
+        clean_1_0_ctx: str = ""
         clean_1_0_test_verified: bool = False
-        has_legacy_syntax = bool(
-            _LEGACY_ASSERT_MACRO_RE.search(raw_code) or _LEGACY_GENERIC_HEADER_RE.search(raw_code)
-        )
+        emitted_for_file = 0
 
-        # Source 1: Real pre-1.0 legacy migration pair (`assert_eq!`, `inspect!`, `fn foo[T](...)`)
-        if has_legacy_syntax:
-            broken_ok, _, broken_diags, _ = _run_pool_moon_check(pool, raw_code, deny_warn=False)
-            err_diags = [d for d in broken_diags if d.level.lower() == "error"] or broken_diags
-            if not broken_ok and err_diags and any(d.message for d in err_diags):
-                migrated, changed = _migrate_legacy_snippet_to_1_0(raw_code, bridge=active_bridge)
-                if changed:
-                    repaired = _format_with_pool_safe(pool, migrated)
-                    has_tests = bool(
-                        _TOP_TEST_DECL_RE.search(_strip_comments_and_strings_keep_layout(repaired))
+        if not file_has_cfg:
+            has_legacy_syntax = bool(
+                _LEGACY_ASSERT_MACRO_RE.search(raw_code) or _LEGACY_GENERIC_HEADER_RE.search(raw_code)
+            )
+            # Source 1: Real pre-1.0 legacy migration pair (`assert_eq!`, `inspect!`, `fn foo[T](...)`)
+            if has_legacy_syntax:
+                broken_ok, _, broken_diags, _ = _run_pool_moon_check(pool, raw_code, deny_warn=False)
+                err_diags = [d for d in broken_diags if d.level.lower() == "error"] or broken_diags
+                if not broken_ok and err_diags and any(d.message for d in err_diags):
+                    migrated, changed = _migrate_legacy_snippet_to_1_0(raw_code, bridge=active_bridge)
+                    if changed:
+                        repaired = _format_with_pool_safe(pool, migrated)
+                        has_tests = bool(
+                            _TOP_TEST_DECL_RE.search(_strip_comments_and_strings_keep_layout(repaired))
+                        )
+                        scan = scan_sft_antipatterns(
+                            repaired,
+                            filename="impl.mbt",
+                            bridge=active_bridge,
+                            allow_tests=has_tests,
+                            allow_abort=False,
+                        )
+                        if scan.passed:
+                            rep_ok, rep_tests_ok, _, _ = _run_pool_moon_check(
+                                pool,
+                                repaired,
+                                deny_warn=True,
+                                run_tests_if_present=has_tests,
+                            )
+                            if rep_ok and (not has_tests or rep_tests_ok):
+                                clean_1_0_code = repaired
+                                clean_1_0_test_verified = bool(has_tests and rep_tests_ok)
+                                if not clean_1_0_test_verified and ro_tests:
+                                    clean_1_0_test_verified = _verify_clean_impl_with_readonly_tests(
+                                        rel_path=rel,
+                                        clean_code=repaired,
+                                        readonly_test_files=ro_tests,
+                                        pool=pool,
+                                        package_dir=package_dir,
+                                        module_runner=module_runner,
+                                        bridge=active_bridge,
+                                    )
+                                msgs = _build_repair_messages(raw_code, err_diags, repaired)
+                                if estimate_sft_messages_tokens(msgs) <= max_sft_tokens:
+                                    rec = _make_sft_record(
+                                        task_type="compiler_repair",
+                                        provenance=provenance,
+                                        moonc_version=active_moonc,
+                                        messages=msgs,
+                                        compile_verified=True,
+                                        test_verified=clean_1_0_test_verified,
+                                        quality_tier_override="tier2_migrated",
+                                        id_salt=f"legacy:{rel}",
+                                    )
+                                    if rec.sha256 not in seen_hashes:
+                                        seen_hashes.add(rec.sha256)
+                                        records.append(rec)
+                                elif stats is not None:
+                                    stats["dropped_over_max_tokens_count"] = (
+                                        stats.get("dropped_over_max_tokens_count", 0) + 1
+                                    )
+            else:
+                formatted_clean = _format_with_pool_safe(pool, raw_code)
+                has_tests = bool(
+                    _TOP_TEST_DECL_RE.search(_strip_comments_and_strings_keep_layout(formatted_clean))
+                )
+                scan = scan_sft_antipatterns(
+                    formatted_clean,
+                    filename="impl.mbt",
+                    bridge=active_bridge,
+                    allow_tests=has_tests,
+                    allow_abort=False,
+                )
+                if scan.passed:
+                    clean_ok, clean_tests_ok, _, _ = _run_pool_moon_check(
+                        pool,
+                        formatted_clean,
+                        deny_warn=True,
+                        run_tests_if_present=has_tests,
                     )
-                    scan = scan_sft_antipatterns(
-                        repaired,
-                        filename="impl.mbt",
+                    if not clean_ok and not has_tests and pkg_file_entries:
+                        pkg_ctx = _collect_package_context_declarations(
+                            pkg_file_entries,
+                            rel,
+                            src_bytes,
+                            symbols,
+                            None,
+                            formatted_clean,
+                        )
+                        if pkg_ctx and _is_clean_context_decl(pkg_ctx):
+                            ctx_ok, _, _, _ = _run_pool_moon_check(
+                                pool,
+                                formatted_clean,
+                                context_code=pkg_ctx,
+                                deny_warn=True,
+                            )
+                            if ctx_ok:
+                                clean_ok = True
+                                clean_1_0_ctx = pkg_ctx
+                    if clean_ok and (not has_tests or clean_tests_ok):
+                        clean_1_0_code = formatted_clean
+                        clean_1_0_test_verified = bool(has_tests and clean_tests_ok)
+                        if not clean_1_0_test_verified and ro_tests:
+                            clean_1_0_test_verified = _verify_clean_impl_with_readonly_tests(
+                                rel_path=rel,
+                                clean_code=formatted_clean,
+                                readonly_test_files=ro_tests,
+                                pool=pool,
+                                package_dir=package_dir,
+                                module_runner=module_runner,
+                                bridge=active_bridge,
+                            )
+
+        if clean_1_0_code is not None:
+            emitted_for_file += _emit_repair_mutations_for_unit(
+                clean_code=clean_1_0_code,
+                context_code=clean_1_0_ctx,
+                test_verified=clean_1_0_test_verified,
+                provenance=provenance,
+                active_moonc=active_moonc,
+                active_bridge=active_bridge,
+                pool=pool,
+                max_mutations=max_mutations_per_file,
+                max_sft_tokens=max_sft_tokens,
+                category_counts=category_counts,
+                seen_hashes=seen_hashes,
+                records=records,
+                salt_prefix=f"mut:{rel}",
+                stats=stats,
+            )
+
+        # Fallback: rescue clean, standalone `#cfg`-free top-level functions inside files that
+        # failed whole-file checks (e.g., partial `#cfg`, external `@pkg` imports in another fn,
+        # cross-file helpers, or oversized `.mbt` files exceeding `max_sft_tokens`).
+        if enable_fn_fallback and emitted_for_file == 0 and not ana.get("has_parse_error"):
+            remaining = max_mutations_per_file
+            for sym in symbols:
+                if remaining <= 0:
+                    break
+                if str(sym.get("kind") or "") not in ("fn", "method"):
+                    continue
+                if sym.get("is_deprecated", False):
+                    continue
+                sym_name = str(sym.get("name") or "")
+                if sym_name in ("", "init", "main"):
+                    continue
+                ds = int(sym.get("decl_start_byte", -1))
+                de = int(sym.get("decl_end_byte", -1))
+                if ds < 0 or de <= ds or de > len(src_bytes):
+                    continue
+                raw_decl = _normalize_lf(src_bytes[ds:de].decode("utf-8", errors="replace")).strip()
+                if not raw_decl or has_cfg_attribute(raw_decl) or _preceding_attrs_have_cfg(src_bytes, ds):
+                    continue
+                target_decl = raw_decl if bool(sym.get("is_pub", False)) else _promote_private_fn_header(raw_decl)
+                fmt_fn = _format_with_pool_safe(pool, f"///|\n{target_decl}\n")
+                fn_scan = scan_sft_antipatterns(
+                    fmt_fn,
+                    filename="impl.mbt",
+                    bridge=active_bridge,
+                    allow_tests=False,
+                    allow_abort=False,
+                    check_internal_exposure=True,
+                )
+                if not fn_scan.passed:
+                    continue
+                fn_ctx = _collect_package_context_declarations(
+                    pkg_file_entries,
+                    rel,
+                    src_bytes,
+                    symbols,
+                    sym,
+                    target_decl,
+                )
+                if fn_ctx:
+                    ctx_scan = scan_sft_antipatterns(
+                        fn_ctx,
+                        filename="context.mbt",
                         bridge=active_bridge,
-                        allow_tests=has_tests,
+                        allow_tests=False,
                         allow_abort=False,
                     )
-                    if scan.passed:
-                        rep_ok, rep_tests_ok, _, _ = _run_pool_moon_check(
-                            pool,
-                            repaired,
-                            deny_warn=True,
-                            run_tests_if_present=has_tests,
-                        )
-                        if rep_ok and (not has_tests or rep_tests_ok):
-                            clean_1_0_code = repaired
-                            clean_1_0_test_verified = bool(has_tests and rep_tests_ok)
-                            if not clean_1_0_test_verified and ro_tests:
-                                clean_1_0_test_verified = _verify_clean_impl_with_readonly_tests(
-                                    rel_path=rel,
-                                    clean_code=repaired,
-                                    readonly_test_files=ro_tests,
-                                    pool=pool,
-                                    package_dir=package_dir,
-                                    module_runner=module_runner,
-                                    bridge=active_bridge,
-                                )
-                            msgs = _build_repair_messages(raw_code, err_diags, repaired)
-                            if estimate_sft_messages_tokens(msgs) <= max_sft_tokens:
-                                rec = _make_sft_record(
-                                    task_type="compiler_repair",
-                                    provenance=provenance,
-                                    moonc_version=active_moonc,
-                                    messages=msgs,
-                                    compile_verified=True,
-                                    test_verified=clean_1_0_test_verified,
-                                    quality_tier_override="tier2_migrated",
-                                    id_salt=f"legacy:{rel}",
-                                )
-                                if rec.sha256 not in seen_hashes:
-                                    seen_hashes.add(rec.sha256)
-                                    records.append(rec)
-                            elif stats is not None:
-                                stats["dropped_over_max_tokens_count"] = (
-                                    stats.get("dropped_over_max_tokens_count", 0) + 1
-                                )
-        else:
-            formatted_clean = _format_with_pool_safe(pool, raw_code)
-            has_tests = bool(
-                _TOP_TEST_DECL_RE.search(_strip_comments_and_strings_keep_layout(formatted_clean))
-            )
-            scan = scan_sft_antipatterns(
-                formatted_clean,
-                filename="impl.mbt",
-                bridge=active_bridge,
-                allow_tests=has_tests,
-                allow_abort=False,
-            )
-            if scan.passed:
-                clean_ok, clean_tests_ok, _, _ = _run_pool_moon_check(
+                    if not ctx_scan.passed:
+                        continue
+                fn_ok, _, _, _ = _run_pool_moon_check(
                     pool,
-                    formatted_clean,
+                    fmt_fn,
+                    context_code=fn_ctx,
                     deny_warn=True,
-                    run_tests_if_present=has_tests,
                 )
-                if clean_ok and (not has_tests or clean_tests_ok):
-                    clean_1_0_code = formatted_clean
-                    clean_1_0_test_verified = bool(has_tests and clean_tests_ok)
-                    if not clean_1_0_test_verified and ro_tests:
-                        clean_1_0_test_verified = _verify_clean_impl_with_readonly_tests(
-                            rel_path=rel,
-                            clean_code=formatted_clean,
-                            readonly_test_files=ro_tests,
-                            pool=pool,
-                            package_dir=package_dir,
-                            module_runner=module_runner,
-                            bridge=active_bridge,
+                if not fn_ok and fn_ctx:
+                    upgraded = _upgrade_context_types_to_pub_all(fn_ctx)
+                    if upgraded != fn_ctx:
+                        fn_ok, _, _, _ = _run_pool_moon_check(
+                            pool,
+                            fmt_fn,
+                            context_code=upgraded,
+                            deny_warn=True,
                         )
-
-        if clean_1_0_code is None:
-            continue
-
-        # Source 2: Category-balanced error mutations (`MbtCoreBridge.mutate_error` + LLM hallucinations)
-        raw_candidates: list[tuple[str, str]] = []
-        seen_mut_code: set[str] = set()
-        for m_src, m_kind in (
-            *_mutate_via_bridge_or_fallback(
-                clean_1_0_code,
-                bridge=active_bridge,
-                max_seeds=max(9, max_mutations_per_file * 2),
-            ),
-            *inject_llm_hallucination_mutations(clean_1_0_code),
-        ):
-            if m_src != clean_1_0_code and m_src not in seen_mut_code:
-                seen_mut_code.add(m_src)
-                raw_candidates.append((m_src, m_kind))
-
-        candidate_mutations = _order_balanced_mutation_candidates(raw_candidates, category_counts)
-
-        emitted_for_file = 0
-        for mut_idx, (mut_code, mut_kind) in enumerate(candidate_mutations):
-            if emitted_for_file >= max_mutations_per_file:
-                break
-            if has_double_option_antipattern(mut_code):
-                continue
-            mut_ok, _, mut_diags, _ = _run_pool_moon_check(pool, mut_code, deny_warn=False)
-            err_mut_diags = [d for d in mut_diags if d.level.lower() == "error"] or mut_diags
-            if mut_ok or not err_mut_diags or not any(d.message for d in err_mut_diags):
-                continue
-
-            msgs = _build_repair_messages(mut_code, err_mut_diags, clean_1_0_code)
-            if estimate_sft_messages_tokens(msgs) > max_sft_tokens:
-                if stats is not None:
-                    stats["dropped_over_max_tokens_count"] = (
-                        stats.get("dropped_over_max_tokens_count", 0) + 1
-                    )
-                continue
-            rec = _make_sft_record(
-                task_type="compiler_repair",
-                provenance=provenance,
-                moonc_version=active_moonc,
-                messages=msgs,
-                compile_verified=True,
-                test_verified=clean_1_0_test_verified,
-                id_salt=f"mut:{rel}:{mut_kind}:{mut_idx}",
-            )
-            if rec.sha256 not in seen_hashes:
-                seen_hashes.add(rec.sha256)
-                records.append(rec)
-                category_counts[mut_kind] += 1
-                emitted_for_file += 1
+                        if fn_ok:
+                            fn_ctx = upgraded
+                if not fn_ok:
+                    continue
+                emitted_fn = _emit_repair_mutations_for_unit(
+                    clean_code=fmt_fn,
+                    context_code=fn_ctx,
+                    test_verified=False,
+                    provenance=provenance,
+                    active_moonc=active_moonc,
+                    active_bridge=active_bridge,
+                    pool=pool,
+                    max_mutations=min(2, remaining),
+                    max_sft_tokens=max_sft_tokens,
+                    category_counts=category_counts,
+                    seen_hashes=seen_hashes,
+                    records=records,
+                    salt_prefix=f"mutfn:{rel}:{sym_name}",
+                    stats=stats,
+                )
+                remaining -= emitted_fn
 
     return records
 
@@ -2789,6 +3408,554 @@ def build_verified_translation_pairs(
     return records
 
 
+_QUALIFIED_PKG_CALL_RE = re.compile(r"@[A-Za-z_][A-Za-z0-9_/-]*\.")
+
+
+def _extract_top_level_test_blocks(test_source: str) -> list[str]:
+    """Extract clean top-level `test "..." { ... }` blocks from a MoonBit test file."""
+    norm = _normalize_lf(test_source)
+    scrubbed = _strip_comments_and_strings_keep_layout(norm)
+    lines = norm.splitlines()
+    blocks: list[str] = []
+    for m in _TOP_TEST_DECL_RE.finditer(scrubbed):
+        start_pos = m.start()
+        open_brace = m.end() - 1
+        close_end = _find_matching_brace_char_span(norm, open_brace)
+        if close_end <= open_brace:
+            continue
+        # Walk back to include contiguous preceding `#attribute` lines and `///` doc comments
+        line_idx = norm[:start_pos].count("\n")
+        attr_start = line_idx
+        while attr_start > 0 and lines[attr_start - 1].lstrip().startswith("#"):
+            attr_start -= 1
+        doc_start = attr_start
+        while doc_start > 0 and lines[doc_start - 1].lstrip().startswith("///"):
+            doc_start -= 1
+        if doc_start < line_idx:
+            prefix = "\n".join(lines[doc_start:line_idx]) + "\n"
+        else:
+            prefix = ""
+        blk = (prefix + norm[start_pos:close_end]).strip()
+        if blk:
+            blocks.append(blk + "\n")
+    return blocks
+
+
+def _build_code_to_test_messages(
+    impl_context: str,
+    test_code: str,
+    *,
+    target_names: Sequence[str] = (),
+) -> list[dict[str, str]]:
+    intro = (
+        "Write concise, idiomatic MoonBit 1.0 unit tests (`test \"...\" { ... }`) "
+        "using `assert_eq` / `inspect` (without legacy `!`) that compile with zero warnings "
+        "and pass against the implementation below."
+    )
+    if target_names:
+        listed = ", ".join(f"`{n}`" for n in target_names[:6])
+        intro += f" Focus on exercising: {listed}."
+    user_content = (
+        f"{intro}\n\n"
+        f"### Context Declarations\n```moonbit\n{impl_context.strip()}\n```"
+    )
+    assistant_content = f"```moonbit\n{test_code.strip()}\n```"
+    return [
+        {"role": "system", "content": SYSTEM_PROMPT_CODE_TO_TEST},
+        {"role": "user", "content": user_content},
+        {"role": "assistant", "content": assistant_content},
+    ]
+
+
+def build_code_to_test_pairs(
+    routed_candidate: RoutedCandidateRecord | Mapping[str, Any],
+    files: Sequence[CandidateFileInput] | Mapping[str, str] | Path,
+    readonly_test_files: Sequence[CandidateFileInput] | Mapping[str, str],
+    *,
+    pool: SnippetSandboxPool,
+    bridge: MbtCoreBridge | None = None,
+    decontam_index: HoldoutDecontamIndex | None = None,
+    moonc_version: str | None = None,
+    max_sft_tokens: int = DEFAULT_MAX_SFT_TOKENS,
+    max_context_tokens: int = DEFAULT_MAX_CONTEXT_TOKENS,
+    max_snapshot_bytes: int = DEFAULT_MAX_SNAPSHOT_BYTES,
+    max_pairs_per_module: int = 16,
+    rl_exclusive_clusters: Iterable[str] | None = None,
+    stats: dict[str, int] | None = None,
+) -> list[SftRecord]:
+    """Pipeline D (`code_to_test`): Pair real `*_wbtest.mbt` / unqualified `*_test.mbt`
+    blocks with their minimal standalone same-package implementation + type context.
+
+    Strictly restricted to `cpt_cluster` (`(CPT ∪ SFT) ∩ RL = ∅`), screens both Prompt and
+    Assistant sides through `HoldoutDecontamIndex`, rejects `#cfg` and snapshots exceeding
+    `max_snapshot_bytes`, and gates admission on zero-warning compile + zero-privilege Wasm
+    `moon test` execution (`compile_verified=True`, `test_verified=True`).
+    """
+    provenance = validate_sft_routing_gate(
+        routed_candidate,
+        rl_exclusive_clusters=rl_exclusive_clusters,
+    )
+    active_bridge = bridge if bridge is not None else getattr(pool, "bridge", None)
+    active_moonc = moonc_version or detect_moonc_version()
+    cand_files = _coerce_candidate_files(files, bridge=active_bridge)
+    ro_tests = _coerce_candidate_files(readonly_test_files, bridge=None)
+
+    if not ro_tests:
+        return []
+    if decontam_index is not None:
+        if decontam_index.check_metadata_blocklist(module_name=provenance["source_repo"]):
+            return []
+
+    mbt_inputs: list[tuple[str, str]] = []
+    for cf in cand_files:
+        rel = cf.rel_path.replace("\\", "/")
+        if not rel.lower().endswith(".mbt") or _is_test_or_deprecated_path(rel):
+            continue
+        norm_c = _normalize_lf(cf.content)
+        if not norm_c.strip() or has_cfg_attribute(norm_c):
+            continue
+        if decontam_index is not None and decontam_index.audit_code_text(norm_c, rel_path=rel):
+            continue
+        mbt_inputs.append((rel, norm_c))
+
+    if not mbt_inputs:
+        return []
+
+    analyses = _batch_analyze_sources(mbt_inputs, bridge=active_bridge)
+    pkg_file_entries: list[tuple[str, bytes, list[dict[str, Any]]]] = [
+        (rel_p, src_t.encode("utf-8"), list(ana.get("symbols") or []))
+        for (rel_p, src_t), ana in zip(mbt_inputs, analyses)
+        if not ana.get("has_parse_error")
+    ]
+    if not pkg_file_entries:
+        return []
+
+    # Prefer white-box `*_wbtest.mbt` tests before unqualified `*_test.mbt`
+    ordered_tests = sorted(
+        ro_tests,
+        key=lambda tf: (
+            0 if tf.rel_path.lower().endswith("_wbtest.mbt") else 1,
+            tf.rel_path.replace("\\", "/"),
+        ),
+    )
+
+    records: list[SftRecord] = []
+    seen_hashes: set[str] = set()
+    for tf in ordered_tests:
+        if len(records) >= max_pairs_per_module:
+            break
+        trel = tf.rel_path.replace("\\", "/")
+        tlow = trel.lower()
+        if not tlow.endswith(("_wbtest.mbt", "_test.mbt")):
+            continue
+        raw_tfile = _normalize_lf(tf.content)
+        if not raw_tfile.strip():
+            continue
+        if decontam_index is not None and decontam_index.audit_code_text(raw_tfile, rel_path=trel):
+            continue
+        pkg_dir = trel.rsplit("/", 1)[0] if "/" in trel else ""
+
+        for blk_idx, raw_blk in enumerate(_extract_top_level_test_blocks(raw_tfile)):
+            if len(records) >= max_pairs_per_module:
+                break
+            if has_cfg_attribute(raw_blk) or has_legacy_bang_call(raw_blk) or has_double_option_antipattern(raw_blk):
+                continue
+            scrubbed_blk = _strip_comments_and_strings_keep_layout(raw_blk)
+            if _QUALIFIED_PKG_CALL_RE.search(scrubbed_blk):
+                continue
+            if _INTERNAL_PACKAGE_TYPE_RE.search(scrubbed_blk):
+                continue
+            snap_sizes = _extract_snapshot_literals_in_test_body(raw_blk)
+            if any(sz > max_snapshot_bytes for sz in snap_sizes):
+                continue
+            if decontam_index is not None and decontam_index.audit_code_text(raw_blk, rel_path=trel):
+                continue
+
+            fmt_test = _format_with_pool_safe(pool, raw_blk)
+            t_scan = scan_sft_antipatterns(
+                fmt_test,
+                filename="eval_wbtest.mbt",
+                bridge=active_bridge,
+                allow_tests=True,
+                allow_abort=False,
+                check_internal_exposure=True,
+            )
+            if not t_scan.passed:
+                continue
+
+            impl_context, target_names = _collect_package_test_context(
+                pkg_file_entries,
+                pkg_dir,
+                fmt_test,
+                max_context_tokens=max_context_tokens,
+            )
+            if not impl_context.strip():
+                continue
+            if decontam_index is not None and decontam_index.audit_code_text(impl_context, rel_path="context.mbt"):
+                continue
+
+            ctx_scan = scan_sft_antipatterns(
+                impl_context,
+                filename="context.mbt",
+                bridge=active_bridge,
+                allow_tests=False,
+                allow_abort=False,
+                check_internal_exposure=True,
+            )
+            if not ctx_scan.passed:
+                continue
+
+            compile_ok, tests_ok, _, _ = _run_pool_moon_check(
+                pool,
+                fmt_test,
+                context_code=impl_context,
+                deny_warn=True,
+                run_tests_if_present=True,
+            )
+            if not (compile_ok and tests_ok):
+                continue
+
+            msgs = _build_code_to_test_messages(
+                impl_context,
+                fmt_test,
+                target_names=target_names,
+            )
+            if estimate_sft_messages_tokens(msgs) > max_sft_tokens:
+                if stats is not None:
+                    stats["dropped_over_max_tokens_count"] = (
+                        stats.get("dropped_over_max_tokens_count", 0) + 1
+                    )
+                continue
+
+            rec = _make_sft_record(
+                task_type="code_to_test",
+                provenance=provenance,
+                moonc_version=active_moonc,
+                messages=msgs,
+                compile_verified=True,
+                test_verified=True,
+                id_salt=f"c2t:{trel}:{blk_idx}",
+            )
+            if rec.sha256 not in seen_hashes:
+                seen_hashes.add(rec.sha256)
+                records.append(rec)
+
+    return records
+
+
+def _mutate_logic_bug_via_bridge_or_fallback(
+    clean_code: str,
+    *,
+    bridge: MbtCoreBridge | None,
+    max_seeds: int = 12,
+) -> list[tuple[str, str]]:
+    """Collect semantic logic-bug mutations via `MbtCoreBridge.mutate_logic_bug`
+    (with deterministic pure-Python fallback strictly when `bridge` is unavailable).
+    Always excludes `legacy_bang_assertion` and `#cfg`.
+    """
+    norm = _normalize_lf(clean_code)
+    seen: set[str] = set()
+    out: list[tuple[str, str]] = []
+
+    def _add(msrc: str, mkind: str) -> None:
+        clean_m = _normalize_lf(msrc)
+        if not clean_m or clean_m == norm or clean_m in seen:
+            return
+        if mkind == "legacy_bang_assertion":
+            return
+        if has_cfg_attribute(clean_m) or has_legacy_bang_call(clean_m) or has_double_option_antipattern(clean_m):
+            return
+        seen.add(clean_m)
+        out.append((clean_m, mkind))
+
+    if bridge is not None:
+        try:
+            reqs = [
+                {"id": str(s), "op": "mutate_logic_bug", "content": norm, "seed": s}
+                for s in range(max(1, max_seeds))
+            ]
+            resps = bridge.execute_batch(reqs)
+            for r in resps:
+                if not r.get("ok"):
+                    continue
+                payload = r.get("result")
+                if isinstance(payload, list) and len(payload) == 1 and isinstance(payload[0], Mapping):
+                    payload = payload[0]
+                if isinstance(payload, Mapping):
+                    _add(
+                        str(payload.get("mutated_source") or ""),
+                        str(payload.get("mutation_kind") or "logic_bug_mutation"),
+                    )
+            return out
+        except (FileNotFoundError, RuntimeError):
+            pass
+
+    # Pure-Python fallback mirroring `mbt_core/mutator/mutator.mbt:inject_logic_bug`
+    body_open = norm.find("{")
+    if body_open == -1:
+        return out
+    head = norm[: body_open + 1]
+    body = norm[body_open + 1 :]
+    swaps: tuple[tuple[str, str, str], ...] = (
+        (r"(?<![=!<>])<=(?!=)", "<", "comparison_boundary_flip"),
+        (r"(?<![=!<>])<(?![=<-])", "<=", "comparison_boundary_flip"),
+        (r"(?<![=!<>])>=(?!=)", ">", "comparison_boundary_flip"),
+        (r"(?<![=!<>])>(?![=>-])", ">=", "comparison_boundary_flip"),
+        (r"==", "!=", "comparison_boundary_flip"),
+        (r"!=", "==", "comparison_boundary_flip"),
+        (r"&&", "||", "boolean_op_flip"),
+        (r"\|\|", "&&", "boolean_op_flip"),
+        (r"\btrue\b", "false", "bool_literal_flip"),
+        (r"\bfalse\b", "true", "bool_literal_flip"),
+        (r"(?<=[A-Za-z0-9_)\]])\s+\+\s+(?=[A-Za-z0-9_(])", " - ", "arithmetic_sign_flip"),
+        (r"(?<=[A-Za-z0-9_)\]])\s+-\s+(?=[A-Za-z0-9_(])", " + ", "arithmetic_sign_flip"),
+    )
+    for pat, repl, mkind in swaps:
+        mut_body, count = re.subn(pat, repl, body, count=1)
+        if count > 0:
+            _add(head + mut_body, mkind)
+    return out
+
+
+def _build_semantic_bugfix_messages(
+    buggy_code: str,
+    repaired_code: str,
+    *,
+    failure_summary: str,
+    context_code: str = "",
+) -> list[dict[str, str]]:
+    obs = (
+        failure_summary.strip()
+        if failure_summary.strip()
+        else "The implementation compiles cleanly, but one or more unit test assertions fail."
+    )
+    sections = [
+        "The following MoonBit 1.0 implementation compiles cleanly but fails unit tests due to a "
+        "semantic logic bug. Identify and fix the bug, returning zero-warning MoonBit 1.0 code.",
+        f"### Observed Failure / Contract\n{obs}",
+    ]
+    if context_code.strip():
+        sections.append(f"### Context Declarations\n```moonbit\n{context_code.strip()}\n```")
+    sections.append(f"### Buggy Code\n```moonbit\n{buggy_code.strip()}\n```")
+    assistant_content = f"```moonbit\n{repaired_code.strip()}\n```"
+    return [
+        {"role": "system", "content": SYSTEM_PROMPT_SEMANTIC_BUGFIX},
+        {"role": "user", "content": "\n\n".join(sections)},
+        {"role": "assistant", "content": assistant_content},
+    ]
+
+
+def build_semantic_bugfix_pairs(
+    routed_candidate: RoutedCandidateRecord | Mapping[str, Any],
+    files: Sequence[CandidateFileInput] | Mapping[str, str] | Path,
+    readonly_test_files: Sequence[CandidateFileInput] | Mapping[str, str],
+    *,
+    pool: SnippetSandboxPool,
+    rl_exclusive_clusters: Iterable[str] | None = None,
+    package_dir: Path | None = None,
+    module_runner: ModuleWorkspaceRunner | None = None,
+    bridge: MbtCoreBridge | None = None,
+    decontam_index: HoldoutDecontamIndex | None = None,
+    moonc_version: str | None = None,
+    max_bugs_per_file: int = 2,
+    max_seeds_per_file: int = 12,
+    max_sft_tokens: int = DEFAULT_MAX_SFT_TOKENS,
+    stats: dict[str, int] | None = None,
+) -> list[SftRecord]:
+    """Pipeline E (`semantic_bugfix`): Inject semantic logic bugs (`mbt_core.mutate_logic_bug`,
+    never `legacy_bang_assertion`) into `cpt_cluster` modules ONLY and enforce two-sided
+    oracle verification:
+      1. Buggy code compiles cleanly AND fails read-only original package `moon test`;
+      2. Repaired reference code compiles with zero warnings AND passes read-only `moon test`.
+
+    Hard-asserts `(CPT ∪ SFT) ∩ RL = ∅` via `validate_sft_routing_gate(..., rl_exclusive_clusters=...)`.
+    """
+    provenance = validate_sft_routing_gate(
+        routed_candidate,
+        rl_exclusive_clusters=rl_exclusive_clusters,
+    )
+    active_bridge = bridge if bridge is not None else getattr(pool, "bridge", None)
+    active_moonc = moonc_version or detect_moonc_version()
+    cand_files = _coerce_candidate_files(files, bridge=active_bridge)
+    ro_tests = _coerce_candidate_files(readonly_test_files, bridge=None)
+
+    if not ro_tests:
+        return []
+    if decontam_index is not None:
+        if decontam_index.check_metadata_blocklist(module_name=provenance["source_repo"]):
+            return []
+
+    mbt_inputs: list[tuple[str, str]] = []
+    for cf in cand_files:
+        rel = cf.rel_path.replace("\\", "/")
+        if not rel.lower().endswith(".mbt") or _is_test_or_deprecated_path(rel):
+            continue
+        raw_code = _normalize_lf(cf.content)
+        if not raw_code.strip() or has_cfg_attribute(raw_code):
+            continue
+        if decontam_index is not None and decontam_index.audit_code_text(raw_code, rel_path=rel):
+            continue
+        mbt_inputs.append((rel, raw_code))
+
+    if not mbt_inputs:
+        return []
+
+    analyses = _batch_analyze_sources(mbt_inputs, bridge=active_bridge)
+    pkg_file_entries: list[tuple[str, bytes, list[dict[str, Any]]]] = [
+        (rel_p, src_t.encode("utf-8"), list(ana.get("symbols") or []))
+        for (rel_p, src_t), ana in zip(mbt_inputs, analyses)
+        if not ana.get("has_parse_error")
+    ]
+
+    records: list[SftRecord] = []
+    seen_hashes: set[str] = set()
+
+    for (rel, raw_code), ana in zip(mbt_inputs, analyses):
+        if ana.get("has_parse_error"):
+            continue
+        src_bytes = raw_code.encode("utf-8")
+        symbols = list(ana.get("symbols") or [])
+
+        # Skip files with inline `test` blocks so `semantic_bugfix` assistant completions stay pure impl
+        if _TOP_TEST_DECL_RE.search(_strip_comments_and_strings_keep_layout(raw_code)):
+            continue
+
+        formatted_clean = _format_with_pool_safe(pool, raw_code)
+        clean_scan = scan_sft_antipatterns(
+            formatted_clean,
+            filename="impl.mbt",
+            bridge=active_bridge,
+            allow_tests=False,
+            allow_abort=False,
+            check_internal_exposure=True,
+        )
+        if not clean_scan.passed:
+            continue
+
+        clean_ctx = ""
+        clean_ok, _, _, _ = _run_pool_moon_check(pool, formatted_clean, deny_warn=True)
+        if not clean_ok and pkg_file_entries:
+            pkg_ctx = _collect_package_context_declarations(
+                pkg_file_entries,
+                rel,
+                src_bytes,
+                symbols,
+                None,
+                formatted_clean,
+            )
+            if pkg_ctx and _is_clean_context_decl(pkg_ctx):
+                ctx_ok, _, _, _ = _run_pool_moon_check(
+                    pool,
+                    formatted_clean,
+                    context_code=pkg_ctx,
+                    deny_warn=True,
+                )
+                if ctx_ok:
+                    clean_ok = True
+                    clean_ctx = pkg_ctx
+        if not clean_ok:
+            continue
+
+        ref_comp_ok, ref_tests_ok, ref_exec, _ = _verify_impl_with_readonly_tests_detailed(
+            rel_path=rel,
+            candidate_code=formatted_clean,
+            readonly_test_files=ro_tests,
+            pool=pool,
+            package_dir=package_dir,
+            module_runner=module_runner,
+            bridge=active_bridge,
+            reference_code=formatted_clean,
+            deny_warn=False,
+        )
+        if not (ref_comp_ok and ref_tests_ok and ref_exec >= 1):
+            continue
+
+        emitted = 0
+        for mut_idx, (buggy_code, mut_kind) in enumerate(
+            _mutate_logic_bug_via_bridge_or_fallback(
+                formatted_clean,
+                bridge=active_bridge,
+                max_seeds=max_seeds_per_file,
+            )
+        ):
+            if emitted >= max_bugs_per_file:
+                break
+            bug_scan = scan_sft_antipatterns(
+                buggy_code,
+                filename="impl.mbt",
+                bridge=active_bridge,
+                allow_tests=False,
+                allow_abort=False,
+                check_internal_exposure=True,
+            )
+            if not bug_scan.passed:
+                continue
+
+            bug_standalone_ok, _, _, _ = _run_pool_moon_check(
+                pool,
+                buggy_code,
+                context_code=clean_ctx,
+                deny_warn=False,
+            )
+            if not bug_standalone_ok:
+                continue
+
+            b_comp_ok, b_tests_ok, b_exec, fail_summary = _verify_impl_with_readonly_tests_detailed(
+                rel_path=rel,
+                candidate_code=buggy_code,
+                readonly_test_files=ro_tests,
+                pool=pool,
+                package_dir=package_dir,
+                module_runner=module_runner,
+                bridge=active_bridge,
+                reference_code=formatted_clean,
+                deny_warn=False,
+            )
+            # Must compile cleanly AND fail at least one real unit test
+            if not (b_comp_ok and not b_tests_ok and b_exec >= 1):
+                continue
+
+            msgs = _build_semantic_bugfix_messages(
+                buggy_code,
+                formatted_clean,
+                failure_summary=fail_summary,
+                context_code=clean_ctx,
+            )
+            if estimate_sft_messages_tokens(msgs) > max_sft_tokens:
+                if stats is not None:
+                    stats["dropped_over_max_tokens_count"] = (
+                        stats.get("dropped_over_max_tokens_count", 0) + 1
+                    )
+                continue
+
+            if decontam_index is not None:
+                decontam_hit = False
+                for m_idx, msg in enumerate(msgs):
+                    if msg["role"] in ("user", "assistant") and decontam_index.audit_code_text(
+                        msg["content"], rel_path=f"sbf_{m_idx}.mbt"
+                    ):
+                        decontam_hit = True
+                        break
+                if decontam_hit:
+                    continue
+
+            rec = _make_sft_record(
+                task_type="semantic_bugfix",
+                provenance=provenance,
+                moonc_version=active_moonc,
+                messages=msgs,
+                compile_verified=True,
+                test_verified=True,
+                id_salt=f"bugfix:{rel}:{mut_kind}:{mut_idx}",
+            )
+            if rec.sha256 not in seen_hashes:
+                seen_hashes.add(rec.sha256)
+                records.append(rec)
+                emitted += 1
+
+    return records
+
+
 def verify_sft_records(
     records: Sequence[SftRecord | Mapping[str, Any]],
     pool: SnippetSandboxPool,
@@ -2797,7 +3964,7 @@ def verify_sft_records(
 ) -> dict[str, Any]:
     """Audit every admitted SFT record:
       1. Schema & provenance completeness (`assigned_stage == "sft"`, `compile_verified == True`,
-         `verified_translation -> test_verified == True`),
+         `verified_translation` / `code_to_test` / `semantic_bugfix -> test_verified == True`),
       2. Zero `a? : T?` / `a? : Option[T]` double-Option antipatterns in prompt signatures AND
          assistant code blocks,
       3. Zero pre-1.0 `f!(...)` bang calls across all assistant MoonBit blocks, and
@@ -2808,11 +3975,7 @@ def verify_sft_records(
     """
     active_bridge = getattr(pool, "bridge", None)
     required_keys = {f.name for f in SFT_PERMISSIVE_ARROW_SCHEMA}
-    task_counts: dict[str, int] = {
-        "docstring_to_code": 0,
-        "compiler_repair": 0,
-        "verified_translation": 0,
-    }
+    task_counts: dict[str, int] = {t: 0 for t in VALID_SFT_TASK_TYPES}
 
     def _verify_one(idx_item: tuple[int, SftRecord | Mapping[str, Any]]) -> tuple[str, int]:
         idx, item = idx_item
@@ -2829,8 +3992,8 @@ def verify_sft_records(
             raise AssertionError(f"Record {rec_id} has unknown task_type={task_type!r}")
         if row["compile_verified"] is not True:
             raise AssertionError(f"Record {rec_id} does not have compile_verified=True")
-        if task_type == "verified_translation" and row["test_verified"] is not True:
-            raise AssertionError(f"verified_translation record {rec_id} does not have test_verified=True")
+        if task_type in TEST_VERIFIED_REQUIRED_SFT_TASK_TYPES and row["test_verified"] is not True:
+            raise AssertionError(f"{task_type} record {rec_id} does not have test_verified=True")
         if "CC-BY-SA" in str(row["spdx_license"]).upper():
             raise AssertionError(f"Record {rec_id} leaked ShareAlike license {row['spdx_license']!r}")
 
@@ -2912,7 +4075,7 @@ def verify_sft_records(
         if not assistant_blocks:
             raise AssertionError(f"Record {rec_id} assistant message contains 0 fenced MoonBit blocks")
 
-        allow_tests_in_block = task_type == "compiler_repair"
+        allow_tests_in_block = task_type in ("compiler_repair", "code_to_test")
         for b_idx, code_block in enumerate(assistant_blocks):
             scan = scan_sft_antipatterns(
                 code_block,
@@ -3022,12 +4185,17 @@ def build_sft_dataset(
     max_mbti_tokens: int = DEFAULT_MAX_MBTI_TOKENS,
     max_mechanical_getter_ratio: float = DEFAULT_MECHANICAL_GETTER_MAX_RATIO,
     mechanical_getter_max_lines: int = DEFAULT_MECHANICAL_GETTER_MAX_LINES,
+    synthesize_spec_when_undocumented: bool = False,
+    enable_code_to_test: bool = False,
+    enable_semantic_bugfix: bool = False,
+    max_bugs_per_file: int = 2,
+    rl_exclusive_clusters: Iterable[str] | None = None,
     seed: int = 20261202,
     stats_out: dict[str, int] | None = None,
 ) -> list[SftRecord]:
     """End-to-end Stage 4 orchestrator combining `docstring_to_code`, `compiler_repair`,
-    and optional `verified_translation`, followed by mechanical getter ratio capping,
-    `verify_sft_records`, and Zstd Parquet export.
+    optional `verified_translation`, optional `code_to_test`, and optional `semantic_bugfix`,
+    followed by mechanical getter ratio capping, `verify_sft_records`, and Zstd Parquet export.
     """
     active_moonc = moonc_version or detect_moonc_version()
     all_records: list[SftRecord] = []
@@ -3045,8 +4213,10 @@ def build_sft_dataset(
             bridge=bridge,
             decontam_index=decontam_index,
             moonc_version=active_moonc,
+            synthesize_spec_when_undocumented=synthesize_spec_when_undocumented,
             max_sft_tokens=max_sft_tokens,
             max_mbti_tokens=max_mbti_tokens,
+            rl_exclusive_clusters=rl_exclusive_clusters,
             stats=hygiene_stats,
         )
         rep_recs = build_compiler_repair_pairs(
@@ -3057,9 +4227,48 @@ def build_sft_dataset(
             decontam_index=decontam_index,
             moonc_version=active_moonc,
             max_sft_tokens=max_sft_tokens,
+            rl_exclusive_clusters=rl_exclusive_clusters,
             stats=hygiene_stats,
         )
-        for r in (*doc_recs, *rep_recs):
+        extra_recs: list[SftRecord] = []
+        if enable_code_to_test or enable_semantic_bugfix:
+            all_cf = _coerce_candidate_files(item.files, bridge=bridge)
+            impl_cf = [cf for cf in all_cf if not cf.rel_path.lower().endswith(("_test.mbt", "_wbtest.mbt"))]
+            test_cf = [cf for cf in all_cf if cf.rel_path.lower().endswith(("_test.mbt", "_wbtest.mbt"))]
+            pkg_dir = item.files if isinstance(item.files, Path) else None
+            if enable_code_to_test and test_cf:
+                extra_recs.extend(
+                    build_code_to_test_pairs(
+                        item.routing,
+                        impl_cf,
+                        test_cf,
+                        pool=pool,
+                        bridge=bridge,
+                        decontam_index=decontam_index,
+                        moonc_version=active_moonc,
+                        max_sft_tokens=max_sft_tokens,
+                        rl_exclusive_clusters=rl_exclusive_clusters,
+                        stats=hygiene_stats,
+                    )
+                )
+            if enable_semantic_bugfix and test_cf:
+                extra_recs.extend(
+                    build_semantic_bugfix_pairs(
+                        item.routing,
+                        impl_cf,
+                        test_cf,
+                        pool=pool,
+                        rl_exclusive_clusters=rl_exclusive_clusters,
+                        package_dir=pkg_dir,
+                        bridge=bridge,
+                        decontam_index=decontam_index,
+                        moonc_version=active_moonc,
+                        max_bugs_per_file=max_bugs_per_file,
+                        max_sft_tokens=max_sft_tokens,
+                        stats=hygiene_stats,
+                    )
+                )
+        for r in (*doc_recs, *rep_recs, *extra_recs):
             if r.sha256 not in seen_sha:
                 seen_sha.add(r.sha256)
                 all_records.append(r)

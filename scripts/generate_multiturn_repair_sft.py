@@ -50,7 +50,7 @@ from mbcorpus.builders.sft_builder import (  # noqa: E402
     SYSTEM_PROMPT_COMPILER_REPAIR,
     SftRecord,
     _batch_analyze_sources,
-    _collect_sibling_context_declarations,
+    _collect_package_context_declarations,
     _format_with_pool_safe,
     _is_test_or_deprecated_path,
     _make_sft_record,
@@ -100,6 +100,7 @@ from mbcorpus.quality.decontaminate import (  # noqa: E402
     load_decontam_policy,
 )
 from mbcorpus.toolchain.module_runner import ModuleWorkspaceRunner  # noqa: E402
+from mbcorpus.toolchain.mooncakes_deps import parse_allowed_external_deps_arg  # noqa: E402
 from mbcorpus.toolchain.snippet_pool import (  # noqa: E402
     CompilerDiagnostic,
     ImplCheckResult,
@@ -310,6 +311,11 @@ def extract_target_tasks_from_module(
         return []
 
     analyses = _batch_analyze_sources(mbt_inputs, bridge=bridge)
+    pkg_file_entries: list[tuple[str, bytes, list[dict[str, Any]]]] = [
+        (rel_p, src_t.encode("utf-8"), list(ana.get("symbols") or []))
+        for (rel_p, src_t), ana in zip(mbt_inputs, analyses)
+        if not ana.get("has_parse_error")
+    ]
     targets: list[MultiturnTargetTask] = []
 
     for (rel_path, src_text), ana in zip(mbt_inputs, analyses):
@@ -365,7 +371,14 @@ def extract_target_tasks_from_module(
             ):
                 continue
 
-            context_code = _collect_sibling_context_declarations(src_bytes, symbols, sym, raw_decl)
+            context_code = _collect_package_context_declarations(
+                pkg_file_entries,
+                rel_path,
+                src_bytes,
+                symbols,
+                sym,
+                raw_decl,
+            )
             if context_code:
                 context_code = _upgrade_context_types_to_pub_all(context_code)
                 ctx_scan = scan_sft_antipatterns(
@@ -579,6 +592,8 @@ def generate_multiturn_repair_trajectories(
     seed: int = 20261202,
     checkpoint_jsonl: Path | None = None,
     resume: bool = False,
+    tier_by_cid: Mapping[str, str] | None = None,
+    prioritize_tier1: bool = False,
 ) -> MultiturnGenerationReport:
     """Run zero-API-cost multi-turn compiler-repair trajectory synthesis with dual-layer verification."""
     if max_turns < 2:
@@ -669,7 +684,22 @@ def generate_multiturn_repair_trajectories(
         )
 
     rng = random.Random(seed)
-    rng.shuffle(all_targets)
+    if prioritize_tier1:
+        tier_map = tier_by_cid or {}
+        t1_targets: list[MultiturnTargetTask] = []
+        other_targets: list[MultiturnTargetTask] = []
+        for t in all_targets:
+            tcid = str(t.provenance.get("candidate_id") or "")
+            eff_tier = str(tier_map.get(tcid) or t.provenance.get("quality_tier") or "")
+            if eff_tier == "tier1_verified":
+                t1_targets.append(t)
+            else:
+                other_targets.append(t)
+        rng.shuffle(t1_targets)
+        rng.shuffle(other_targets)
+        all_targets = [*t1_targets, *other_targets]
+    else:
+        rng.shuffle(all_targets)
 
     max_e3002_budget = (
         int(max_records * max_e3002_share)
@@ -1045,11 +1075,73 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Resume from existing checkpoint JSONL in --output-dir.",
     )
     p.add_argument(
+        "--mooncakes-cache-dir",
+        type=Path,
+        default=None,
+        help="Optional audited read-only .mooncakes/ dependency cache mounted during Layer B isolated package tests.",
+    )
+    p.add_argument(
+        "--allowed-external-deps",
+        type=str,
+        default=None,
+        help="Optional JSON allowlist path or comma-separated external module allowlist for read-only .mooncakes/ mounting.",
+    )
+    p.add_argument(
+        "--stage3-checkpoint",
+        type=Path,
+        default=None,
+        help="Optional Stage 3 stage3_cpt.jsonl checkpoint path to resolve accepted status and quality_tier.",
+    )
+    p.add_argument(
+        "--only-stage3-accepted",
+        action="store_true",
+        help="When --stage3-checkpoint is provided, restrict candidates to modules accepted in Stage 3 CPT.",
+    )
+    p.add_argument(
+        "--prioritize-tier1",
+        action="store_true",
+        help="Shuffle tier1_verified module targets ahead of tier2_migrated targets.",
+    )
+    p.add_argument(
+        "--max-files-per-module",
+        type=int,
+        default=8,
+        help="Max non-test .mbt files inspected per module (default: 8).",
+    )
+    p.add_argument(
+        "--max-targets-per-module",
+        type=int,
+        default=6,
+        help="Max target functions extracted per module (default: 6).",
+    )
+    p.add_argument(
         "--verify-final",
         action="store_true",
         help="Run Stage 6 `verify_sft_records` on all admitted trajectories before exiting.",
     )
     return p
+
+
+def _load_stage3_tier_map(
+    stage3_checkpoint: Path | None,
+) -> tuple[dict[str, str], set[str]]:
+    """Return `(tier_by_cid, accepted_cids)` parsed from `stage3_cpt.jsonl`."""
+    tier_by_cid: dict[str, str] = {}
+    accepted_cids: set[str] = set()
+    if stage3_checkpoint is None or not stage3_checkpoint.is_file():
+        return tier_by_cid, accepted_cids
+    for row in read_jsonl(stage3_checkpoint.resolve()):
+        cid = str(row.get("candidate_id") or "").strip()
+        if not cid:
+            continue
+        tier = str(row.get("quality_tier") or "").strip()
+        if tier:
+            tier_by_cid[cid] = tier
+        if row.get("accepted"):
+            accepted_cids.add(cid)
+        else:
+            accepted_cids.discard(cid)
+    return tier_by_cid, accepted_cids
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -1066,6 +1158,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         args.routing_parquet,
         args.stage2_meta,
     )
+    tier_by_cid, accepted_cids = _load_stage3_tier_map(args.stage3_checkpoint)
+    if args.only_stage3_accepted and args.stage3_checkpoint is not None:
+        candidates = [
+            (row, mdir)
+            for row, mdir in candidates
+            if str(row.get("candidate_id") or "") in accepted_cids
+        ]
+
+    mc_cache_dir = Path(args.mooncakes_cache_dir).resolve() if args.mooncakes_cache_dir else None
+    allowed_ext_deps = parse_allowed_external_deps_arg(args.allowed_external_deps)
 
     client: EvalModelClient
     if args.provider == "ollama":
@@ -1078,7 +1180,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
 
     bridge = MbtCoreBridge(repo_root=REPO_ROOT)
-    runner = ModuleWorkspaceRunner(bridge=bridge, timeout_sec=30.0)
+    runner = ModuleWorkspaceRunner(
+        bridge=bridge,
+        timeout_sec=30.0,
+        mooncakes_cache_dir=mc_cache_dir,
+        allowed_external_deps=allowed_ext_deps,
+    )
     holdout_tasks = download_and_load_hf_benchmarks(args.holdout_config)
     decontam_policy = load_decontam_policy(args.holdout_config, args.sources_config)
     decontam_idx = HoldoutDecontamIndex.build(
@@ -1094,6 +1201,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 bridge=bridge,
                 pool_size=1,
                 test_timeout_sec=15.0,
+                mooncakes_cache_dir=mc_cache_dir,
+                allowed_external_deps=allowed_ext_deps,
             )
             gen_report = generate_multiturn_repair_trajectories(
                 candidates,
@@ -1112,9 +1221,13 @@ def main(argv: Sequence[str] | None = None) -> int:
                 require_test_verified=bool(args.require_test_verified),
                 max_e3002_share=float(args.max_e3002_share),
                 max_sft_tokens=int(args.max_sft_tokens),
+                max_files_per_module=int(args.max_files_per_module),
+                max_targets_per_module=int(args.max_targets_per_module),
                 seed=int(args.seed),
                 checkpoint_jsonl=ckpt_path,
                 resume=bool(args.resume),
+                tier_by_cid=tier_by_cid,
+                prioritize_tier1=bool(args.prioritize_tier1),
             )
             if args.verify_final and gen_report.records:
                 verify_sft_records(gen_report.records, pool)
