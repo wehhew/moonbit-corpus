@@ -620,7 +620,7 @@ All shards are Zstd-compressed Parquet files sharing 9 provenance columns:
 - **`cpt_permissive` & `cpt_docs_cc_by_sa`**:
   - `text` (`string`), `doc_type` (`module_pack` | `literate_mbt_md` | `doc_markdown`), `fim_spans` (`list<struct<kind: string, start_byte: int32, end_byte: int32>>`), `token_count` (`int32`).
 - **`sft_permissive`**:
-  - `messages` (`list<struct<role: string, content: string>>`), `task_type` (`docstring_to_code` | `compiler_repair` | `verified_translation`), `compile_verified` (`bool`), `test_verified` (`bool`).
+  - `messages` (`list<struct<role: string, content: string>>`), `task_type` (`docstring_to_code` | `compiler_repair` | `verified_translation` | `code_to_test` | `semantic_bugfix`), `compile_verified` (`bool`), `test_verified` (`bool`).
 - **`rl_verifiable`**:
   - `data_source` (`moonbit_corpus_rlvr` | `moonbit_corpus_rlvr_bugfix`), `rl_subsplit` (`rl_train` | `rl_val`), `prompt` (`list<struct<role: string, content: string>>`), `reward_model` (`struct<style: string, ground_truth: struct<task_id: string, target_file: string, expected_test_count: int32, public_tests: string, hidden_tests: string, scaffold_files: list<struct<key: string, value: string>>>>`), `scaffold_files` (`list<struct<key: string, value: string>>`), `target_file` (`string`), `public_tests` (`string`), `hidden_tests` (`string`), `expected_test_count` (`int32`), `reference_solution` (`string`).
 

@@ -64,9 +64,12 @@ from mbcorpus.builders.sft_builder import (  # noqa: E402
     DEFAULT_MECHANICAL_GETTER_MAX_LINES,
     DEFAULT_MECHANICAL_GETTER_MAX_RATIO,
     SftRecord,
+    build_code_to_test_pairs,
     build_compiler_repair_pairs,
     build_docstring_to_code_pairs,
+    build_semantic_bugfix_pairs,
     downsample_mechanical_getters,
+    has_cfg_attribute,
     verify_sft_records,
     write_sft_parquet,
 )
@@ -124,6 +127,7 @@ from mbcorpus.quality.decontaminate import (  # noqa: E402
     HoldoutDecontamIndex,
     load_decontam_policy,
 )
+from mbcorpus.quality.heuristics import is_deprecated_mbt_filename  # noqa: E402
 from mbcorpus.quality.license_gate import (  # noqa: E402
     ModuleLicenseAudit,
     audit_module_directory,
@@ -145,6 +149,7 @@ from mbcorpus.rl_verifier.reward_server import (  # noqa: E402
 )
 from mbcorpus.toolchain.migrator import SafeSyntaxMigrator  # noqa: E402
 from mbcorpus.toolchain.module_runner import ModuleWorkspaceRunner  # noqa: E402
+from mbcorpus.toolchain.mooncakes_deps import parse_allowed_external_deps_arg  # noqa: E402
 from mbcorpus.toolchain.snippet_pool import SnippetSandboxPool  # noqa: E402
 from mbcorpus.toolchain.win_job import run_bounded_subprocess  # noqa: E402
 
@@ -877,9 +882,12 @@ def _collect_bounded_sft_bundle(
 ) -> BoundedSftModuleFiles:
     """Collect bounded implementation/interface files and keep `*_test.mbt` / `*_wbtest.mbt`
     strictly isolated in `readonly_test_files` (never mixed into `impl_and_interface_files`).
+    Skips deprecated files and ranks `#cfg`-free `.mbt` files ahead of `#cfg`-bearing files
+    before applying `max_mbt_files` so clean sources past index 12 are never starved.
     """
     mbti_files: list[CandidateFileInput] = []
-    mbt_files: list[CandidateFileInput] = []
+    clean_mbt_files: list[CandidateFileInput] = []
+    cfg_mbt_files: list[CandidateFileInput] = []
     test_files: list[CandidateFileInput] = []
     for fp in sorted(iter_project_files(mod_dir, suffixes=(".mbt", ".mbti"))):
         try:
@@ -895,14 +903,17 @@ def _collect_bounded_sft_bundle(
             continue
         if low.endswith(".mbti"):
             mbti_files.append(CandidateFileInput(rel_path=rel, content=txt))
-        elif low.endswith("_bench.mbt"):
+        elif low.endswith("_bench.mbt") or is_deprecated_mbt_filename(rel):
             continue
         elif low.endswith(("_test.mbt", "_wbtest.mbt")):
             test_files.append(CandidateFileInput(rel_path=rel, content=txt))
+        elif has_cfg_attribute(txt):
+            cfg_mbt_files.append(CandidateFileInput(rel_path=rel, content=txt))
         else:
-            mbt_files.append(CandidateFileInput(rel_path=rel, content=txt))
+            clean_mbt_files.append(CandidateFileInput(rel_path=rel, content=txt))
+    prioritized_mbt = [*clean_mbt_files, *cfg_mbt_files]
     return BoundedSftModuleFiles(
-        impl_and_interface_files=tuple([*mbti_files, *mbt_files[:max_mbt_files]]),
+        impl_and_interface_files=tuple([*mbti_files, *prioritized_mbt[:max_mbt_files]]),
         readonly_test_files=tuple(test_files),
     )
 
@@ -992,6 +1003,50 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=int,
         default=3,
         help="Max compiler_repair mutations per file during SFT synthesis.",
+    )
+    p.add_argument(
+        "--sft-max-getter-ratio",
+        type=float,
+        default=DEFAULT_MECHANICAL_GETTER_MAX_RATIO,
+        help="Max share of <=4-line mechanical getters kept in sft_permissive (default: 0.15; e.g. 0.10).",
+    )
+    p.add_argument(
+        "--sft-synthesize-undocumented-spec",
+        action="store_true",
+        help="Synthesize structured docstring_to_code specifications for clean undocumented pub fn entries.",
+    )
+    p.add_argument(
+        "--sft-enable-code-to-test",
+        action="store_true",
+        help="Emit verified code_to_test SFT records paired from isolated read-only test files.",
+    )
+    p.add_argument(
+        "--sft-enable-semantic-bugfix",
+        action="store_true",
+        help="Emit two-sided verified semantic_bugfix SFT records strictly from cpt_cluster modules.",
+    )
+    p.add_argument(
+        "--sft-max-bugs-per-file",
+        type=int,
+        default=2,
+        help="Max semantic_bugfix mutations admitted per file when --sft-enable-semantic-bugfix is set (default: 2).",
+    )
+    p.add_argument(
+        "--sft-retry-empty",
+        action="store_true",
+        help="Re-run Stage 4 SFT extraction on checkpoint entries that previously yielded 0 records.",
+    )
+    p.add_argument(
+        "--sft-mooncakes-cache-dir",
+        type=Path,
+        default=None,
+        help="Optional read-only .mooncakes/ cache directory for Stage 4 Layer B package tests (defaults to --cpt-mooncakes-cache-dir).",
+    )
+    p.add_argument(
+        "--sft-allowed-external-deps",
+        type=str,
+        default=None,
+        help="Optional JSON allowlist path or comma-separated external deps for Stage 4 Layer B package tests (defaults to --cpt-allowed-external-deps).",
     )
     p.add_argument(
         "--rl-max-tasks-per-candidate",
@@ -1785,33 +1840,9 @@ def run_full_harvest(args: argparse.Namespace) -> dict[str, Any]:
 
     cpt_check_timeout = float(getattr(args, "cpt_check_timeout", DEFAULT_CPT_CHECK_TIMEOUT_SEC))
     cpt_mooncakes_cache_dir = getattr(args, "cpt_mooncakes_cache_dir", None)
-    raw_cpt_allowed_deps = getattr(args, "cpt_allowed_external_deps", None)
-    cpt_allowed_external_deps: frozenset[str] | None = None
-    if raw_cpt_allowed_deps:
-        raw_str = str(raw_cpt_allowed_deps).strip()
-        cand_path = Path(raw_str)
-        if cand_path.is_file():
-            loaded_wl = json.loads(read_text_bom_safe(cand_path))
-            if isinstance(loaded_wl, Mapping):
-                wl_items = (
-                    loaded_wl.get("safe_allowed_external_deps")
-                    or loaded_wl.get("allowed_external_deps")
-                    or loaded_wl.get("modules")
-                    or ()
-                )
-            elif isinstance(loaded_wl, list):
-                wl_items = loaded_wl
-            else:
-                wl_items = ()
-            cpt_allowed_external_deps = frozenset(
-                str(item.get("module") if isinstance(item, Mapping) else item).strip()
-                for item in wl_items
-                if (isinstance(item, Mapping) and item.get("module")) or (isinstance(item, str) and item.strip())
-            )
-        else:
-            cpt_allowed_external_deps = frozenset(
-                tok.strip() for tok in raw_str.split(",") if tok.strip()
-            )
+    cpt_allowed_external_deps = parse_allowed_external_deps_arg(
+        getattr(args, "cpt_allowed_external_deps", None)
+    )
 
     cpt_cfg = replace(
         load_cpt_builder_config(),
@@ -2076,15 +2107,47 @@ def run_full_harvest(args: argparse.Namespace) -> dict[str, Any]:
     s4_done = _load_checkpoint_jsonl(s4_ckpt_path)
     s4_lock = threading.Lock()
 
+    sft_max_getter_ratio = float(
+        getattr(args, "sft_max_getter_ratio", DEFAULT_MECHANICAL_GETTER_MAX_RATIO)
+    )
+    if not (0.0 <= sft_max_getter_ratio <= 1.0):
+        raise ValueError(f"--sft-max-getter-ratio must be in [0.0, 1.0], got {sft_max_getter_ratio}")
+    sft_synth_undoc = bool(getattr(args, "sft_synthesize_undocumented_spec", False))
+    sft_enable_c2t = bool(getattr(args, "sft_enable_code_to_test", False))
+    sft_enable_bugfix = bool(getattr(args, "sft_enable_semantic_bugfix", False))
+    sft_max_bugs_per_file = int(getattr(args, "sft_max_bugs_per_file", 2))
+    sft_retry_empty = bool(getattr(args, "sft_retry_empty", False))
+    raw_sft_mc_cache = getattr(args, "sft_mooncakes_cache_dir", None) or cpt_mooncakes_cache_dir
+    sft_mooncakes_cache_dir = Path(raw_sft_mc_cache).resolve() if raw_sft_mc_cache else None
+    raw_sft_allowed = getattr(args, "sft_allowed_external_deps", None)
+    sft_allowed_external_deps = (
+        parse_allowed_external_deps_arg(raw_sft_allowed)
+        if raw_sft_allowed is not None
+        else cpt_allowed_external_deps
+    )
+    rl_exclusive_clusters: frozenset[str] = frozenset(
+        str(r.get("repo_cluster_id") or "").strip()
+        for r in routed_rows
+        if str(r.get("repo_cluster_id") or "").strip()
+        and (
+            str(r.get("assigned_cluster") or "") == "rl_exclusive_cluster"
+            or "rl" in (r.get("allowed_stages") or [])
+        )
+    )
+
     sft_pool = SnippetSandboxPool(
         pool_dir=out_root / "sft_pool",
         bridge=main_bridge,
         pool_size=workers,
         test_timeout_sec=15.0,
+        mooncakes_cache_dir=sft_mooncakes_cache_dir,
+        allowed_external_deps=sft_allowed_external_deps,
     )
     all_sft_records: list[SftRecord] = []
     seen_sft_sha: set[str] = set()
     sft_work: list[tuple[dict[str, Any], Path]] = []
+    sft_retried_errors = 0
+    sft_retried_empty = 0
 
     sft_hygiene_totals: dict[str, int] = {
         "mbti_trimmed_count": 0,
@@ -2092,19 +2155,34 @@ def run_full_harvest(args: argparse.Namespace) -> dict[str, Any]:
     }
     for row, mdir in accepted_sft_modules:
         cid = str(row["candidate_id"])
-        if cid in s4_done:
-            for sdict in s4_done[cid].get("records") or ():
+        cached_entry = s4_done.get(cid)
+        if cached_entry is not None:
+            cached_records = cached_entry.get("records") or ()
+            if cached_entry.get("error"):
+                sft_retried_errors += 1
+                sft_work.append((row, mdir))
+                continue
+            if sft_retry_empty and len(cached_records) == 0:
+                sft_retried_empty += 1
+                sft_work.append((row, mdir))
+                continue
+            for sdict in cached_records:
                 sr = deserialize_sft_record(sdict)
                 if sr.sha256 not in seen_sft_sha:
                     seen_sft_sha.add(sr.sha256)
                     all_sft_records.append(sr)
-            for k, v in (s4_done[cid].get("hygiene_stats") or {}).items():
+            for k, v in (cached_entry.get("hygiene_stats") or {}).items():
                 if k in sft_hygiene_totals:
                     sft_hygiene_totals[k] += int(v)
         else:
             sft_work.append((row, mdir))
 
-    print(f"  -> SFT modules to process: {len(sft_work)} (resumed: {len(s4_done)})", flush=True)
+    print(
+        f"  -> SFT modules to process: {len(sft_work)} "
+        f"(resumed={len(s4_done) - sft_retried_errors - sft_retried_empty}, "
+        f"retried_errors={sft_retried_errors}, retried_empty={sft_retried_empty})",
+        flush=True,
+    )
 
     def _get_thread_bridge() -> MbtCoreBridge:
         tb = getattr(tls, "bridge", None)
@@ -2116,7 +2194,12 @@ def run_full_harvest(args: argparse.Namespace) -> dict[str, Any]:
     def _get_thread_module_runner() -> ModuleWorkspaceRunner:
         tr = getattr(tls, "sft_runner", None)
         if tr is None:
-            tr = ModuleWorkspaceRunner(bridge=_get_thread_bridge(), timeout_sec=30.0)
+            tr = ModuleWorkspaceRunner(
+                bridge=_get_thread_bridge(),
+                timeout_sec=30.0,
+                mooncakes_cache_dir=sft_mooncakes_cache_dir,
+                allowed_external_deps=sft_allowed_external_deps,
+            )
             tls.sft_runner = tr
         return tr
 
@@ -2140,6 +2223,7 @@ def run_full_harvest(args: argparse.Namespace) -> dict[str, Any]:
                 pool=sft_pool,
                 bridge=t_bridge,
                 decontam_index=decontam_idx,
+                synthesize_spec_when_undocumented=sft_synth_undoc,
                 max_sft_tokens=DEFAULT_MAX_SFT_TOKENS,
                 max_mbti_tokens=DEFAULT_MAX_MBTI_TOKENS,
                 stats=mod_stats,
@@ -2155,11 +2239,44 @@ def run_full_harvest(args: argparse.Namespace) -> dict[str, Any]:
                 decontam_index=decontam_idx,
                 max_mutations_per_file=int(args.sft_max_mutations_per_file),
                 max_sft_tokens=DEFAULT_MAX_SFT_TOKENS,
+                rl_exclusive_clusters=rl_exclusive_clusters,
                 stats=mod_stats,
             )
+            extra_recs: list[SftRecord] = []
+            if sft_enable_c2t and sft_bundle.readonly_test_files:
+                extra_recs.extend(
+                    build_code_to_test_pairs(
+                        row,
+                        sft_bundle.impl_and_interface_files,
+                        sft_bundle.readonly_test_files,
+                        pool=sft_pool,
+                        bridge=t_bridge,
+                        decontam_index=decontam_idx,
+                        max_sft_tokens=DEFAULT_MAX_SFT_TOKENS,
+                        rl_exclusive_clusters=rl_exclusive_clusters,
+                        stats=mod_stats,
+                    )
+                )
+            if sft_enable_bugfix and sft_bundle.readonly_test_files:
+                extra_recs.extend(
+                    build_semantic_bugfix_pairs(
+                        row,
+                        sft_bundle.impl_and_interface_files,
+                        sft_bundle.readonly_test_files,
+                        pool=sft_pool,
+                        rl_exclusive_clusters=rl_exclusive_clusters,
+                        package_dir=mdir,
+                        module_runner=t_runner,
+                        bridge=t_bridge,
+                        decontam_index=decontam_idx,
+                        max_bugs_per_file=sft_max_bugs_per_file,
+                        max_sft_tokens=DEFAULT_MAX_SFT_TOKENS,
+                        stats=mod_stats,
+                    )
+                )
             payload = {
                 "candidate_id": cid,
-                "records": [serialize_sft_record(sr) for sr in (*doc_recs, *rep_recs)],
+                "records": [serialize_sft_record(sr) for sr in (*doc_recs, *rep_recs, *extra_recs)],
                 "hygiene_stats": mod_stats,
             }
         except Exception as exc:
@@ -2214,7 +2331,7 @@ def run_full_harvest(args: argparse.Namespace) -> dict[str, Any]:
         clean_sft_records.append(sr)
     all_sft_records, getter_ds_stats = downsample_mechanical_getters(
         clean_sft_records,
-        max_ratio=DEFAULT_MECHANICAL_GETTER_MAX_RATIO,
+        max_ratio=sft_max_getter_ratio,
         max_lines=DEFAULT_MECHANICAL_GETTER_MAX_LINES,
     )
     sft_hygiene_totals.update(getter_ds_stats)
@@ -2224,6 +2341,9 @@ def run_full_harvest(args: argparse.Namespace) -> dict[str, Any]:
     report["stage4_sft"] = {
         "elapsed_sec": round(time.perf_counter() - t_s4, 2),
         "eligible_modules_entered": len(accepted_sft_modules),
+        "retried_errors": sft_retried_errors,
+        "retried_empty": sft_retried_empty,
+        "max_getter_ratio": sft_max_getter_ratio,
         "dropped_layer4_antipattern": sft_dropped_l4,
         "hygiene_stats": dict(sft_hygiene_totals),
         "total_sft_records": len(all_sft_records),
