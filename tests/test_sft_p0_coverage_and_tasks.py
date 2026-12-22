@@ -590,7 +590,7 @@ def test_live_moon_multifile_sibling_context_and_verify_sft_records(tmp_path: Pa
     assert "pub(all) struct Pair" in doc_prompt
     assert "pub type RawId = Int" in doc_prompt
     doc_verify = verify_sft_records(doc_recs, pool)
-    assert doc_verify["total_verified"] == 1
+    assert doc_verify["verified_records"] == 1
 
     # 2. Real MbtCoreBridge + SnippetSandboxPool compiler_repair with cross-file context & partial-#cfg rescue
     rep_recs = build_compiler_repair_pairs(
@@ -614,7 +614,7 @@ def test_live_moon_multifile_sibling_context_and_verify_sft_records(tmp_path: Pa
     )
     assert any("clean_inc" in r.messages[-1]["content"] for r in rep_recs)
     rep_verify = verify_sft_records(rep_recs, pool)
-    assert rep_verify["total_verified"] == len(rep_recs)
+    assert rep_verify["verified_records"] == len(rep_recs)
 
 
 def test_code_to_test_gating_decontam_schema_and_audit(tmp_path: Path) -> None:
