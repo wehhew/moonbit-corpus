@@ -1,3 +1,3 @@
 """moonbit-corpus: MoonBit 1.0 CPT / SFT / RLVR corpus pipeline."""
 
-__version__ = "1.5.2"
+__version__ = "1.6.0"
