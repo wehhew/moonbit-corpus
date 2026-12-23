@@ -262,7 +262,7 @@ uv run mbcorpus export-hf --parquet-dir ./data/parquet --staging-dir ./data/hf_s
   author       = {wehhew},
   year         = {2026},
   howpublished = {\url{https://github.com/wehhew/moonbit-corpus}},
-  note         = {Dataset (v1.5.1): \url{https://huggingface.co/datasets/wehhew/moonbit-corpus}}
+  note         = {Dataset (v1.6.0): \url{https://huggingface.co/datasets/wehhew/moonbit-corpus}}
 }
 ```
 
