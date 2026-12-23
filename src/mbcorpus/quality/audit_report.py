@@ -10,7 +10,7 @@ Implements the complete 5-layer quality verification pipeline defined in
     blocks, `0` code lines `> 1000` chars (excluding Markdown prose), and `0` raw
     `inspect(..., content=...)` snapshot literals `> 1024` bytes.
   - Layer 3 (`layer3_distribution_and_isolation`): Exact `cpt_permissive` `repo_cluster_id`
-    token-share anti-dominance cap (`<= 8%`), 12-feature MoonBit 1.0 core syntax coverage
+    token-share anti-dominance cap (`<= 8%`), 15-feature MoonBit 1.0 core syntax coverage
     matrix across CPT + SFT + RLVR, exact `sha256` deduplication assertions, global
     cross-stage `(CPT | SFT) & RL == 0` cluster disjointness, `rl_train` vs `rl_val` ID
     disjointness, and optional `HoldoutDecontamIndex` zero-leakage verification.
@@ -51,6 +51,8 @@ from mbcorpus.builders.rl_builder import (
 from mbcorpus.builders.sft_builder import (
     DEFAULT_MAX_SFT_TOKENS,
     SftRecord,
+    TEST_VERIFIED_REQUIRED_SFT_TASK_TYPES,
+    VALID_SFT_TASK_TYPES,
     _strip_comments_and_strings_keep_layout,
     estimate_sft_messages_tokens,
     extract_moonbit_code_blocks,
@@ -86,6 +88,9 @@ CORE_SYNTAX_FEATURES: tuple[str, ...] = (
     "for_in_loop",
     "labeled_optional_params",
     "test_inspect_quickcheck",
+    "async_fn",
+    "view_types",
+    "lexmatch",
 )
 
 _FILE_SEGMENT_HEADER_RE = re.compile(
@@ -118,6 +123,10 @@ _BROKEN_CODE_SECTION_RE = re.compile(
     r"### Broken Code\s*\n(?P<fence>`{3,}|~{3,})[^\n]*\n.*?\n(?P=fence)",
     re.DOTALL,
 )
+_BUGGY_CODE_SECTION_RE = re.compile(
+    r"### Buggy Code\s*\n(?P<fence>`{3,}|~{3,})[^\n]*\n.*?\n(?P=fence)",
+    re.DOTALL,
+)
 _MBTI_INTERFACE_HEADER_RE = re.compile(
     r"(?m)^(?:// Generated using `moon info`|package \"[^\n\"]+\"|// (?:Values|Errors|Types and methods|Type aliases|Traits)\s*$)"
 )
@@ -142,6 +151,11 @@ _SYNTAX_LABELED_OPT_PARAMS_RE = re.compile(
 _SYNTAX_TEST_INSPECT_QC_SCUBBED_RE = re.compile(
     r'(?:\btest(?:[ \t]+"|[ \t]*\{)|\b(?:inspect|json_inspect|debug_inspect)[ \t]*\(|@[A-Za-z0-9_/-]*quickcheck\b|\bquickcheck\b)'
 )
+_SYNTAX_ASYNC_FN_RE = re.compile(
+    r"(?:\basync[ \t]+(?:fn|test)\b|@[A-Za-z0-9_/-]*async\b)"
+)
+_SYNTAX_VIEW_TYPES_RE = re.compile(r"\b(?:StringView|BytesView|ArrayView)\b")
+_SYNTAX_LEXMATCH_RE = re.compile(r"\blexmatch\b")
 
 
 def _normalize_lf(text: str) -> str:
@@ -398,7 +412,7 @@ def _count_syntax_features_in_code_views(
     mbt_views: Sequence[str],
     mbti_views: Sequence[str],
 ) -> dict[str, int]:
-    """Count occurrences of all 12 MoonBit 1.0 core syntax features across a document's code views."""
+    """Count occurrences of all 15 MoonBit 1.0 core syntax features across a document's code views."""
     counts: dict[str, int] = {feat: 0 for feat in CORE_SYNTAX_FEATURES}
     if mbti_views:
         counts["mbti_interface"] += len(mbti_views)
@@ -422,6 +436,9 @@ def _count_syntax_features_in_code_views(
         counts["test_inspect_quickcheck"] += len(
             _SYNTAX_TEST_INSPECT_QC_SCUBBED_RE.findall(scrubbed)
         )
+        counts["async_fn"] += len(_SYNTAX_ASYNC_FN_RE.findall(scrubbed))
+        counts["view_types"] += len(_SYNTAX_VIEW_TYPES_RE.findall(scrubbed))
+        counts["lexmatch"] += len(_SYNTAX_LEXMATCH_RE.findall(scrubbed))
 
     for raw_code in mbt_views:
         if _MBTI_INTERFACE_HEADER_RE.search(raw_code):
@@ -483,14 +500,19 @@ def _collect_syntax_views_sft(row: Mapping[str, Any]) -> tuple[list[str], list[s
                 mbt_views.append(content)
         elif role == "user":
             mbti_views.extend(_extract_fenced_blocks_by_lang(content, frozenset({"mbti"})))
-            if task_type != "compiler_repair":
-                mbt_views.extend(
-                    _extract_fenced_blocks_by_lang(content, frozenset({"moonbit", "mbt"}))
-                )
-            else:
+            if task_type == "compiler_repair":
                 without_broken = _BROKEN_CODE_SECTION_RE.sub("", content)
                 mbt_views.extend(
                     _extract_fenced_blocks_by_lang(without_broken, frozenset({"moonbit", "mbt"}))
+                )
+            elif task_type == "semantic_bugfix":
+                without_buggy = _BUGGY_CODE_SECTION_RE.sub("", content)
+                mbt_views.extend(
+                    _extract_fenced_blocks_by_lang(without_buggy, frozenset({"moonbit", "mbt"}))
+                )
+            else:
+                mbt_views.extend(
+                    _extract_fenced_blocks_by_lang(content, frozenset({"moonbit", "mbt"}))
                 )
 
     return mbt_views, mbti_views
@@ -649,13 +671,14 @@ def _audit_sft_record_layer4(row: Mapping[str, Any]) -> dict[str, list[str]]:
     # strictly auditing the initial task specification (`user[0]`).
     user_for_antipattern = user_texts[0] if (multiturn_repair and user_texts) else combined_user
 
-    # 1. Inspect SFT user prompt (excluding `compiler_repair` Broken Code and `.mbti` interface fences)
+    # 1. Inspect SFT user prompt (excluding `compiler_repair` Broken Code, `semantic_bugfix` Buggy Code, and `.mbti` interface fences)
     if combined_user.strip():
-        prompt_to_scan = (
-            _BROKEN_CODE_SECTION_RE.sub("", user_for_antipattern)
-            if task_type == "compiler_repair"
-            else user_for_antipattern
-        )
+        if task_type == "compiler_repair":
+            prompt_to_scan = _BROKEN_CODE_SECTION_RE.sub("", user_for_antipattern)
+        elif task_type == "semantic_bugfix":
+            prompt_to_scan = _BUGGY_CODE_SECTION_RE.sub("", user_for_antipattern)
+        else:
+            prompt_to_scan = user_for_antipattern
         sig_match = _TARGET_SIG_SECTION_RE.search(prompt_to_scan)
         ctx_match = _CONTEXT_DECL_SECTION_RE.search(prompt_to_scan)
         mbt_prompt_blocks = _extract_fenced_blocks_by_lang(
@@ -669,7 +692,12 @@ def _audit_sft_record_layer4(row: Mapping[str, Any]) -> dict[str, list[str]]:
             snippets_for_antipattern.append(sig_match.group("body"))
         if ctx_match:
             snippets_for_antipattern.append(ctx_match.group("body"))
-        if not snippets_for_antipattern and task_type not in ("compiler_repair", "verified_translation"):
+        if not snippets_for_antipattern and task_type not in (
+            "compiler_repair",
+            "verified_translation",
+            "code_to_test",
+            "semantic_bugfix",
+        ):
             unfenced_prompt = _FENCED_BLOCK_ANY_RE.sub("", prompt_to_scan)
             if unfenced_prompt.strip():
                 snippets_for_antipattern.append(unfenced_prompt)
@@ -935,6 +963,7 @@ def build_quality_report(
     sft_compile_ok_count = 0
     sft_test_bearing_count = 0
     sft_test_bearing_ok_count = 0
+    sft_total_test_verified_count = 0
     sft_legacy_bang_violations = 0
     sft_multiturn_count = 0
     sft_mechanical_getter_count = 0
@@ -949,13 +978,16 @@ def build_quality_report(
 
         task_type = str(r.get("task_type") or "")
         sft_task_counts[task_type] += 1
-        if task_type not in ("docstring_to_code", "compiler_repair", "verified_translation"):
+        if task_type not in VALID_SFT_TASK_TYPES:
             l1_violations.append(f"layer1:sft_permissive:invalid_task_type:{rec_id}:{task_type!r}")
 
         if r.get("compile_verified") is True:
             sft_compile_ok_count += 1
         else:
             l1_violations.append(f"layer1:sft_permissive:compile_unverified:{rec_id}")
+
+        if r.get("test_verified") is True:
+            sft_total_test_verified_count += 1
 
         msgs = [m for m in _to_python_list(r.get("messages")) if isinstance(m, Mapping)]
         est_tok = estimate_sft_messages_tokens(msgs)
@@ -997,7 +1029,7 @@ def build_quality_report(
             bool(_TOP_TEST_DECL_RE.search(_strip_comments_and_strings_keep_layout(blk)))
             for blk in assistant_blocks
         )
-        is_test_bearing = (task_type == "verified_translation") or has_inline_tests
+        is_test_bearing = (task_type in TEST_VERIFIED_REQUIRED_SFT_TASK_TYPES) or has_inline_tests
         if is_test_bearing:
             sft_test_bearing_count += 1
             if r.get("test_verified") is True:
@@ -1021,6 +1053,9 @@ def build_quality_report(
     )
     sft_mechanical_getter_share = (
         (sft_mechanical_getter_count / len(sft_rows)) if sft_rows else 0.0
+    )
+    sft_total_test_verified_share = (
+        (sft_total_test_verified_count / len(sft_rows)) if sft_rows else 0.0
     )
 
     # RLVR Layer 1 verification
@@ -1109,6 +1144,8 @@ def build_quality_report(
             "test_bearing_count": sft_test_bearing_count,
             "test_verified_count": sft_test_bearing_ok_count,
             "test_verified_rate": sft_test_rate,
+            "total_test_verified_count": sft_total_test_verified_count,
+            "total_test_verified_share": sft_total_test_verified_share,
             "legacy_bang_violation_count": sft_legacy_bang_violations,
             "mechanical_getter_count": sft_mechanical_getter_count,
             "mechanical_getter_share": sft_mechanical_getter_share,
@@ -1678,7 +1715,7 @@ def generate_spot_check_markdown(
     for r in sft_rows:
         sft_by_task[str(r.get("task_type") or "unknown")].append(r)
 
-    canonical_sft_order = ["docstring_to_code", "compiler_repair", "verified_translation"]
+    canonical_sft_order = list(VALID_SFT_TASK_TYPES)
     ordered_task_types = [t for t in canonical_sft_order if t in sft_by_task] + sorted(
         t for t in sft_by_task if t not in canonical_sft_order
     )

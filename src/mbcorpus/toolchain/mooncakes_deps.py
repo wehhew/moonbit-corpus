@@ -1407,6 +1407,42 @@ def resolve_or_extract_mooncakes_cache(
     return None, None
 
 
+def parse_allowed_external_deps_arg(
+    raw_value: str | Path | None,
+) -> frozenset[str] | None:
+    """Parse an external-dep allowlist from a JSON file path or comma-separated string.
+
+    JSON files may contain a list of module names (or `{ "module": ... }` entries) or a
+    mapping with `safe_allowed_external_deps`, `allowed_external_deps`, or `modules`.
+    """
+    if raw_value is None:
+        return None
+    raw_str = str(raw_value).strip()
+    if not raw_str:
+        return None
+    cand_path = Path(raw_str)
+    if cand_path.is_file():
+        loaded_wl = json.loads(read_text_bom_safe(cand_path))
+        if isinstance(loaded_wl, Mapping):
+            wl_items = (
+                loaded_wl.get("safe_allowed_external_deps")
+                or loaded_wl.get("allowed_external_deps")
+                or loaded_wl.get("modules")
+                or ()
+            )
+        elif isinstance(loaded_wl, list):
+            wl_items = loaded_wl
+        else:
+            wl_items = ()
+        return frozenset(
+            str(item.get("module") if isinstance(item, Mapping) else item).strip()
+            for item in wl_items
+            if (isinstance(item, Mapping) and item.get("module"))
+            or (isinstance(item, str) and item.strip())
+        )
+    return frozenset(tok.strip() for tok in raw_str.split(",") if tok.strip())
+
+
 __all__ = [
     "DEFAULT_ALLOWED_EXTERNAL_RL_DEPS",
     "MountedDepSpec",
@@ -1424,6 +1460,7 @@ __all__ = [
     "find_cached_dep_dir",
     "is_safe_dep_module_name",
     "load_manifest_allowed_modules",
+    "parse_allowed_external_deps_arg",
     "parse_moon_mod_external_deps",
     "parse_moon_pkg_imported_paths",
     "resolve_offline_mooncakes_deps",

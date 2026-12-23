@@ -79,7 +79,7 @@ HAS_MOON = _has_moon_toolchain()
 
 
 # ---------------------------------------------------------------------------
-# Rich deterministic fixture builders covering all 4 configs & 12 syntax features
+# Rich deterministic fixture builders covering all 4 configs & 15 syntax features
 # ---------------------------------------------------------------------------
 
 _RICH_SYNTAX_VARIETY_SNIPPETS: tuple[str, ...] = (
@@ -102,6 +102,10 @@ _RICH_SYNTAX_VARIETY_SNIPPETS: tuple[str, ...] = (
         "      false => next\n"
         "    }\n"
         "  }\n"
+        "}\n\n"
+        "///|\n"
+        "pub async fn refresh_counter(cfg~ : CounterConfig) -> Int {\n"
+        "  advance(cfg~)\n"
         "}\n"
     ),
     # 1: enum + type_newtype + trait_impl
@@ -123,6 +127,12 @@ _RICH_SYNTAX_VARIETY_SNIPPETS: tuple[str, ...] = (
         "    Lit(v) => v\n"
         "    Add(lhs, rhs) => lhs.eval_node() + rhs.eval_node()\n"
         "  }\n"
+        "}\n\n"
+        "///|\n"
+        "pub fn view_widths(s : StringView, b : BytesView, xs : ArrayView[Int]) -> Int {\n"
+        "  ignore(s)\n"
+        "  ignore(b)\n"
+        "  xs.length()\n"
         "}\n"
     ),
     # 2: pub_using + suberror_raise + try_catch
@@ -149,6 +159,12 @@ _RICH_SYNTAX_VARIETY_SNIPPETS: tuple[str, ...] = (
         "///|\n"
         "pub fn probe_result(n : Int) -> Result[Int, ParseLimitError] {\n"
         "  try? check_budget(n)\n"
+        "}\n\n"
+        "///|\n"
+        "pub fn scan_budget_tokens(src : String) -> Int {\n"
+        "  lexmatch src {\n"
+        "    _ => 0\n"
+        "  }\n"
         "}\n"
     ),
     # 3: for_in_loop + test_inspect_quickcheck
@@ -171,6 +187,10 @@ _RICH_SYNTAX_VARIETY_SNIPPETS: tuple[str, ...] = (
         'test "prefix_totals_snapshot_and_qc" {\n'
         '  inspect(prefix_totals([1, 2, 3]), content="[1, 3, 6]")\n'
         "  let _ = @quickcheck.samples(5)\n"
+        "}\n\n"
+        "///|\n"
+        'async test "prefix_totals_async_smoke" {\n'
+        "  ignore(prefix_totals([1]))\n"
         "}\n"
     ),
 )
@@ -758,7 +778,7 @@ def test_full_4config_staging_datasets_polars_and_reward_seam(tmp_path: Path) ->
             if hasattr(live_verifier, "close") and callable(live_verifier.close):
                 live_verifier.close()
 
-    # Verify `quality_report.json` (all 5 layers + all 12 MoonBit syntax features populated)
+    # Verify `quality_report.json` (all 5 layers + all 15 MoonBit syntax features populated)
     qr_json = json.loads(read_text_bom_safe(staging_res.quality_report_path))
     assert qr_json["passed_static_gates"] is True
     assert qr_json["ready_for_public_release"] is False
