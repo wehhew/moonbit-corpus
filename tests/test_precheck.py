@@ -148,7 +148,8 @@ def test_build_and_roundtrip_gzip_index_zero_source_leak(tmp_path: Path) -> None
     assert gz_path.is_file()
 
     # Verify zero raw source code text is serialized into the index
-    raw_json = gzip.open(gz_path, "rt", encoding="utf-8").read()
+    with gzip.open(gz_path, "rt", encoding="utf-8") as fh:
+        raw_json = fh.read()
     assert "binary_search_sorted" not in raw_json
     assert "compute_levenshtein_distance" not in raw_json
 

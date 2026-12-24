@@ -18,7 +18,7 @@ Key engineering guarantees:
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 import gc
 import json
 from pathlib import Path
@@ -645,7 +645,7 @@ class HfStagingConfig:
 
     dataset_name: str = "moonbit-corpus"
     moonc_version: str | None = None
-    audit_config: QualityAuditConfig = QualityAuditConfig()
+    audit_config: QualityAuditConfig = field(default_factory=QualityAuditConfig)
     require_passing_static_gates: bool = True
     allow_empty_splits: bool = False
     verify_after_write: bool = True
