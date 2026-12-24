@@ -14,7 +14,7 @@
 | **OpenCoder / RefineCode** (Huang et al., 2024/ACL 2025) | 130+ 语言特化启发式与 AST 过滤规则（剔除空壳、`hello world` 模板、低熵重复块）+ **小模型代理消融实验（Proxy Ablation）** | 专门针对 `mooncakes.io` 剔除 `moon new` 默认模板包、低信息熵重复文件、超大快照字面量；用 1.5B 小模型验证下游指标提升 |
 | **The Stack v2 & Stack-Edu** (BigCode / HuggingFace, 2024) | 严格 SPDX 与包内许可证溯源、近似去重（MinHash LSH）、教学与自包含信息密度评估 | 双重许可证核验 + MinHash 近重复剔除 + 统计文档注释率、类型签名密度与语言特性覆盖分布 |
 | **Qwen2.5-Coder** (Hui et al., 2024) | AST 对齐的 FIM（Fill-in-the-Middle）跨度构造、代码与通用语料防遗忘配比、执行验证合成 SFT | 基于 `moon ide gen-symbols` + `///|` 块边界生成零截断 FIM 跨度；给出 CPT 混合回放配比规范 |
-| **MultiPL-T / MG-Verilog / Lean-GitHub** (2024) | **编译器与单测闭环硬门控（Compiler-in-the-Loop）**：针对低资源/强类型语言，用真实编译器与测试过滤噪声 | 相比 Python/JS 网页语料无法编译，MoonBit 具备确定性工具链，全量训练代码强制过 `moonc v1.0.0-rc1+`（如 `rc2+`）检查 |
+| **MultiPL-T / MG-Verilog / Lean-GitHub** (2024) | **编译器与单测闭环硬门控（Compiler-in-the-Loop）**：针对低资源/强类型语言，用真实编译器与测试过滤噪声 | 相比 Python/JS 网页语料无法编译，MoonBit 具备确定性工具链，全量训练代码强制过 `moonc v1.0.0-rc1+` 检查 |
 | **No-Resource LLMs & SWE-AGI** (`arXiv:2606.16827`, `arXiv:2602.09447`, 2026) | 实证指出大模型写 MoonBit **67%–90% 失败源于语法错误**；两步评测集去污（符号 + $k$-gram）+ Base CPT 可将 McEval-Hard 从 `<1%` 提至 `>25%` | 锁定 4 套保留评测集做 15-gram + 测试字面量去污；将 **`compile@1`（一次编译通过率）** 列为一等验收指标 |
 
 ---
@@ -32,7 +32,7 @@ flowchart LR
 ```
 
 ### 第 1 层：编译器与测试预言机硬门控（Truth via Toolchain）
-这是 MoonBit 相比弱类型脚本语言最大的天然优势——不需要靠大模型“猜”代码对不对，直接由 `moonc v1.0.0-rc1+`（当前实测 `v1.0.0-rc2`）裁决：
+这是 MoonBit 相比弱类型脚本语言最大的天然优势——不需要靠大模型“猜”代码对不对，直接由 `moonc v1.0.0-rc1+` 裁决：
 - **CPT 代码层**：100% 入库源码文件必须属于 `tier1_verified`（原生通过 `moon check --frozen --deny-warn`）或 `tier2_migrated`（受限迁移断言宏后通过 `moon check`），并统一经过 `moon fmt` 格式化为唯一标准风格；**废弃 pre-1.0 语法（如 `f!(...)`、`moon.mod.json`）残留率强制为 `0%`**。
 - **CPT 文档层**：`.md` / `.mbt.md` 中提取或展开的每一个 MoonBit 代码围栏，均须通过沙箱池语法/编译检查，杜绝文档里的过时示例代码误导模型。
 - **SFT 指令层**：100% 助手回答中的代码块必须零警告通过 `moon check --deny-warn`；凡附带单元测试的任务（如跨语言翻译、测试生成）必须 100% 通过 `moon test`。
@@ -68,7 +68,7 @@ flowchart LR
 
 ### 第 4 层：1.0 惯用法反模式扫描与人工分层抽检
 1. **官方规范反模式打分（基于 `moonbitlang/moonbit-agent-guide`）**：
-   - 自动检测 SFT/CPT 高优子集中的典型反模式：例如 `a? : Int?`（无默认值的双重 `Option` 误用）、废弃 `f!(...)` / `try!` 调用、SFT/RL 漏网 `#cfg(...)` 条件编译属性、暴露 `internal/*` 具体类型、在 SFT 提示词中使用擦除了参数名的 `.mbti` 签名等——SFT/RL 中此类反模式检出率须为 `0%`（同时在 L1 分别汇报内联含测 `test_verified_count` 与全量 `total_test_verified_count` 消除统计歧义）。
+   - 自动检测 SFT/CPT 高优子集中的典型反模式：例如 `a? : Int?`（无默认值的双重 `Option` 误用）、废弃 `f!(...)` / 旧式 `f?(...)` 调用、SFT/RL 漏网 `#cfg(...)` 条件编译属性、暴露 `internal/*` 具体类型、在 SFT 提示词中使用擦除了参数名的 `.mbti` 签名等——SFT/RL 中此类反模式检出率须为 `0%`（同时在 L1 分别汇报内联含测 `test_verified_count` 与全量 `total_test_verified_count` 消除统计歧义）。
 2. **可读抽检视图（Human-in-the-Loop Spot Check）**：
    - 每次导出时随机分层抽取 CPT 20 个模块包、SFT 每类任务各 20 条、RLVR 20 道题，自动渲染为单文件 `data/reports/spot_check_samples.md`，供人工在 15 分钟内肉眼快速核验“题目描述与实现是否语义一致、排版是否干净、上下文拼接头是否自然”。
 
