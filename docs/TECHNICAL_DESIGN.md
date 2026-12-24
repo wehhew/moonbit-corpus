@@ -11,7 +11,7 @@
 ### 1. 环境实测事实
 - **MoonBit 原生语义库已就绪且优于 Python 生态**：
   - Python 端 PyPI 上的 `tree-sitter-moonbit==1.0.0` 发布于 `2025-03-17`（无 Windows wheel），实测对 MoonBit 1.0 RC1 的 `pub suberror`、`raise`、`using` 直接解析报错，反而放行已废弃的 `f!(...)` 语法。
-  - 反观 MoonBit 官方库 **`moonbitlang/parser@0.4.9`**、**`moonbitlang/lexer@0.4.5`** 与 **`moonbitlang/moon_config@0.4.6`** 在本地 `moonc v1.0.0-rc1` 下零错误直接编译通过，天然具备 100% 准确的 MoonBit 1.0 词法、AST、`.mbti` 接口与 `moon.mod`/`moon.pkg` 配置解析能力。
+  - 反观 MoonBit 官方库 **`moonbitlang/parser@0.4.9`**、**`moonbitlang/lexer@0.4.5`** 与 **`moonbitlang/moon_config@0.4.6`** 在本地 `moonc v1.0.0-rc1+`（当前 `rc2`）下零错误直接编译通过，天然具备 100% 准确的 MoonBit 1.0 词法、AST、`.mbti` 接口与 `moon.mod`/`moon.pkg` 配置解析能力。
 - **纯 MoonBit 跑全流程在当前机器与大模型生态中的客观短板**：
   - 当前宿主机未安装任何 C 编译器（`cl`、`gcc`、`clang`、`zig` 均缺失），无法链接 `--target native` 可执行文件及 OpenSSL TLS；而 `wasm` 后端（`moonrun.exe`）下 `moonbitlang/async` 为单核单线程协作式调度，跑 4,200+ 模块并发 IO 与子进程池效率受限。
   - 下游大模型训练生态 100% 绑定 Python：包括嵌套列式 Zstd Parquet（`pyarrow` / `polars`）、精确基座模型分词统计（`tokenizers`）、断点续传 LFS 上传（`huggingface_hub.HfApi`）、Win32 Job Object 内核级进程树强杀与内存限额（`ctypes`），以及 **`verl` / `TRL GRPOTrainer` / `OpenRLHF` 强制要求的 Python 端 `compute_score(...)` 奖励函数接口**。
@@ -162,7 +162,7 @@ moonbit-corpus/
 | `source_repo` | `string` | 上游模块名或 GitHub URL |
 | `source_version_or_sha` | `string` | 精确版本号或 Git Commit SHA |
 | `spdx_license` | `string` | 核验通过的 SPDX 表达式 |
-| `moonc_version` | `string` | 验证编译器版本（如 `v1.0.0-rc1+3c0520448`） |
+| `moonc_version` | `string` | 验证编译器版本（如 `v1.0.0-rc2+ca74ebe6d`） |
 | `quality_tier` | `string` | `tier1_verified` / `tier2_migrated` |
 | `sha256` | `string` | 内容 SHA-256 摘要 |
 

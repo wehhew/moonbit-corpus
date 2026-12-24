@@ -4141,7 +4141,7 @@ def verify_sft_records(
         "total_records": len(records),
         "verified_records": len(records),
         "total_code_blocks": total_blocks,
-        "zero_warning_compile_rate": 1.0 if records else 1.0,
+        "zero_warning_compile_rate": 1.0,
         "legacy_bang_count": 0,
         "double_option_count": 0,
         "task_type_counts": task_counts,
