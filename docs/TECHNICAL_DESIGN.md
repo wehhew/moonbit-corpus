@@ -118,9 +118,9 @@ moonbit-corpus/
   - `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`：超时或异常退出时连同子代 `moonc.exe` / `moonrun.exe` 一次性内核级销毁，零僵尸进程残留；
   - `JOB_OBJECT_LIMIT_JOB_MEMORY`：单任务内存上限 `1 GB`；
   - 异步管道读取器限制单次 `stdout` / `stderr` 最大捕获字节为 `1 MB`，超过立即终止进程（防御无限打印炸弹）。
-- **第三道防线（RLVR Wasm 引擎零权限策略）**：运行不可信模型生成的测试代码时，固定使用：
+- **第三道防线（RLVR Wasm 引擎零权限策略）**：运行不可信模型生成的测试代码时，固定使用单次编译+测试合一命令（总墙钟超时预算为 `compile_timeout_sec + test_timeout_sec`，默认 `2 × test_timeout_sec = 30s`，保证不低于旧两段式 `check + test` 预算）：
   ```powershell
-  moon -C <worker_dir> test --frozen --no-render --test-failure-json --target wasm --wasm-policy configs/empty_wasm_policy.json
+  moon -C <worker_dir> test --frozen --no-render --test-failure-json --deny-warn --target wasm --wasm-policy configs/empty_wasm_policy.json
   ```
   其中 `empty_wasm_policy.json` 内容为 `{}`，在 `moonrun` V8/Wasm 引擎层默认拒绝一切文件系统读写（无法偷读同目录的 `hidden_tests`）、环境变量（无法窃取 `HF_TOKEN`）、网络访问与子进程调用。
 
@@ -145,7 +145,7 @@ moonbit-corpus/
 ### 5. RLVR 防刷分判题协议
 1. **黑盒隔离挂载**：被测模型仅生成目标实现文件（如 `impl.mbt`），`public_tests` 与 `hidden_tests` 写入独立的黑盒测试文件 `rl_eval_test.mbt`（通过 `@pkg.target_fn(...)` 调用，防止模型重定义同名 `assert_eq` / `inspect`）。
 2. **`mbt_core/anticheat` 静态拦截**：凡 `impl.mbt` 中出现任何 `test` 块（防止注入假测试稀释通过率）、`fn init`、`extern` 外部函数、或编译器警告抑制属性，直接判 **`0.0` 分**。
-3. **结构化结果核验**：预先用 `moon test --outline` 记录预期测试条目总数 $K$；判题时必须满足进程 `returncode == 0`、`--test-failure-json` 无失败项、且实际运行测试数精确等于 $K$（绝不从 `stdout` 正则匹配文本，彻底免疫 `println("Total tests: 999...")` 伪造攻击）。
+3. **结构化单步结果核验与 `#skip` / 伪造防线**：预期测试条目数 $K$ 严格来源于题目构建期固化的 `expected_test_count`（由 `moon test --outline` 生成），或当 `expected_test_count` 未显式传入时由首次 `moon test --outline` 写入进程内 `_outline_lru` 缓存（绝不信任未验真 `stdout` 作为 $K$ 真源）；判题时通过单次 `moon test --frozen --no-render --test-failure-json --deny-warn` 执行，并同时强制满足：① 进程 `returncode == 0` 且无运行时崩溃标记；② `--test-failure-json` 无任何失败项；③ `stdout` **最后一行非空输出**严格锚定匹配 `moon test` 最终汇总 `Total tests: N, passed: P, failed: F[, skipped: S].`，且 `N == K > 0`、`P == N`、`F == 0`、`S == 0`（严堵 `#skip` 跳测与 0 测空过；前置 `println("Total tests: ...")` 既会被 `mbt_core/anticheat` 静态拦截，即便拆分字符串绕过静态匹配也会被 `moon test` 真实末行汇总及 `returncode != 0` 一致性校验彻底否决）。单次调用沿用合并超时预算 `compile_timeout_sec + test_timeout_sec`（默认 `2 × test_timeout_sec`），仅在极少见的超时分支补跑一次轻量 `moon check --no-mbti` 以精确区分 `compile_passed`（超时奖励仍恒为 `0.0`）。
 4. **奖励值定义**：默认采用 GRPO 标准严格二值奖励（全通过且零作弊 $= 1.0$，否则 $= 0.0$）；若开启可选课程塑形，编译零警告上限设为 `0.05` 且含 `abort`/`panic` 桩代码时强制归零。
 
 ---

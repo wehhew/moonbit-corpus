@@ -823,6 +823,21 @@ def load_predictions_jsonl(
     return read_jsonl(path)
 
 
+_HARD_COMPILE_ERROR_DIAG_RE = re.compile(
+    r"(?m)^[^\r\n]+:\d+:\d+(?:-\d+:\d+)?[ \t]+\[E?[1-9]\d{3,}\][ \t]+(?!Error[ \t]+Warning\b|Warning\b)"
+)
+
+
+def _is_definitely_hard_compile_error(stderr: str) -> bool:
+    """Return True only when `--no-render` diagnostics contain a real non-warning error (`[E1000+]`).
+
+    Conservative fail-safe: returns False for warning-only failures (`[E0xxx] Error Warning (...)`)
+    or unrecognized/empty diagnostic formats so `_verify_assembled_and_strict` safely falls back
+    to `deny_warn=False`.
+    """
+    return bool(stderr and _HARD_COMPILE_ERROR_DIAG_RE.search(stderr))
+
+
 def _verify_assembled_and_strict(
     task: HoldoutBenchmarkTask,
     target_fn: str | None,
@@ -832,8 +847,9 @@ def _verify_assembled_and_strict(
     """Semantically equivalent fast path for `(compile@1, strict_compile@1, pass@k)`.
 
     - When `strict_impl == assembled` (entry is already `pub` or no target fn), try
-      `deny_warn=True` first so clean completions finish in a single `moon test` run;
-      only fall back to `deny_warn=False` if compilation failed (e.g. warning-only).
+      `deny_warn=True` first so clean completions AND hard compile errors finish in a
+      single `moon test` run; only fall back to `deny_warn=False` when compilation failed
+      without a confirmed hard non-warning error (e.g. warning-only failure).
     - When `strict_impl != assembled` (Devy1 private `fn` promoted to `pub fn`), run
       functional `verify_submission(..., deny_warn=False)` once, and if it compiles,
       run a single `check_impl_only(strict_impl, deny_warn=True)` (`moon check --no-mbti
@@ -852,7 +868,12 @@ def _verify_assembled_and_strict(
         )
         if ev_strict.compile_passed:
             return ev_strict, True
-        if not ev_strict.anticheat_passed or ev_strict.timed_out or ev_strict.output_truncated:
+        if (
+            not ev_strict.anticheat_passed
+            or ev_strict.timed_out
+            or ev_strict.output_truncated
+            or _is_definitely_hard_compile_error(ev_strict.stderr)
+        ):
             return ev_strict, False
         ev = pool.verify_submission(
             task_id=task.task_id,

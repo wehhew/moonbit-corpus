@@ -29,6 +29,7 @@ from mbcorpus.toolchain.module_runner import ModuleWorkspaceRunner
 from mbcorpus.toolchain.snippet_pool import (
     MoonTestSummary,
     SnippetSandboxPool,
+    extract_authentic_moon_test_summary,
     parse_moon_test_summary,
 )
 
@@ -63,6 +64,25 @@ def test_parse_moon_test_summary_handles_pass_fail_skip_zero_and_spoof() -> None
     )
     assert parse_moon_test_summary(spoofed) == MoonTestSummary(total=2, passed=1, failed=1, skipped=0)
 
+    # Final-line-only enforcement: earlier spoofed line followed by failure JSON (no trailing summary) -> None
+    spoofed_trailing_json = (
+        "Total tests: 2, passed: 2, failed: 0.\n"
+        '{"package":"sandbox/eval","test_name":"t1","message":"FAILED"}\n'
+    )
+    assert parse_moon_test_summary(spoofed_trailing_json) is None
+
+    # Exit-code consistency: non-zero rc with failed==0 and skipped==0 -> untrusted spoof -> None
+    assert (
+        extract_authentic_moon_test_summary("Total tests: 99, passed: 99, failed: 0.\n", "", returncode=1)
+        is None
+    )
+    assert extract_authentic_moon_test_summary(
+        "Total tests: 2, passed: 2, failed: 0.\n", "", returncode=0
+    ) == MoonTestSummary(total=2, passed=2, failed=0, skipped=0)
+    assert extract_authentic_moon_test_summary(
+        "Total tests: 2, passed: 1, failed: 1.\n", "", returncode=2
+    ) == MoonTestSummary(total=2, passed=1, failed=1, skipped=0)
+
     # Compile diagnostics (no summary line) -> None
     assert parse_moon_test_summary(
         "impl.mbt:1:1-1:5 [E4014] Expr Type Mismatch\n"
@@ -79,9 +99,11 @@ def test_live_single_pass_sandbox_blocks_skip_zero_mismatch_spoof_and_stack_over
 
     orig_run = sp_mod.run_bounded_subprocess
     subproc_cmds: list[list[str]] = []
+    subproc_timeouts: list[float] = []
 
     def _counting_run(cmd: list[str], *args: Any, **kwargs: Any):
         subproc_cmds.append(list(cmd))
+        subproc_timeouts.append(float(kwargs.get("timeout_sec", 0.0)))
         return orig_run(cmd, *args, **kwargs)
 
     monkeypatch.setattr(sp_mod, "run_bounded_subprocess", _counting_run)
@@ -93,7 +115,9 @@ def test_live_single_pass_sandbox_blocks_skip_zero_mismatch_spoof_and_stack_over
     )
 
     # 1. Passing single-pass call spawns EXACTLY 1 `moon test` subprocess (no `check` or `--outline`)
+    #    and preserves combined `compile_timeout_sec + test_timeout_sec` wall-clock budget.
     subproc_cmds.clear()
+    subproc_timeouts.clear()
     res_ok = shared_sandbox_pool.verify_submission(
         task_id="b3_single_pass_ok",
         impl_code=good_impl,
@@ -110,6 +134,41 @@ def test_live_single_pass_sandbox_blocks_skip_zero_mismatch_spoof_and_stack_over
     assert len(subproc_cmds) == 1
     assert "test" in subproc_cmds[0]
     assert "--deny-warn" in subproc_cmds[0]
+    assert subproc_timeouts[0] == pytest.approx(shared_sandbox_pool.single_pass_timeout_sec)
+    assert shared_sandbox_pool.single_pass_timeout_sec == pytest.approx(
+        shared_sandbox_pool.compile_timeout_sec + shared_sandbox_pool.test_timeout_sec
+    )
+
+    # 1b. When `expected_test_count=None`, authentic `--outline` runs ONCE to lock K into `_outline_lru`,
+    #     and subsequent submissions for the same test suite execute in 1 single `moon test` subprocess!
+    subproc_cmds.clear()
+    fresh_tests = '///|\ntest "b3_ol_1" { assert_eq(@eval.batch3_inc(7), 8) }\n'
+    res_ol1 = shared_sandbox_pool.verify_submission(
+        task_id="b3_outline_cache_1",
+        impl_code=good_impl,
+        test_code=fresh_tests,
+        expected_test_count=None,
+        enforce_anticheat=True,
+        deny_warn=True,
+    )
+    assert res_ol1.tests_passed is True
+    assert res_ol1.expected_test_count == 1
+    assert any("--outline" in c for c in subproc_cmds)
+
+    subproc_cmds.clear()
+    alt_good_impl = "///|\npub fn batch3_inc(x : Int) -> Int {\n  1 + x\n}\n"
+    res_ol2 = shared_sandbox_pool.verify_submission(
+        task_id="b3_outline_cache_2",
+        impl_code=alt_good_impl,
+        test_code=fresh_tests,
+        expected_test_count=None,
+        enforce_anticheat=True,
+        deny_warn=True,
+    )
+    assert res_ol2.tests_passed is True
+    assert res_ol2.expected_test_count == 1
+    assert len(subproc_cmds) == 1
+    assert "--outline" not in subproc_cmds[0]
 
     # 2. `#skip` in test suite MUST be rejected (`skipped_test_detected`, reward == 0.0)
     skip_tests = (
@@ -206,13 +265,18 @@ def test_live_single_pass_sandbox_blocks_skip_zero_mismatch_spoof_and_stack_over
     assert res_overflow.reward == 0.0
 
     # 7. RlvrRewardVerifier also blocks `#skip` even under `curriculum_shaped` mode (0.0, not 0.05!)
+    #    and preserves combined `compile_timeout_sec + test_timeout_sec` budget + `compile_passed=True` on timeout!
     cfg = RewardVerifierConfig(
         pool_size=1,
         pool_dir=tmp_path / "rlvr_skip_pool",
+        test_timeout_sec=1.5,
+        compile_timeout_sec=1.5,
         reward_mode="curriculum_shaped",
         curriculum_compile_bonus=0.05,
         repo_root=REPO_ROOT,
     )
+    assert cfg.effective_compile_timeout_sec == 1.5
+    assert cfg.single_pass_timeout_sec == 3.0
     with RlvrRewardVerifier(config=cfg, bridge=shared_mbt_bridge) as verifier:
         r_skip = verifier.verify(
             good_impl,
@@ -226,6 +290,20 @@ def test_live_single_pass_sandbox_blocks_skip_zero_mismatch_spoof_and_stack_over
         assert r_skip.anticheat_passed is False
         assert "skipped_test_detected" in r_skip.anticheat_violations
         assert r_skip.reward == 0.0
+
+        # Infinite loop: valid syntax compiles cleanly before timing out -> compile_passed=True, timed_out=True, reward=0.0!
+        inf_impl = "///|\npub fn batch3_inc(x : Int) -> Int {\n  let _ = x\n  while true {}\n  0\n}\n"
+        r_to = verifier.verify(
+            inf_impl,
+            task_id="rlvr_b3_inf_timeout",
+            public_tests=good_tests,
+            expected_test_count=2,
+            reward_mode="curriculum_shaped",
+        )
+        assert r_to.timed_out is True
+        assert r_to.compile_passed is True
+        assert r_to.tests_passed is False
+        assert r_to.reward == 0.0
 
 
 def test_concurrent_worker_pool_warmup_runs_in_parallel(
@@ -346,6 +424,19 @@ def test_eval_harness_fast_path_eliminates_double_test_execution_both_branches(
     assert rep_a3.pass_at_1 == 0.0
     assert len(spy_a3.verify_calls) == 1
 
+    # Branch A4 (`strict_impl == assembled`, real type error): NO redundant fallback, 1 call only!
+    spy_a4 = _CountingSpyPool(shared_sandbox_pool)
+    rep_a4 = evaluate_predictions(
+        [pub_task],
+        {pub_task.task_id: ['  let _ = x\n  "wrong_type"\n}']},
+        spy_a4,  # type: ignore[arg-type]
+    )
+    assert rep_a4.compile_at_1 == 0.0
+    assert rep_a4.strict_compile_at_1 == 0.0
+    assert rep_a4.pass_at_1 == 0.0
+    assert len(spy_a4.verify_calls) == 1
+    assert spy_a4.verify_calls[0]["deny_warn"] is True
+
     # Branch B1 (`strict_impl != assembled`, Devy1 private fn, clean):
     # EXACTLY 1 verify_submission(deny_warn=False) + 1 check_impl_only(strict_impl, deny_warn=True)
     spy_b1 = _CountingSpyPool(shared_sandbox_pool)
@@ -407,6 +498,8 @@ def test_mbt_bridge_mtime_build_cache_hits_and_invalidates_on_edit_or_delete(
 ) -> None:
     import mbcorpus.mbt_bridge as mb_mod
 
+    # Isolate global build cache dict so this unit test never evicts the real repo cache mid-session
+    monkeypatch.setattr(mb_mod, "_BUILT_WASM_CACHE", {})
     clear_mbt_core_build_cache()
     src_core = tmp_path / "mbt_core"
     (src_core / "cmd" / "main").mkdir(parents=True)
@@ -540,6 +633,82 @@ def test_mbt_bridge_256_item_chunk_and_trl_reward_func_batches_anticheat(
     assert single_ac_calls == 0
     assert batch_call_sizes == [len(completions)]
 
+    # 3. `trl_reward_func` with `cache_capacity=0` + scaffold configs + duplicate completions:
+    #    must make ZERO redundant per-item `inspect_mod`/`inspect_pkg`/`scan_anticheat` calls!
+    b_zero = MbtCoreBridge(repo_root=REPO_ROOT, cache_capacity=0)
+    b_zero._wasm_path = shared_mbt_bridge.ensure_built()
+    zero_single_calls = {"ac": 0, "mod": 0, "pkg": 0}
+    zero_batch_sizes: list[int] = []
+    orig_z_batch = b_zero.execute_batch
+
+    def _spy_z_batch(reqs: list[dict[str, Any]], *args: Any, **kwargs: Any):
+        zero_batch_sizes.append(len(reqs))
+        return orig_z_batch(reqs, *args, **kwargs)
+
+    monkeypatch.setattr(b_zero, "execute_batch", _spy_z_batch)
+    monkeypatch.setattr(
+        b_zero,
+        "scan_anticheat",
+        lambda *a, **kw: zero_single_calls.__setitem__("ac", zero_single_calls["ac"] + 1) or {},
+    )
+    monkeypatch.setattr(
+        b_zero,
+        "inspect_mod",
+        lambda *a, **kw: zero_single_calls.__setitem__("mod", zero_single_calls["mod"] + 1) or {},
+    )
+    monkeypatch.setattr(
+        b_zero,
+        "inspect_pkg",
+        lambda *a, **kw: zero_single_calls.__setitem__("pkg", zero_single_calls["pkg"] + 1) or {},
+    )
+
+    sc_gt = {
+        "task_id": "b3_trl_scaf",
+        "target_file": "impl.mbt",
+        "public_tests": tests_bb,
+        "expected_test_count": 2,
+        "scaffold_files": {
+            "moon.mod": 'name = "sandbox/eval"\nversion = "0.1.0"\n',
+            "moon.pkg": "",
+        },
+    }
+    dup_good = "pub fn b3_add1(x : Int) -> Int { x + 1 }\n"
+    cfg_z = RewardVerifierConfig(pool_size=1, pool_dir=tmp_path / "trl_zero_cache_pool", repo_root=REPO_ROOT)
+    with RlvrRewardVerifier(config=cfg_z, bridge=b_zero) as v_zero:
+        scores_z = trl_reward_func(
+            prompts=["p", "p", "p"],
+            completions=[dup_good, dup_good, "pub fn b3_add1(x : Int) -> Int { x + 99 }\n"],
+            ground_truth=[sc_gt, sc_gt, sc_gt],
+            verifier=v_zero,
+        )
+    assert scores_z == [1.0, 1.0, 0.0]
+    assert zero_single_calls == {"ac": 0, "mod": 0, "pkg": 0}
+    # 2 unique completions + 1 moon.mod + 1 moon.pkg = 4 items in ONE batch
+    assert zero_batch_sizes == [4]
+
+    # 4. Duck-typed custom verifier without `_execution_backend` must NOT raise AttributeError
+    class _DuckVerifier:
+        class _Cfg:
+            pool_size = 1
+
+        config = _Cfg()
+
+        def verify_task(self, sol: str, gt: Any, extra: Any = None):
+            _ = (sol, gt, extra)
+
+            class _R:
+                reward = 1.0
+
+            return _R()
+
+    duck_scores = trl_reward_func(
+        prompts=["p", "p"],
+        completions=["c1", "c2"],
+        ground_truth=[{"task_id": "d1", "public_tests": "t"}, {"task_id": "d2", "public_tests": "t"}],
+        verifier=_DuckVerifier(),  # type: ignore[arg-type]
+    )
+    assert duck_scores == [1.0, 1.0]
+
 
 # ==============================================================================
 # 4. `--no-mbti`, `docs_builder` Check-Only, `--no-render` Diagnostics & CI Node 24
@@ -627,3 +796,8 @@ def test_ci_workflow_upgraded_to_node24_and_empty_wasm_policy_untouched() -> Non
 
     policy_raw = (REPO_ROOT / "configs" / "empty_wasm_policy.json").read_text(encoding="utf-8")
     assert json.loads(policy_raw) == {}
+
+    tech_doc = (REPO_ROOT / "docs" / "TECHNICAL_DESIGN.md").read_text(encoding="utf-8")
+    assert "绝不从 `stdout` 正则匹配文本" not in tech_doc
+    assert "compile_timeout_sec + test_timeout_sec" in tech_doc
+    assert "Total tests: N, passed: P, failed: F[, skipped: S]." in tech_doc

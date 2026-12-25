@@ -40,8 +40,8 @@ from mbcorpus.toolchain.mooncakes_deps import (
     unmount_worker_mooncakes,
 )
 from mbcorpus.toolchain.snippet_pool import (
+    extract_authentic_moon_test_summary,
     has_moon_test_runtime_crash,
-    parse_moon_test_summary,
     resolve_sandbox_wasm_target,
 )
 from mbcorpus.toolchain.win_job import run_bounded_subprocess
@@ -191,6 +191,7 @@ class RewardVerifierConfig:
 
     pool_size: int = 4
     test_timeout_sec: float = 15.0
+    compile_timeout_sec: float | None = None
     memory_limit_mb: int = 1024
     max_output_bytes: int = 1_048_576
     lru_cache_size: int = 4096
@@ -209,6 +210,10 @@ class RewardVerifierConfig:
             raise ValueError(f"pool_size must be >= 1, got {self.pool_size}")
         if self.test_timeout_sec <= 0:
             raise ValueError(f"test_timeout_sec must be > 0, got {self.test_timeout_sec}")
+        if self.compile_timeout_sec is not None and self.compile_timeout_sec <= 0:
+            raise ValueError(
+                f"compile_timeout_sec must be > 0 when set, got {self.compile_timeout_sec}"
+            )
         if self.memory_limit_mb <= 0:
             raise ValueError(f"memory_limit_mb must be > 0, got {self.memory_limit_mb}")
         if self.max_output_bytes <= 0:
@@ -243,6 +248,20 @@ class RewardVerifierConfig:
             allow_non_empty=self.allow_non_empty_wasm_policy,
         )
         object.__setattr__(self, "wasm_policy_path", validated_policy)
+
+    @property
+    def effective_compile_timeout_sec(self) -> float:
+        """Per-invocation compile/outline timeout budget (defaults to `test_timeout_sec`)."""
+        return (
+            float(self.compile_timeout_sec)
+            if self.compile_timeout_sec is not None
+            else float(self.test_timeout_sec)
+        )
+
+    @property
+    def single_pass_timeout_sec(self) -> float:
+        """Combined compile + test wall-clock budget for single-pass `moon test`."""
+        return self.effective_compile_timeout_sec + float(self.test_timeout_sec)
 
     @classmethod
     def from_yaml(
@@ -310,6 +329,8 @@ class RewardVerifierConfig:
             "pool_dir": default_pool_dir,
             "repo_root": root,
         }
+        if rl_sec.get("compile_timeout_sec") is not None:
+            params["compile_timeout_sec"] = float(rl_sec["compile_timeout_sec"])
         if rl_sec.get("mooncakes_cache_dir"):
             params["mooncakes_cache_dir"] = Path(str(rl_sec["mooncakes_cache_dir"]))
         if rl_sec.get("allowed_external_deps") is not None:
@@ -1113,23 +1134,36 @@ class RlvrRewardVerifier:
     def _pre_scan_anticheat_batch(
         self,
         items: Sequence[tuple[int, str, str, Mapping[str, str]]],
-    ) -> dict[int, dict[str, Any]]:
+    ) -> tuple[dict[int, dict[str, Any]], dict[tuple[str, str, str], dict[str, Any]]]:
         """Batch-scan `mbt_core` anti-cheat + scaffold configs in a single `execute_batch` call."""
         if not items:
-            return {}
+            return {}, {}
         bridge = self._ensure_bridge_initialized()
         batch_reqs: list[dict[str, Any]] = []
+        ac_key_to_indices: dict[tuple[str, str], list[int]] = {}
+        ac_id_to_key: dict[str, tuple[str, str]] = {}
+        sc_id_to_key: dict[str, tuple[str, str, str]] = {}
         seen_scaffolds: set[tuple[str, str, str]] = set()
+
         for idx, norm_target_file, extracted_code, clean_scaffolds in items:
-            batch_reqs.append(
-                {
-                    "id": f"ac:{idx}",
-                    "op": "anticheat",
-                    "filename": norm_target_file,
-                    "content": extracted_code,
-                    "allow_abort": False,
-                }
-            )
+            ac_key = (norm_target_file, extracted_code)
+            waiters = ac_key_to_indices.get(ac_key)
+            if waiters is None:
+                ac_key_to_indices[ac_key] = [idx]
+                rid = f"ac:{len(ac_id_to_key)}"
+                ac_id_to_key[rid] = ac_key
+                batch_reqs.append(
+                    {
+                        "id": rid,
+                        "op": "anticheat",
+                        "filename": norm_target_file,
+                        "content": extracted_code,
+                        "allow_abort": False,
+                    }
+                )
+            else:
+                waiters.append(idx)
+
             for sc_path, sc_content in clean_scaffolds.items():
                 sc_name = PurePosixPath(sc_path).name
                 if sc_name in ("moon.mod", "moon.mod.json"):
@@ -1141,9 +1175,11 @@ class RlvrRewardVerifier:
                 sc_key = (op, sc_name, sc_content)
                 if sc_key not in seen_scaffolds:
                     seen_scaffolds.add(sc_key)
+                    sid = f"sc:{len(seen_scaffolds)}"
+                    sc_id_to_key[sid] = sc_key
                     batch_reqs.append(
                         {
-                            "id": f"sc:{len(seen_scaffolds)}",
+                            "id": sid,
                             "op": op,
                             "filename": sc_name,
                             "content": sc_content,
@@ -1151,12 +1187,18 @@ class RlvrRewardVerifier:
                     )
 
         responses = bridge.execute_batch(batch_reqs)
-        out: dict[int, dict[str, Any]] = {}
+        ac_out: dict[int, dict[str, Any]] = {}
+        sc_out: dict[tuple[str, str, str], dict[str, Any]] = {}
         for resp in responses:
             rid = str(resp.get("id") or "")
-            if rid.startswith("ac:") and resp.get("ok") and isinstance(resp.get("result"), dict):
-                out[int(rid[3:])] = resp["result"]
-        return out
+            if not (resp.get("ok") and isinstance(resp.get("result"), dict)):
+                continue
+            if rid in ac_id_to_key:
+                for orig_idx in ac_key_to_indices[ac_id_to_key[rid]]:
+                    ac_out[orig_idx] = resp["result"]
+            elif rid in sc_id_to_key:
+                sc_out[sc_id_to_key[rid]] = resp["result"]
+        return ac_out, sc_out
 
     def _lookup_outline_lru(self, key: str) -> int | None:
         with self._outline_cache_lock:
@@ -1291,7 +1333,7 @@ class RlvrRewardVerifier:
             cmd.append(pkg_selector)
         res = run_bounded_subprocess(
             cmd,
-            timeout_sec=self.config.test_timeout_sec,
+            timeout_sec=self.config.effective_compile_timeout_sec,
             memory_limit_mb=self.config.memory_limit_mb,
             max_output_bytes=self.config.max_output_bytes,
             scrub_sensitive_env=True,
@@ -1316,6 +1358,7 @@ class RlvrRewardVerifier:
         blackbox: bool,
         py_violations: list[str],
         precomputed_anticheat: Mapping[str, Any] | None = None,
+        precomputed_scaffold_configs: Mapping[tuple[str, str, str], Mapping[str, Any]] | None = None,
     ) -> BackendExecutionOutcome:
         bridge = self._ensure_bridge_initialized()
 
@@ -1342,7 +1385,12 @@ class RlvrRewardVerifier:
         for sc_path, sc_content in clean_scaffolds.items():
             sc_name = PurePosixPath(sc_path).name
             if sc_name in ("moon.mod", "moon.mod.json"):
-                mod_rep = bridge.inspect_mod(sc_name, sc_content)
+                sc_key = ("inspect_mod", sc_name, sc_content)
+                mod_rep = (
+                    precomputed_scaffold_configs[sc_key]
+                    if (precomputed_scaffold_configs is not None and sc_key in precomputed_scaffold_configs)
+                    else bridge.inspect_mod(sc_name, sc_content)
+                )
                 if (
                     mod_rep.get("has_dangerous_hooks")
                     or mod_rep.get("dangerous_reasons")
@@ -1359,7 +1407,12 @@ class RlvrRewardVerifier:
                         anticheat_violations=["quarantined_scaffold_build_hook"],
                     )
             elif sc_name in ("moon.pkg", "moon.pkg.json"):
-                pkg_rep = bridge.inspect_pkg(sc_name, sc_content)
+                sc_key = ("inspect_pkg", sc_name, sc_content)
+                pkg_rep = (
+                    precomputed_scaffold_configs[sc_key]
+                    if (precomputed_scaffold_configs is not None and sc_key in precomputed_scaffold_configs)
+                    else bridge.inspect_pkg(sc_name, sc_content)
+                )
                 if (
                     pkg_rep.get("has_dangerous_hooks")
                     or pkg_rep.get("dangerous_reasons")
@@ -1491,14 +1544,41 @@ class RlvrRewardVerifier:
 
             tst = run_bounded_subprocess(
                 test_cmd,
-                timeout_sec=self.config.test_timeout_sec,
+                timeout_sec=self.config.single_pass_timeout_sec,
                 memory_limit_mb=self.config.memory_limit_mb,
                 max_output_bytes=self.config.max_output_bytes,
                 scrub_sensitive_env=True,
             )
             if tst.timed_out:
+                check_cmd = [
+                    str(self._moon_bin),
+                    "-C",
+                    str(wdir_resolved),
+                    "check",
+                    "--frozen",
+                    "--no-mbti",
+                    "--deny-warn",
+                    "--target",
+                    wasm_target,
+                ]
+                if not blackbox:
+                    check_cmd.extend(["--warn-list", "-test_unqualified_package"])
+                if pkg_selector:
+                    check_cmd.append(pkg_selector)
+                chk_probe = run_bounded_subprocess(
+                    check_cmd,
+                    timeout_sec=min(self.config.effective_compile_timeout_sec, 5.0),
+                    memory_limit_mb=self.config.memory_limit_mb,
+                    max_output_bytes=self.config.max_output_bytes,
+                    scrub_sensitive_env=True,
+                )
+                compiled_before_timeout = (
+                    chk_probe.returncode == 0
+                    and not chk_probe.timed_out
+                    and not chk_probe.output_truncated
+                )
                 return BackendExecutionOutcome(
-                    compile_passed=False,
+                    compile_passed=compiled_before_timeout,
                     tests_passed=False,
                     anticheat_passed=True,
                     timed_out=True,
@@ -1510,7 +1590,11 @@ class RlvrRewardVerifier:
                 )
 
             runtime_crash = has_moon_test_runtime_crash(tst.stderr)
-            summary = None if runtime_crash else parse_moon_test_summary(tst.stdout)
+            summary = extract_authentic_moon_test_summary(
+                tst.stdout,
+                tst.stderr,
+                tst.returncode,
+            )
             failures = self._parse_failure_json(tst.stdout + "\n" + tst.stderr)
 
             if tst.output_truncated:
@@ -1586,15 +1670,8 @@ class RlvrRewardVerifier:
                     stderr=tst.stderr or tst.stdout,
                 )
 
-            target_expected = (
-                int(expected_test_count)
-                if expected_test_count is not None
-                else (cached_outline if cached_outline is not None else summary.total)
-            )
-            if expected_test_count is None and cached_outline is None and summary.total > 0:
-                self._store_outline_lru(outline_key, summary.total)
-
-            if target_expected <= 0 or summary.total != target_expected:
+            if summary.total <= 0:
+                target_expected = int(expected_test_count) if expected_test_count is not None else 0
                 return BackendExecutionOutcome(
                     compile_passed=True,
                     tests_passed=False,
@@ -1603,12 +1680,32 @@ class RlvrRewardVerifier:
                     output_truncated=False,
                     returncode=-3,
                     expected_test_count=target_expected,
+                    executed_outline_count=0,
+                    anticheat_violations=["outline_test_count_mismatch"],
+                    stderr=f"Expected {target_expected} tests in outline, got 0",
+                )
+
+            if expected_test_count is not None and (
+                int(expected_test_count) <= 0 or summary.total != int(expected_test_count)
+            ):
+                exp_int = int(expected_test_count)
+                return BackendExecutionOutcome(
+                    compile_passed=True,
+                    tests_passed=False,
+                    anticheat_passed=False,
+                    timed_out=False,
+                    output_truncated=False,
+                    returncode=-3,
+                    expected_test_count=exp_int,
                     executed_outline_count=summary.total,
                     anticheat_violations=["outline_test_count_mismatch"],
-                    stderr=f"Expected {target_expected} tests in outline, got {summary.total}",
+                    stderr=f"Expected {exp_int} tests in outline, got {summary.total}",
                 )
 
             if summary.skipped > 0 or (summary.passed + summary.failed != summary.total):
+                target_expected = (
+                    int(expected_test_count) if expected_test_count is not None else summary.total
+                )
                 return BackendExecutionOutcome(
                     compile_passed=True,
                     tests_passed=False,
@@ -1624,6 +1721,35 @@ class RlvrRewardVerifier:
                         f"Expected {target_expected} executed tests with 0 skipped, got "
                         f"passed={summary.passed}, failed={summary.failed}, skipped={summary.skipped}"
                     ),
+                )
+
+            if expected_test_count is not None:
+                target_expected = int(expected_test_count)
+            elif cached_outline is not None:
+                target_expected = cached_outline
+            else:
+                outline_count = self._count_outline_tests(
+                    wdir_resolved,
+                    self._moon_bin,
+                    target=wasm_target,
+                    pkg_selector=pkg_selector,
+                )
+                if outline_count > 0:
+                    self._store_outline_lru(outline_key, outline_count)
+                target_expected = outline_count
+
+            if target_expected <= 0 or summary.total != target_expected:
+                return BackendExecutionOutcome(
+                    compile_passed=True,
+                    tests_passed=False,
+                    anticheat_passed=False,
+                    timed_out=False,
+                    output_truncated=False,
+                    returncode=-3,
+                    expected_test_count=target_expected,
+                    executed_outline_count=summary.total,
+                    anticheat_violations=["outline_test_count_mismatch"],
+                    stderr=f"Expected {target_expected} tests in outline, got {summary.total}",
                 )
 
             passed = (
@@ -1747,6 +1873,7 @@ class RlvrRewardVerifier:
         blackbox: bool | None = None,
         reward_mode: RewardMode | None = None,
         precomputed_anticheat: Mapping[str, Any] | None = None,
+        precomputed_scaffold_configs: Mapping[tuple[str, str, str], Mapping[str, Any]] | None = None,
     ) -> VerificationResult:
         """Verify a raw or Markdown/`<think>`-wrapped model completion against isolated tests."""
         if self._closed:
@@ -1897,6 +2024,7 @@ class RlvrRewardVerifier:
                 blackbox=active_blackbox,
                 py_violations=py_violations,
                 precomputed_anticheat=precomputed_anticheat,
+                precomputed_scaffold_configs=precomputed_scaffold_configs,
             )
 
         final_reward = self._compute_final_reward(outcome, reward_mode=active_mode)
@@ -1928,6 +2056,7 @@ class RlvrRewardVerifier:
         extra_info: Mapping[str, Any] | None = None,
         *,
         precomputed_anticheat: Mapping[str, Any] | None = None,
+        precomputed_scaffold_configs: Mapping[tuple[str, str, str], Mapping[str, Any]] | None = None,
     ) -> VerificationResult:
         """Unpack `verl` / Parquet `ground_truth` (dict or JSON string) + `extra_info` and verify."""
         spec = _unpack_ground_truth_spec(ground_truth, extra_info)
@@ -1942,6 +2071,7 @@ class RlvrRewardVerifier:
             blackbox=spec["blackbox"],
             reward_mode=spec["reward_mode"],
             precomputed_anticheat=precomputed_anticheat,
+            precomputed_scaffold_configs=precomputed_scaffold_configs,
         )
 
 
@@ -2201,10 +2331,28 @@ def trl_reward_func(
         prepared_samples.append((comp_text, sample_gt, sample_extra, ds))
 
     precomputed_ac: dict[int, dict[str, Any]] = {}
-    if active_verifier._execution_backend is None and n > 1:
+    precomputed_scaffolds: dict[tuple[str, str, str], dict[str, Any]] = {}
+    can_batch_prescan = (
+        n > 1
+        and getattr(active_verifier, "_execution_backend", object()) is None
+        and not getattr(active_verifier, "_closed", False)
+        and callable(getattr(active_verifier, "_pre_scan_anticheat_batch", None))
+        and callable(getattr(active_verifier, "_validate_target_and_scaffolds", None))
+    )
+    if can_batch_prescan:
         pending_ac_items: list[tuple[int, str, str, Mapping[str, str]]] = []
         for idx, (comp_text, sample_gt, sample_extra, _ds) in enumerate(prepared_samples):
-            spec = _unpack_ground_truth_spec(sample_gt, sample_extra)
+            try:
+                spec = _unpack_ground_truth_spec(sample_gt, sample_extra)
+            except (ValueError, TypeError):
+                continue
+            active_mode = (
+                spec["reward_mode"]
+                if spec["reward_mode"] is not None
+                else active_verifier.config.reward_mode
+            )
+            if active_mode not in ("binary", "curriculum_shaped"):
+                continue
             active_blackbox = (
                 active_verifier.config.blackbox if spec["blackbox"] is None else bool(spec["blackbox"])
             )
@@ -2228,7 +2376,9 @@ def trl_reward_func(
             pending_ac_items.append((idx, norm_target, extracted, clean_scaffolds))
 
         if pending_ac_items:
-            precomputed_ac = active_verifier._pre_scan_anticheat_batch(pending_ac_items)
+            precomputed_ac, precomputed_scaffolds = active_verifier._pre_scan_anticheat_batch(
+                pending_ac_items
+            )
 
     def _eval_one(idx: int) -> float:
         comp_text, sample_gt, sample_extra, ds = prepared_samples[idx]
@@ -2239,6 +2389,7 @@ def trl_reward_func(
                 sample_gt,
                 sample_extra,
                 precomputed_anticheat=pre_ac,
+                precomputed_scaffold_configs=precomputed_scaffolds,
             )
             return float(res.reward)
         return compute_score(

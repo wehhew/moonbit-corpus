@@ -63,8 +63,8 @@ class MoonTestSummary:
 def parse_moon_test_summary(stdout: str) -> MoonTestSummary | None:
     """Parse the final authentic `Total tests: N, passed: P, failed: F[, skipped: S].` line.
 
-    Scans from the end of stdout so any earlier user `println(...)` output cannot shadow
-    the authentic summary emitted by `moon test` upon completion.
+    Inspects ONLY the final non-empty line of stdout so any earlier user `println(...)`
+    output (even if followed by test failure JSON or runner diagnostics) can never match.
     """
     for raw_line in reversed(stdout.splitlines()):
         s = raw_line.strip()
@@ -78,12 +78,34 @@ def parse_moon_test_summary(stdout: str) -> MoonTestSummary | None:
                 failed=int(m.group(3)),
                 skipped=int(m.group(4) or 0),
             )
+        return None
     return None
 
 
 def has_moon_test_runtime_crash(stderr: str) -> bool:
     """Detect Wasm test-driver crashes (e.g. stack overflow) where compilation succeeded."""
     return any(marker in stderr for marker in _MOON_TEST_RUNTIME_CRASH_MARKERS)
+
+
+def extract_authentic_moon_test_summary(
+    stdout: str,
+    stderr: str,
+    returncode: int,
+) -> MoonTestSummary | None:
+    """Return `MoonTestSummary` only when final-line stdout is consistent with process exit status.
+
+    Rejects summaries whenever a Wasm test-driver crash occurred OR when `returncode != 0`
+    while `failed == 0` and `skipped == 0` (which proves user code printed a spoofed final
+    line before exiting/crashing abnormally).
+    """
+    if has_moon_test_runtime_crash(stderr):
+        return None
+    summary = parse_moon_test_summary(stdout)
+    if summary is None:
+        return None
+    if returncode != 0 and summary.failed == 0 and summary.skipped == 0:
+        return None
+    return summary
 
 
 def _extract_supported_targets_text(mod_text: str) -> str:
@@ -230,8 +252,12 @@ class SnippetSandboxPool:
     2. Black-box `*_test.mbt` / white-box `*_wbtest.mbt` separation so user `impl.mbt`
        cannot shadow assertion helpers or tamper with test files.
     3. Engine-level V8/Wasm capability lockdown via `--target wasm --wasm-policy empty_wasm_policy.json` (`{}`).
-    4. Exact `--outline` test-count verification + `--test-failure-json` structured parsing
-       (100% immune to `println("Total tests: 999...")` stdout spoofing).
+    4. Single-pass `moon test --frozen --no-render --test-failure-json --target <wasm|wasm-gc>`
+       with combined `compile_timeout_sec + test_timeout_sec` wall-clock budget, verifying
+       `returncode == 0`, zero `--test-failure-json` failures, and final-line
+       `Total tests: N, passed: P, failed: F[, skipped: S].` (`N == K > 0`, `P == N`,
+       `F == 0`, `S == 0`), where ground-truth $K$ comes from explicit `expected_test_count`
+       or a cached compiler `moon test --outline` count (never from untrusted stdout).
     """
 
     def __init__(
@@ -242,18 +268,28 @@ class SnippetSandboxPool:
         bridge: MbtCoreBridge | None = None,
         pool_size: int = 2,
         test_timeout_sec: float = 15.0,
+        compile_timeout_sec: float | None = None,
         memory_limit_mb: int = 1024,
         max_output_bytes: int = 1_048_576,
         lru_capacity: int = 2048,
         mooncakes_cache_dir: Path | None = None,
         allowed_external_deps: frozenset[str] | Iterable[str] | None = None,
     ) -> None:
+        if test_timeout_sec <= 0:
+            raise ValueError(f"test_timeout_sec must be > 0, got {test_timeout_sec}")
+        resolved_compile_timeout = (
+            float(compile_timeout_sec) if compile_timeout_sec is not None else float(test_timeout_sec)
+        )
+        if resolved_compile_timeout <= 0:
+            raise ValueError(f"compile_timeout_sec must be > 0, got {resolved_compile_timeout}")
+
         self.pool_dir = pool_dir.resolve()
         self.pool_dir.mkdir(parents=True, exist_ok=True)
         self.bridge = bridge or MbtCoreBridge()
         self.moon_bin, _ = find_moon_binaries()
         self.pool_size = max(1, pool_size)
-        self.test_timeout_sec = test_timeout_sec
+        self.test_timeout_sec = float(test_timeout_sec)
+        self.compile_timeout_sec = resolved_compile_timeout
         self.memory_limit_mb = memory_limit_mb
         self.max_output_bytes = max_output_bytes
         self.mooncakes_cache_dir: Path | None = (
@@ -291,6 +327,11 @@ class SnippetSandboxPool:
         for wdir in worker_dirs:
             self._worker_deps_sig[wdir] = ""
             self._workers.put(wdir)
+
+    @property
+    def single_pass_timeout_sec(self) -> float:
+        """Combined compile + test wall-clock budget for single-pass `moon test`."""
+        return self.compile_timeout_sec + self.test_timeout_sec
 
     @property
     def effective_allowed_external_deps(self) -> frozenset[str] | None:
@@ -353,7 +394,7 @@ class SnippetSandboxPool:
             cmd.append(pkg_selector)
         res = run_bounded_subprocess(
             cmd,
-            timeout_sec=15.0,
+            timeout_sec=self.compile_timeout_sec,
             memory_limit_mb=self.memory_limit_mb,
             scrub_sensitive_env=True,
         )
@@ -578,14 +619,42 @@ class SnippetSandboxPool:
 
             tst = run_bounded_subprocess(
                 test_cmd,
-                timeout_sec=self.test_timeout_sec,
+                timeout_sec=self.single_pass_timeout_sec,
                 memory_limit_mb=self.memory_limit_mb,
                 max_output_bytes=self.max_output_bytes,
                 scrub_sensitive_env=True,
             )
             if tst.timed_out:
+                check_cmd = [
+                    str(self.moon_bin),
+                    "-C",
+                    str(wdir),
+                    "check",
+                    "--frozen",
+                    "--no-mbti",
+                    "--target",
+                    wasm_target,
+                ]
+                if deny_warn:
+                    check_cmd.append("--deny-warn")
+                if test_filename.endswith("_wbtest.mbt"):
+                    check_cmd.extend(["--warn-list", "-test_unqualified_package"])
+                if pkg_selector:
+                    check_cmd.append(pkg_selector)
+                chk_probe = run_bounded_subprocess(
+                    check_cmd,
+                    timeout_sec=min(self.compile_timeout_sec, 5.0),
+                    memory_limit_mb=self.memory_limit_mb,
+                    max_output_bytes=self.max_output_bytes,
+                    scrub_sensitive_env=True,
+                )
+                compiled_before_timeout = (
+                    chk_probe.returncode == 0
+                    and not chk_probe.timed_out
+                    and not chk_probe.output_truncated
+                )
                 res_obj = SnippetEvalResult(
-                    compile_passed=False,
+                    compile_passed=compiled_before_timeout,
                     tests_passed=False,
                     anticheat_passed=True,
                     timed_out=True,
@@ -600,7 +669,11 @@ class SnippetSandboxPool:
                 return res_obj
 
             runtime_crash = has_moon_test_runtime_crash(tst.stderr)
-            summary = None if runtime_crash else parse_moon_test_summary(tst.stdout)
+            summary = extract_authentic_moon_test_summary(
+                tst.stdout,
+                tst.stderr,
+                tst.returncode,
+            )
             failures = self._parse_failure_json(tst.stdout + "\n" + tst.stderr)
 
             if tst.output_truncated:
@@ -689,15 +762,8 @@ class SnippetSandboxPool:
                 self._store_lru(cache_key, res_obj)
                 return res_obj
 
-            target_expected = (
-                expected_test_count
-                if expected_test_count is not None
-                else (cached_outline if cached_outline is not None else summary.total)
-            )
-            if enforce_anticheat and expected_test_count is None and cached_outline is None and summary.total > 0:
-                self._store_outline_lru(outline_key, summary.total)
-
-            if target_expected <= 0 or summary.total != target_expected:
+            if summary.total <= 0:
+                target_expected = expected_test_count if expected_test_count is not None else 0
                 res_obj = SnippetEvalResult(
                     compile_passed=True,
                     tests_passed=False,
@@ -706,15 +772,37 @@ class SnippetSandboxPool:
                     output_truncated=False,
                     returncode=-3,
                     expected_test_count=target_expected,
+                    executed_outline_count=0,
+                    anticheat_violations=["outline_test_count_mismatch"],
+                    reward=0.0,
+                    stderr=f"Expected {target_expected} tests in outline, got 0",
+                )
+                self._store_lru(cache_key, res_obj)
+                return res_obj
+
+            if expected_test_count is not None and (
+                expected_test_count <= 0 or summary.total != expected_test_count
+            ):
+                res_obj = SnippetEvalResult(
+                    compile_passed=True,
+                    tests_passed=False,
+                    anticheat_passed=False,
+                    timed_out=False,
+                    output_truncated=False,
+                    returncode=-3,
+                    expected_test_count=expected_test_count,
                     executed_outline_count=summary.total,
                     anticheat_violations=["outline_test_count_mismatch"],
                     reward=0.0,
-                    stderr=f"Expected {target_expected} tests in outline, got {summary.total}",
+                    stderr=f"Expected {expected_test_count} tests in outline, got {summary.total}",
                 )
                 self._store_lru(cache_key, res_obj)
                 return res_obj
 
             if summary.skipped > 0 or (summary.passed + summary.failed != summary.total):
+                target_expected = (
+                    expected_test_count if expected_test_count is not None else summary.total
+                )
                 res_obj = SnippetEvalResult(
                     compile_passed=True,
                     tests_passed=False,
@@ -731,6 +819,37 @@ class SnippetSandboxPool:
                         f"Expected {target_expected} executed tests with 0 skipped, got "
                         f"passed={summary.passed}, failed={summary.failed}, skipped={summary.skipped}"
                     ),
+                )
+                self._store_lru(cache_key, res_obj)
+                return res_obj
+
+            if expected_test_count is not None:
+                target_expected = expected_test_count
+            elif cached_outline is not None:
+                target_expected = cached_outline
+            else:
+                outline_count = self.count_outline_tests(
+                    wdir,
+                    target=wasm_target,
+                    pkg_selector=pkg_selector,
+                )
+                if enforce_anticheat and outline_count > 0:
+                    self._store_outline_lru(outline_key, outline_count)
+                target_expected = outline_count
+
+            if target_expected <= 0 or summary.total != target_expected:
+                res_obj = SnippetEvalResult(
+                    compile_passed=True,
+                    tests_passed=False,
+                    anticheat_passed=False,
+                    timed_out=False,
+                    output_truncated=False,
+                    returncode=-3,
+                    expected_test_count=target_expected,
+                    executed_outline_count=summary.total,
+                    anticheat_violations=["outline_test_count_mismatch"],
+                    reward=0.0,
+                    stderr=f"Expected {target_expected} tests in outline, got {summary.total}",
                 )
                 self._store_lru(cache_key, res_obj)
                 return res_obj
@@ -901,7 +1020,7 @@ class SnippetSandboxPool:
 
             chk = run_bounded_subprocess(
                 check_cmd,
-                timeout_sec=self.test_timeout_sec,
+                timeout_sec=self.compile_timeout_sec,
                 memory_limit_mb=self.memory_limit_mb,
                 max_output_bytes=self.max_output_bytes,
                 scrub_sensitive_env=True,
@@ -991,7 +1110,7 @@ class SnippetSandboxPool:
 
             res = run_bounded_subprocess(
                 cmd,
-                timeout_sec=self.test_timeout_sec,
+                timeout_sec=self.compile_timeout_sec,
                 memory_limit_mb=self.memory_limit_mb,
                 max_output_bytes=self.max_output_bytes,
                 scrub_sensitive_env=True,
