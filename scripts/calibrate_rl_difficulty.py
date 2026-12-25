@@ -343,41 +343,41 @@ def main(argv: Sequence[str] | None = None) -> int:
         mooncakes_cache_dir=mc_dir,
         allowed_external_deps=mc_allowed,
     )
-    verifier = RlvrRewardVerifier(config=verifier_cfg)
+    with RlvrRewardVerifier(config=verifier_cfg) as verifier:
 
-    def _sample(messages: list[dict[str, str]], n: int) -> list[str]:
-        return sample_openai_chat_completions(
-            messages,
-            base_url=args.base_url,
-            model=args.model,
-            num_samples=n,
-            temperature=args.temperature,
-            max_new_tokens=args.max_new_tokens,
-            api_key=args.api_key,
-            timeout_sec=args.timeout_sec,
-            enable_thinking=args.enable_thinking,
+        def _sample(messages: list[dict[str, str]], n: int) -> list[str]:
+            return sample_openai_chat_completions(
+                messages,
+                base_url=args.base_url,
+                model=args.model,
+                num_samples=n,
+                temperature=args.temperature,
+                max_new_tokens=args.max_new_tokens,
+                api_key=args.api_key,
+                timeout_sec=args.timeout_sec,
+                enable_thinking=args.enable_thinking,
+            )
+
+        def _score(data_source: str, completion: str, gt: Mapping[str, Any] | str) -> float:
+            return compute_score(
+                data_source=data_source,
+                solution_str=completion,
+                ground_truth=gt,
+                verifier=verifier,
+            )
+
+        manifest = calibrate_rl_difficulty(
+            rows,
+            sample_fn=_sample,
+            score_fn=_score,
+            num_samples=args.num_samples,
+            min_golden_pass_rate=args.min_golden_pass_rate,
+            max_golden_pass_rate=args.max_golden_pass_rate,
+            concurrency=args.concurrency,
+            output_manifest_path=out_manifest,
+            details_jsonl_path=Path(args.details_jsonl) if args.details_jsonl else None,
+            model_label=args.model,
         )
-
-    def _score(data_source: str, completion: str, gt: Mapping[str, Any] | str) -> float:
-        return compute_score(
-            data_source=data_source,
-            solution_str=completion,
-            ground_truth=gt,
-            verifier=verifier,
-        )
-
-    manifest = calibrate_rl_difficulty(
-        rows,
-        sample_fn=_sample,
-        score_fn=_score,
-        num_samples=args.num_samples,
-        min_golden_pass_rate=args.min_golden_pass_rate,
-        max_golden_pass_rate=args.max_golden_pass_rate,
-        concurrency=args.concurrency,
-        output_manifest_path=out_manifest,
-        details_jsonl_path=Path(args.details_jsonl) if args.details_jsonl else None,
-        model_label=args.model,
-    )
     print(json.dumps(manifest["summary"], ensure_ascii=False, indent=2))
     return 0
 

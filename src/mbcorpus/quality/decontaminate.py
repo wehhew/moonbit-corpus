@@ -164,10 +164,13 @@ _MOONBIT_KEYWORDS: frozenset[str] = frozenset(
 _PRESERVED_LIDENTS: frozenset[str] = frozenset(
     {
         "assert_eq",
+        "assert_not_eq",
         "assert_ne",
         "assert_true",
         "assert_false",
         "inspect",
+        "json_inspect",
+        "debug_inspect",
         "abort",
         "panic",
         "fail",
@@ -198,10 +201,13 @@ _BODY_SIGNAL_TOKENS: frozenset[str] = frozenset(
         "try",
         "catch",
         "assert_eq",
+        "assert_not_eq",
         "assert_ne",
         "assert_true",
         "assert_false",
         "inspect",
+        "json_inspect",
+        "debug_inspect",
         "+",
         "-",
         "*",
@@ -230,10 +236,13 @@ _BODY_SIGNAL_TOKENS: frozenset[str] = frozenset(
 _ASSERT_MACROS: frozenset[str] = frozenset(
     {
         "assert_eq",
+        "assert_not_eq",
         "assert_ne",
         "assert_true",
         "assert_false",
         "inspect",
+        "json_inspect",
+        "debug_inspect",
     }
 )
 
@@ -1594,7 +1603,13 @@ def _extract_test_io_assertion_groups_from_tokens(
                 inner = tokens[i + 2 : max(i + 2, k - 1)]
                 raw_args = _split_top_level_call_args(inner) if inner else []
                 next_i = k
-            elif piped_lhs and macro in ("assert_true", "assert_false", "inspect"):
+            elif piped_lhs and macro in (
+                "assert_true",
+                "assert_false",
+                "inspect",
+                "json_inspect",
+                "debug_inspect",
+            ):
                 raw_args = []
                 next_i = i + 1
             else:
@@ -1613,7 +1628,7 @@ def _extract_test_io_assertion_groups_from_tokens(
                 elif lbl not in _IGNORED_ASSERT_LABELS:
                     labeled_args[lbl] = val_toks
 
-            if macro in ("assert_eq", "assert_ne") and len(positional_args) >= 2:
+            if macro in ("assert_eq", "assert_not_eq", "assert_ne") and len(positional_args) >= 2:
                 lhs_exp = _expand_let_bindings(positional_args[0], let_bindings)
                 rhs_exp = _expand_let_bindings(positional_args[1], let_bindings)
                 _emit_group([_order_call_then_expected_lits(lhs_exp, rhs_exp)])
@@ -1652,7 +1667,7 @@ def _extract_test_io_assertion_groups_from_tokens(
                     in_lits = _collect_literal_atoms(expr_toks)
                     if in_lits:
                         _emit_group([[*in_lits, expected_bool]])
-            elif macro == "inspect" and len(positional_args) >= 1:
+            elif macro in ("inspect", "json_inspect", "debug_inspect") and len(positional_args) >= 1:
                 target_exp = _expand_let_bindings(positional_args[0], let_bindings)
                 in_lits = _collect_literal_atoms(target_exp)
                 content_toks = labeled_args.get("content")
@@ -1884,7 +1899,7 @@ def batch_moon_fmt_snippets(
     except (FileNotFoundError, RuntimeError):
         migrated_list = [
             re.sub(
-                r"\b(assert_eq|assert_ne|assert_true|assert_false|inspect|fail)!\s*\(",
+                r"\b(assert_eq|assert_not_eq|assert_ne|assert_true|assert_false|inspect|json_inspect|debug_inspect|fail)!\s*\(",
                 r"\1(",
                 txt,
             )

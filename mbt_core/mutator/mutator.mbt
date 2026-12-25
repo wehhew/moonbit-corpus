@@ -18,10 +18,13 @@ pub(all) struct ErrorMutation {
 ///|
 fn is_known_legacy_assertion_macro(ident : String) -> Bool {
   ident == "assert_eq" ||
+  ident == "assert_not_eq" ||
   ident == "assert_ne" ||
   ident == "assert_true" ||
   ident == "assert_false" ||
   ident == "inspect" ||
+  ident == "json_inspect" ||
+  ident == "debug_inspect" ||
   ident == "fail"
 }
 

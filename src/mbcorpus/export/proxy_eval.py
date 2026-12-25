@@ -1833,6 +1833,7 @@ class ProxyTrainingConfig:
     skip_post_train_decontam: bool = False
     sandbox_pool_size: int = 0
     mooncakes_cache_dir: Path | None = None
+    allowed_external_deps: tuple[str, ...] | None = None
     seed: int = 42
 
     def __post_init__(self) -> None:
@@ -1841,6 +1842,12 @@ class ProxyTrainingConfig:
                 self,
                 "mooncakes_cache_dir",
                 Path(str(self.mooncakes_cache_dir)),
+            )
+        if self.allowed_external_deps is not None and not isinstance(self.allowed_external_deps, tuple):
+            object.__setattr__(
+                self,
+                "allowed_external_deps",
+                tuple(str(d).strip() for d in self.allowed_external_deps if str(d).strip()),
             )
         if self.merged_cache_dir is not None and not isinstance(self.merged_cache_dir, Path):
             object.__setattr__(
@@ -5903,31 +5910,16 @@ class HfPeftTrlProxyRunner:
                         staging_or_parquet_dir=Path(staging_dir),
                         extract_root=out_root / "offline_mooncakes_cache",
                     )
-                    if resolved_mc_dir is not None:
-                        rl_verifier_cfg = RewardVerifierConfig.from_yaml(
-                            pool_size=self._resolve_sandbox_pool_size(),
-                            mooncakes_cache_dir=resolved_mc_dir,
-                            allowed_external_deps=resolved_mc_allowed,
-                        )
-                        rl_verifier_inst = RlvrRewardVerifier(config=rl_verifier_cfg)
-
-                        def _bound_trl_reward_func(
-                            prompts: Sequence[Any],
-                            completions: Sequence[Any],
-                            ground_truth: Sequence[Any] | None = None,
-                            **r_kwargs: Any,
-                        ) -> list[float]:
-                            return trl_reward_func(
-                                prompts,
-                                completions,
-                                ground_truth=ground_truth,
-                                verifier=rl_verifier_inst,
-                                **r_kwargs,
-                            )
-
-                        active_reward_funcs: list[Any] = [_bound_trl_reward_func]
-                    else:
-                        active_reward_funcs = [trl_reward_func]
+                    effective_mc_allowed = (
+                        frozenset(self.config.allowed_external_deps)
+                        if self.config.allowed_external_deps is not None
+                        else resolved_mc_allowed
+                    )
+                    rl_verifier_cfg = RewardVerifierConfig.from_yaml(
+                        pool_size=self._resolve_sandbox_pool_size(),
+                        mooncakes_cache_dir=resolved_mc_dir,
+                        allowed_external_deps=effective_mc_allowed,
+                    )
 
                     grpo_kwargs, grpo_notices = configure_grpo_loss_and_args(
                         self.config,
@@ -5958,31 +5950,47 @@ class HfPeftTrlProxyRunner:
                         if self.config.grpo_filter_zero_std_groups
                         else trl_mod.GRPOTrainer
                     )
-                    grpo_trainer = trainer_cls(
-                        model=model_holder["model"],
-                        reward_funcs=active_reward_funcs,
-                        args=grpo_cfg,
-                        train_dataset=rl_ds,
-                        processing_class=tokenizer,
-                        peft_config=None,
-                    )
-                    if grpo_eos_val is not None:
-                        self._apply_stop_token_ids_to_model(grpo_trainer.model, grpo_stop_ids)
-                        trainer_gen_cfg = getattr(grpo_trainer, "generation_config", None)
-                        if trainer_gen_cfg is not None:
-                            try:
-                                trainer_gen_cfg.eos_token_id = (
-                                    list(grpo_eos_val)
-                                    if isinstance(grpo_eos_val, list)
-                                    else grpo_eos_val
-                                )
-                            except Exception:
-                                pass
-                    if use_fp16:
-                        self._upcast_trainable_params_for_fp16(grpo_trainer.model, torch)
-                    last_rl_ckpt = self._find_last_checkpoint(rl_ckpt_dir, transformers)
-                    self._call_trainer_train(grpo_trainer, last_rl_ckpt)
-                    model_holder["model"] = grpo_trainer.model
+                    with RlvrRewardVerifier(config=rl_verifier_cfg) as rl_verifier_inst:
+
+                        def _bound_trl_reward_func(
+                            prompts: Sequence[Any],
+                            completions: Sequence[Any],
+                            ground_truth: Sequence[Any] | None = None,
+                            **r_kwargs: Any,
+                        ) -> list[float]:
+                            return trl_reward_func(
+                                prompts,
+                                completions,
+                                ground_truth=ground_truth,
+                                verifier=rl_verifier_inst,
+                                **r_kwargs,
+                            )
+
+                        grpo_trainer = trainer_cls(
+                            model=model_holder["model"],
+                            reward_funcs=[_bound_trl_reward_func],
+                            args=grpo_cfg,
+                            train_dataset=rl_ds,
+                            processing_class=tokenizer,
+                            peft_config=None,
+                        )
+                        if grpo_eos_val is not None:
+                            self._apply_stop_token_ids_to_model(grpo_trainer.model, grpo_stop_ids)
+                            trainer_gen_cfg = getattr(grpo_trainer, "generation_config", None)
+                            if trainer_gen_cfg is not None:
+                                try:
+                                    trainer_gen_cfg.eos_token_id = (
+                                        list(grpo_eos_val)
+                                        if isinstance(grpo_eos_val, list)
+                                        else grpo_eos_val
+                                    )
+                                except Exception:
+                                    pass
+                        if use_fp16:
+                            self._upcast_trainable_params_for_fp16(grpo_trainer.model, torch)
+                        last_rl_ckpt = self._find_last_checkpoint(rl_ckpt_dir, transformers)
+                        self._call_trainer_train(grpo_trainer, last_rl_ckpt)
+                        model_holder["model"] = grpo_trainer.model
 
                     # Remove any TRL-created `"ref"` PEFT adapter before saving/evaluating `"default"`.
                     peft_cfgs = getattr(model_holder["model"], "peft_config", None)

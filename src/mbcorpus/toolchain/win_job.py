@@ -12,6 +12,7 @@ import sys
 import threading
 import time
 from typing import Any, Mapping, Sequence
+import uuid
 
 
 @dataclass(frozen=True)
@@ -22,6 +23,7 @@ class SubprocessResult:
     timed_out: bool
     output_truncated: bool
     elapsed_sec: float
+    memory_limit_exceeded: bool = False
 
 
 if sys.platform == "win32":
@@ -148,6 +150,147 @@ class _Win32JobGuard:
             self._handle = None
 
 
+def _parse_proc_stat_pgrp(stat_text: str) -> int | None:
+    """Extract process group ID (`pgrp`) from Linux `/proc/<pid>/stat` safely handling parens in `comm`."""
+    rparen = stat_text.rfind(")")
+    if rparen == -1:
+        return None
+    fields = stat_text[rparen + 1 :].split()
+    if len(fields) < 3:
+        return None
+    try:
+        return int(fields[2])
+    except ValueError:
+        return None
+
+
+def _parse_proc_status_vmrss_bytes(status_text: str) -> int:
+    """Extract physical resident memory (`VmRSS`) in bytes from Linux `/proc/<pid>/status`."""
+    for line in status_text.splitlines():
+        if line.startswith("VmRSS:"):
+            parts = line.split()
+            if len(parts) >= 2:
+                try:
+                    val = int(parts[1])
+                except ValueError:
+                    return 0
+                unit = parts[2].lower() if len(parts) >= 3 else "kb"
+                if unit == "kb":
+                    return val * 1024
+                if unit == "mb":
+                    return val * 1024 * 1024
+                if unit == "gb":
+                    return val * 1024 * 1024 * 1024
+                return val
+    return 0
+
+
+def _read_pgid_rss_bytes(target_pgid: int, proc_root: Path = Path("/proc")) -> int:
+    """Sum physical `VmRSS` across all processes belonging to POSIX process group `target_pgid`."""
+    total_bytes = 0
+    try:
+        with os.scandir(proc_root) as entries:
+            for entry in entries:
+                if not entry.name.isdigit():
+                    continue
+                pid_val = int(entry.name)
+                try:
+                    p_dir = Path(entry.path)
+                    if pid_val != target_pgid:
+                        stat_txt = (p_dir / "stat").read_text(encoding="utf-8", errors="ignore")
+                        if _parse_proc_stat_pgrp(stat_txt) != target_pgid:
+                            continue
+                    status_txt = (p_dir / "status").read_text(encoding="utf-8", errors="ignore")
+                    total_bytes += _parse_proc_status_vmrss_bytes(status_txt)
+                except OSError:
+                    continue
+    except OSError:
+        return 0
+    return total_bytes
+
+
+def _try_attach_cgroup_v2_memory_limit(
+    pid: int,
+    memory_limit_mb: int,
+    *,
+    proc_self_cgroup: Path = Path("/proc/self/cgroup"),
+    cgroup_root: Path = Path("/sys/fs/cgroup"),
+) -> Path | None:
+    """Best-effort attach `pid` to a dedicated leaf cgroup v2 with `memory.max` when delegated."""
+    if memory_limit_mb <= 0 or not proc_self_cgroup.is_file() or not cgroup_root.is_dir():
+        return None
+    rel_path = ""
+    try:
+        for line in proc_self_cgroup.read_text(encoding="utf-8", errors="ignore").splitlines():
+            if line.startswith("0::"):
+                rel_path = line[3:].strip()
+                break
+    except OSError:
+        return None
+
+    parent_dir = cgroup_root / rel_path.lstrip("/") if rel_path else cgroup_root
+    if not parent_dir.is_dir():
+        parent_dir = cgroup_root
+
+    try:
+        controllers = (parent_dir / "cgroup.controllers").read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return None
+    if "memory" not in controllers.split():
+        return None
+
+    leaf = parent_dir / f"mbcorpus_job_{pid}_{uuid.uuid4().hex[:8]}"
+    created = False
+    try:
+        leaf.mkdir(exist_ok=False)
+        created = True
+        mem_max = leaf / "memory.max"
+        procs_file = leaf / "cgroup.procs"
+        if not mem_max.is_file() or not procs_file.is_file():
+            leaf.rmdir()
+            return None
+        mem_max.write_text(f"{int(memory_limit_mb) * 1024 * 1024}\n", encoding="utf-8")
+        procs_file.write_text(f"{pid}\n", encoding="utf-8")
+        return leaf
+    except OSError:
+        if created:
+            try:
+                leaf.rmdir()
+            except OSError:
+                pass
+        return None
+
+
+def _cleanup_cgroup_v2_dir(cg_dir: Path | None) -> None:
+    if cg_dir is None:
+        return
+    try:
+        cg_dir.rmdir()
+    except OSError:
+        pass
+
+
+def _monitor_linux_pgid_rss(
+    pgid: int,
+    limit_bytes: int,
+    stop_event: threading.Event,
+    oom_flag: list[bool],
+    on_oom: Any,
+    *,
+    proc_root: Path = Path("/proc"),
+    poll_interval_sec: float = 0.05,
+) -> None:
+    """Watchdog enforcing physical `VmRSS` cap across a POSIX PGID without breaking V8 virtual memory."""
+    while not stop_event.is_set():
+        rss = _read_pgid_rss_bytes(pgid, proc_root=proc_root)
+        if rss > limit_bytes:
+            oom_flag[0] = True
+            on_oom()
+            break
+        if stop_event.wait(poll_interval_sec):
+            break
+
+
 def _drain_stream_bounded(
     stream: Any,
     max_bytes: int,
@@ -219,6 +362,10 @@ def run_bounded_subprocess(
     err_chunks: list[bytes] = []
     out_trunc = [False]
     err_trunc = [False]
+    oom_exceeded = [False]
+    rss_stop = threading.Event()
+    t_rss: threading.Thread | None = None
+    cgroup_dir: Path | None = None
 
     proc: subprocess.Popen[bytes] | None = None
     try:
@@ -260,6 +407,7 @@ def run_bounded_subprocess(
                         stdout=subprocess.DEVNULL,
                         stderr=subprocess.DEVNULL,
                         timeout=5,
+                        check=False,
                         creationflags=subprocess.CREATE_NO_WINDOW,
                     )
                 except Exception:
@@ -273,6 +421,22 @@ def run_bounded_subprocess(
                 proc.kill()
             except Exception:
                 pass
+
+        if sys.platform != "win32" and memory_limit_mb > 0:
+            cgroup_dir = _try_attach_cgroup_v2_memory_limit(proc.pid, memory_limit_mb)
+            if Path("/proc").is_dir():
+                t_rss = threading.Thread(
+                    target=_monitor_linux_pgid_rss,
+                    args=(
+                        proc.pid,
+                        int(memory_limit_mb) * 1024 * 1024,
+                        rss_stop,
+                        oom_exceeded,
+                        _kill_tree,
+                    ),
+                    daemon=True,
+                )
+                t_rss.start()
 
         t_out = threading.Thread(
             target=_drain_stream_bounded,
@@ -297,10 +461,17 @@ def run_bounded_subprocess(
             except subprocess.TimeoutExpired:
                 pass
 
+        rss_stop.set()
+        if t_rss is not None:
+            t_rss.join(timeout=1.0)
         t_out.join(timeout=2.0)
         t_err.join(timeout=2.0)
         elapsed = time.perf_counter() - t0
-        rc = -9 if timed_out else (proc.returncode if proc.returncode is not None else -1)
+        rc = (
+            -9
+            if (timed_out or oom_exceeded[0])
+            else (proc.returncode if proc.returncode is not None else -1)
+        )
         stdout_str = b"".join(out_chunks).decode("utf-8", errors="replace")
         stderr_str = b"".join(err_chunks).decode("utf-8", errors="replace")
         return SubprocessResult(
@@ -310,12 +481,17 @@ def run_bounded_subprocess(
             timed_out=timed_out,
             output_truncated=bool(out_trunc[0] or err_trunc[0]),
             elapsed_sec=elapsed,
+            memory_limit_exceeded=bool(oom_exceeded[0]),
         )
     finally:
+        rss_stop.set()
+        if t_rss is not None and t_rss.is_alive():
+            t_rss.join(timeout=1.0)
         if sys.platform != "win32" and proc is not None:
             try:
                 os.killpg(proc.pid, getattr(signal, "SIGKILL", 9))
             except (ProcessLookupError, PermissionError, OSError, AttributeError):
                 pass
+        _cleanup_cgroup_v2_dir(cgroup_dir)
         job.terminate_all()
         job.close()

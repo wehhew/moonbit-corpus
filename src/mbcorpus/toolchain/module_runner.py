@@ -11,6 +11,10 @@ from typing import Any, Iterable, Sequence
 from mbcorpus._resources import get_config_path
 from mbcorpus.io_utils import iter_project_files, normalize_file_in_place, read_text_bom_safe
 from mbcorpus.mbt_bridge import MbtCoreBridge, find_moon_binaries
+from mbcorpus.toolchain.config_migrator import (
+    ALL_MOONBIT_TARGETS,
+    parse_supported_targets_expr,
+)
 from mbcorpus.toolchain.mooncakes_deps import (
     audit_dep_dir_hooks_and_extern_c,
     resolve_offline_mooncakes_deps,
@@ -198,15 +202,19 @@ class ModuleWorkspaceRunner:
 
     @staticmethod
     def _select_targets(mod_report: dict[str, Any]) -> list[str]:
-        pref = (mod_report.get("preferred_target") or "").strip()
+        pref = (mod_report.get("preferred_target") or "").strip().lower()
         supp = (mod_report.get("supported_targets") or "").strip()
+        explicit_targets, is_explicit = parse_supported_targets_expr(supp)
         targets: list[str] = []
-        if pref in ("wasm", "wasm-gc", "native", "js"):
+        if is_explicit and explicit_targets:
+            if pref in explicit_targets:
+                targets.append(pref)
+            for t in explicit_targets:
+                if t not in targets:
+                    targets.append(t)
+        elif pref in ALL_MOONBIT_TARGETS:
             targets.append(pref)
-        for t in ("wasm-gc", "wasm", "native", "js"):
-            if f"+{t}" in supp and t not in targets:
-                targets.append(t)
-        for fallback in ("wasm-gc", "wasm", "native", "js"):
+        for fallback in ALL_MOONBIT_TARGETS:
             if fallback not in targets:
                 targets.append(fallback)
         return targets
@@ -300,12 +308,20 @@ class ModuleWorkspaceRunner:
                 if has_workspace_mounts
                 else []
             )
+            explicit_targets, is_explicit = parse_supported_targets_expr(
+                (mod_report.get("supported_targets") or "").strip()
+            )
             targets = self._select_targets(mod_report)
+            attempt_targets = (
+                [t for t in targets if t in explicit_targets]
+                if (is_explicit and explicit_targets)
+                else targets[:2]
+            )
             last_res: SubprocessResult | None = None
-            last_target = targets[0]
+            last_target = attempt_targets[0]
             last_diags: list[dict[str, Any]] = []
 
-            for target in targets[:2]:
+            for target in attempt_targets:
                 last_target = target
                 cmd = [
                     str(self.moon_bin),
@@ -375,14 +391,16 @@ class ModuleWorkspaceRunner:
             filtered = [t for t in explicit_targets if t in allowed]
             if filtered:
                 return filtered
-        pref = (mod_report.get("preferred_target") or "").strip()
+        pref = (mod_report.get("preferred_target") or "").strip().lower()
         supp = (mod_report.get("supported_targets") or "").strip()
+        parsed_targets, is_explicit = parse_supported_targets_expr(supp)
         targets: list[str] = []
-        if pref in allowed:
+        if pref in allowed and (not is_explicit or not parsed_targets or pref in parsed_targets):
             targets.append(pref)
-        for t in ("wasm-gc", "wasm"):
-            if f"+{t}" in supp and t not in targets:
-                targets.append(t)
+        if is_explicit:
+            for t in parsed_targets:
+                if t in allowed and t not in targets:
+                    targets.append(t)
         for fallback in ("wasm", "wasm-gc"):
             if fallback not in targets:
                 targets.append(fallback)

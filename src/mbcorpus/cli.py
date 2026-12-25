@@ -10,14 +10,31 @@ import sys
 
 from mbcorpus import __version__
 from mbcorpus.io_utils import read_text_bom_safe
-from mbcorpus.mbt_bridge import MbtCoreBridge, find_moon_binaries
+from mbcorpus.mbt_bridge import (
+    MbtCoreBridge,
+    detect_live_toolchain_versions,
+    find_moon_binaries,
+)
 from mbcorpus.toolchain.module_runner import ModuleWorkspaceRunner
 from mbcorpus.toolchain.win_job import run_bounded_subprocess
+
+
+def _parse_allowed_external_deps_arg(raw_values: list[str] | None) -> frozenset[str] | None:
+    if not raw_values:
+        return None
+    deps: set[str] = set()
+    for item in raw_values:
+        for part in str(item).split(","):
+            s = part.strip()
+            if s:
+                deps.add(s)
+    return frozenset(deps) if deps else None
 
 
 def _cmd_doctor(_args: argparse.Namespace) -> int:
     moon_bin, moonrun_bin = find_moon_binaries()
     ver = run_bounded_subprocess([str(moon_bin), "version", "--all"], timeout_sec=10.0)
+    live_versions = detect_live_toolchain_versions(use_cache=False)
     bridge = MbtCoreBridge()
     wasm_path = bridge.ensure_built()
     report = {
@@ -27,6 +44,8 @@ def _cmd_doctor(_args: argparse.Namespace) -> int:
         "moon_bin": str(moon_bin),
         "moonrun_bin": str(moonrun_bin),
         "moon_version": ver.stdout.strip(),
+        "moonc_version": live_versions.get("moonc_version", ""),
+        "toolchain_versions": live_versions,
         "mbt_core_wasm": str(wasm_path),
     }
     print(json.dumps(report, ensure_ascii=False, indent=2))
@@ -42,7 +61,16 @@ def _cmd_analyze_file(args: argparse.Namespace) -> int:
 
 
 def _cmd_inspect_module(args: argparse.Namespace) -> int:
-    runner = ModuleWorkspaceRunner()
+    mc_dir = (
+        Path(args.mooncakes_cache_dir).resolve()
+        if getattr(args, "mooncakes_cache_dir", "")
+        else None
+    )
+    allowed_deps = _parse_allowed_external_deps_arg(getattr(args, "allowed_external_deps", None))
+    runner = ModuleWorkspaceRunner(
+        mooncakes_cache_dir=mc_dir,
+        allowed_external_deps=allowed_deps,
+    )
     res = runner.check_module(Path(args.dir), deny_warn=not args.allow_warn, frozen=not args.unfrozen)
     payload = {
         "module_dir": str(res.module_dir),
@@ -124,14 +152,25 @@ def _cmd_export_hf(args: argparse.Namespace) -> int:
         )
         return 2
 
-    result = export_mod.export_and_publish_hf_dataset(
-        staging_dir=staging_dir,
-        parquet_dir=parquet_dir,
-        repo_id=clean_repo_id or None,
-        private=private,
-        dry_run=bool(args.dry_run),
-        proxy_report_path=proxy_report_path,
+    mc_dir = (
+        Path(args.mooncakes_cache_dir).resolve()
+        if getattr(args, "mooncakes_cache_dir", "")
+        else None
     )
+    allowed_deps = _parse_allowed_external_deps_arg(getattr(args, "allowed_external_deps", None))
+    export_kwargs: dict[str, object] = {
+        "staging_dir": staging_dir,
+        "parquet_dir": parquet_dir,
+        "repo_id": clean_repo_id or None,
+        "private": private,
+        "dry_run": bool(args.dry_run),
+        "proxy_report_path": proxy_report_path,
+    }
+    if mc_dir is not None:
+        export_kwargs["mooncakes_cache_dir"] = mc_dir
+    if allowed_deps is not None:
+        export_kwargs["allowed_external_deps"] = allowed_deps
+    result = export_mod.export_and_publish_hf_dataset(**export_kwargs)
     payload = (
         result.to_dict()
         if hasattr(result, "to_dict") and callable(result.to_dict)
@@ -254,6 +293,21 @@ def _cmd_proxy_eval(args: argparse.Namespace) -> int:
             resume=not bool(getattr(args, "no_resume", False)),
             skip_post_train_decontam=bool(getattr(args, "skip_post_train_decontam", False)),
             sandbox_pool_size=int(getattr(args, "sandbox_pool_size", 0)),
+            mooncakes_cache_dir=(
+                Path(args.mooncakes_cache_dir)
+                if getattr(args, "mooncakes_cache_dir", None)
+                else None
+            ),
+            allowed_external_deps=(
+                tuple(sorted(parsed_allowed))
+                if (
+                    parsed_allowed := _parse_allowed_external_deps_arg(
+                        getattr(args, "allowed_external_deps", None)
+                    )
+                )
+                is not None
+                else None
+            ),
             seed=args.seed,
         )
         runner = HfPeftTrlProxyRunner(config=cfg)
@@ -582,6 +636,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_mod.add_argument("dir", help="Path to MoonBit module root")
     p_mod.add_argument("--allow-warn", action="store_true", help="Do not pass --deny-warn")
     p_mod.add_argument("--unfrozen", action="store_true", help="Allow moon check without --frozen")
+    p_mod.add_argument(
+        "--mooncakes-cache-dir",
+        default="",
+        help="Optional offline read-only .mooncakes cache directory for external deps",
+    )
+    p_mod.add_argument(
+        "--allowed-external-deps",
+        action="append",
+        default=[],
+        help="Optional comma-separated or repeated author/mod allowlist for offline .mooncakes deps",
+    )
     p_mod.set_defaults(func=_cmd_inspect_module)
 
     p_aud = sub.add_parser(
@@ -646,6 +711,17 @@ def build_parser() -> argparse.ArgumentParser:
         "--dry-run",
         action="store_true",
         help="Stage and validate all artifacts locally without uploading to Hugging Face Hub",
+    )
+    p_exp.add_argument(
+        "--mooncakes-cache-dir",
+        default="",
+        help="Optional offline read-only .mooncakes cache directory to bundle referenced RLVR deps",
+    )
+    p_exp.add_argument(
+        "--allowed-external-deps",
+        action="append",
+        default=[],
+        help="Optional comma-separated or repeated author/mod allowlist for offline RLVR dependency bundling",
     )
     p_exp.set_defaults(func=_cmd_export_hf)
 
@@ -730,6 +806,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_prx.add_argument("--no-resume", action="store_true", help="Ignore cached stage checkpoints/metrics and run from scratch")
     p_prx.add_argument("--skip-post-train-decontam", action="store_true", help="Skip post-train full corpus decontam rescan when Stage 6 QA already passed")
     p_prx.add_argument("--sandbox-pool-size", type=int, default=0, help="Parallel MoonBit Wasm sandbox worker count (0 = auto)")
+    p_prx.add_argument(
+        "--mooncakes-cache-dir",
+        default=None,
+        help="Optional offline read-only .mooncakes cache dir or offline_mooncakes_bundle.tar.gz for RLVR",
+    )
+    p_prx.add_argument(
+        "--allowed-external-deps",
+        action="append",
+        default=[],
+        help="Optional comma-separated or repeated author/mod allowlist for offline RLVR deps",
+    )
     p_prx.add_argument("--baseline-only", action="store_true", help="Evaluate ONLY the untouched base model on holdouts and rl_val")
     p_prx.add_argument("--cpt-max-steps", type=int, default=200, help="LoRA CPT steps")
     p_prx.add_argument("--cpt-anneal-steps", type=int, default=0, help="Stage 2B WSD CPT annealing steps on high-quality tier (0 = disabled)")

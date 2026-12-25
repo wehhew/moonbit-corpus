@@ -27,7 +27,12 @@ from mbcorpus.io_utils import (
     sha256_bytes,
     write_text_lf_nobom,
 )
-from mbcorpus.mbt_bridge import MbtCoreBridge, find_moon_binaries
+from mbcorpus.mbt_bridge import (
+    DEFAULT_MOONC_VERSION,
+    MbtCoreBridge,
+    detect_live_moonc_version,
+    find_moon_binaries,
+)
 from mbcorpus.quality.decontaminate import CandidateFileInput
 from mbcorpus.quality.dedup import (
     DedupConfig,
@@ -51,6 +56,11 @@ from mbcorpus.quality.heuristics import (
     load_heuristic_filter_config,
 )
 from mbcorpus.quality.split_router import RoutedCandidateRecord
+from mbcorpus.toolchain.config_migrator import (
+    DANGEROUS_CONFIG_HOOK_KEYS,
+    inspect_config_security,
+    migrate_moon_pkg_json_text as _shared_migrate_moon_pkg_json_text,
+)
 from mbcorpus.toolchain.migrator import SafeSyntaxMigrator
 from mbcorpus.toolchain.module_runner import ModuleWorkspaceRunner
 from mbcorpus.toolchain.mooncakes_deps import (
@@ -62,7 +72,6 @@ from mbcorpus.toolchain.win_job import run_bounded_subprocess
 
 DEFAULT_PIPELINE_CONFIG: Path = get_config_path("pipeline.yaml")
 DEFAULT_SOURCES_CONFIG: Path = get_config_path("sources.yaml")
-DEFAULT_MOONC_VERSION: str = "v1.0.0-rc1+3c0520448"
 DEFAULT_CPT_CHECK_TIMEOUT_SEC: float = 90.0
 
 # File-level heuristic rejections that exclude oversized data/fixture/lookup-table files
@@ -159,27 +168,23 @@ _MOONBIT_KEYWORDS: frozenset[str] = frozenset(
 _LEGACY_ASSERTION_MACROS: frozenset[str] = frozenset(
     {
         "assert_eq",
+        "assert_not_eq",
         "assert_ne",
         "assert_true",
         "assert_false",
         "inspect",
+        "json_inspect",
+        "debug_inspect",
         "fail",
     }
 )
 
-_DANGEROUS_HOOK_KEYS: frozenset[str] = frozenset(
-    {
-        "pre-build",
-        "pre_build",
-        "prebuild",
-        "postadd",
-        "post-add",
-    }
-)
+_DANGEROUS_HOOK_KEYS: frozenset[str] = DANGEROUS_CONFIG_HOOK_KEYS
 
 _MOD_NAME_RE = re.compile(r'(?m)^[ \t]*name[ \t]*=[ \t]*"([^"\n]+)"')
 _IMPORT_BLOCK_RE = re.compile(
-    r'(?ms)^[ \t]*import(?P<kind>[ \t]+"?(?:test|wbtest)"?)?[ \t]*\{(?P<body>[^}]*)\}'
+    r'(?ms)^[ \t]*import(?P<prefix_kind>[ \t]+"?(?:test|wbtest)"?)?[ \t]*\{(?P<body>[^}]*)\}'
+    r'(?:[ \t]*for[ \t]+"?(?P<suffix_kind>test|wbtest)"?)?'
 )
 _QUOTED_STR_RE = re.compile(r'"([^"\n]+)"')
 _FILE_HEADER_PARSE_RE = re.compile(
@@ -208,7 +213,7 @@ _CAMEL_SUBWORD_RE = re.compile(r"[A-Z]?[a-z]+|[A-Z]+(?=[A-Z][a-z]|\b)|\d+")
 class CptBuilderConfig:
     """Runtime and quality configuration for Stage 3 CPT corpus assembly."""
 
-    moonc_version: str = DEFAULT_MOONC_VERSION
+    moonc_version: str = field(default_factory=detect_live_moonc_version)
     max_pack_bytes: int = 131072
     max_pack_tokens: int = 32768
     max_repo_bytes: int = 2_097_152
@@ -343,12 +348,7 @@ def load_cpt_builder_config(
         p_cfg = yaml.safe_load(read_text_bom_safe(p_path)) or {}
     qf = p_cfg.get("quality_filters") or {}
 
-    moonc_ver = DEFAULT_MOONC_VERSION
-    if s_path.is_file():
-        s_cfg = yaml.safe_load(read_text_bom_safe(s_path)) or {}
-        tc = s_cfg.get("toolchain") or {}
-        if tc.get("moonc_version"):
-            moonc_ver = str(tc["moonc_version"]).strip()
+    moonc_ver = detect_live_moonc_version(sources_yaml=s_path)
 
     heuristics_cfg = load_heuristic_filter_config(p_path)
     dedup_cfg = load_dedup_config(p_path)
@@ -608,80 +608,12 @@ def migrate_assertion_macros_python(source: str) -> tuple[str, bool, list[str]]:
 
 def inspect_config_security_python(filename: str, content: str) -> list[str]:
     """Pure-Python static hook scanner matching `mbt_core/config_guard` rules."""
-    reasons: list[str] = []
-    norm = _normalize_lf(content)
-    if "--moonbit-unstable-prebuild" in norm:
-        reasons.append(f"{filename}: contains --moonbit-unstable-prebuild")
-
-    if filename.endswith(".json"):
-        try:
-            parsed = json.loads(norm)
-        except json.JSONDecodeError as exc:
-            return [f"{filename}: invalid_json:{exc}"]
-
-        def walk_json(val: Any, path: str) -> None:
-            if isinstance(val, dict):
-                for k, v in val.items():
-                    if str(k).lower() in _DANGEROUS_HOOK_KEYS:
-                        reasons.append(f"{filename}: dangerous JSON hook key {k!r} at {path}")
-                    walk_json(v, f"{path}.{k}")
-            elif isinstance(val, list):
-                for item in val:
-                    walk_json(item, path)
-
-        walk_json(parsed, "root")
-        return reasons
-
-    # Strip `//` line comments before scanning `moon.mod` / `moon.pkg` DSL
-    for raw_ln in norm.splitlines():
-        s = raw_ln.strip()
-        if not s or s.startswith("//"):
-            continue
-        for hk in _DANGEROUS_HOOK_KEYS:
-            if re.search(rf"(?<![A-Za-z0-9_-]){re.escape(hk)}(?![A-Za-z0-9_-])", s, re.IGNORECASE):
-                reasons.append(f"{filename}: dangerous hook directive {hk!r}")
-    return reasons
+    return inspect_config_security(filename, content)
 
 
 def migrate_moon_pkg_json_text(json_text: str) -> str:
-    """Convert legacy `moon.pkg.json` into MoonBit 1.0 `moon.pkg` syntax."""
-    obj = json.loads(_normalize_lf(json_text))
-    if not isinstance(obj, dict):
-        raise ValueError("moon.pkg.json root must be a JSON object")
-
-    sections: list[str] = []
-
-    def render_import_block(header: str, raw_items: Any) -> None:
-        if not isinstance(raw_items, list) or not raw_items:
-            return
-        rendered: list[str] = []
-        for item in raw_items:
-            if isinstance(item, str) and item.strip():
-                rendered.append(f'  "{item.strip()}",')
-            elif isinstance(item, dict) and isinstance(item.get("path"), str):
-                p = item["path"].strip()
-                alias = item.get("alias")
-                if isinstance(alias, str) and alias.strip():
-                    rendered.append(f'  "{p}" @{alias.strip()},')
-                else:
-                    rendered.append(f'  "{p}",')
-        if rendered:
-            sections.append(header + " {\n" + "\n".join(rendered) + "\n}")
-
-    render_import_block("import", obj.get("import"))
-    render_import_block('import "test"', obj.get("test-import"))
-    render_import_block('import "wbtest"', obj.get("wbtest-import"))
-
-    if obj.get("is-main") is True or obj.get("is_main") is True:
-        sections.append('options(\n  "is-main": true,\n)')
-
-    supp = obj.get("supported-targets") or obj.get("supported_targets")
-    if isinstance(supp, str) and supp.strip():
-        sections.append(f"supported_targets = {json.dumps(supp.strip(), ensure_ascii=False)}")
-
-    if not sections:
-        return "\n"
-    return "\n\n".join(sections) + "\n"
+    """Convert legacy `moon.pkg.json` (including JSONC) into valid MoonBit 1.0 `moon.pkg` syntax."""
+    return _shared_migrate_moon_pkg_json_text(json_text)
 
 
 def _copy_clean_module_tree(src_dir: Path, dst_dir: Path) -> None:
@@ -1147,14 +1079,13 @@ def parse_moon_pkg_imports(pkg_content: str, bridge: MbtCoreBridge | None = None
         except Exception:
             pass
 
-    # Strip `//` line comments before matching `import { ... }` blocks
-    uncommented = "\n".join(
-        ln for ln in norm.splitlines() if not ln.lstrip().startswith("//")
-    )
+    # Strip `//` comments outside string literals before matching `import { ... }` blocks
+    uncommented = re.sub(r'(?m)//[^\n]*', "", norm)
     imports: list[str] = []
     for m_blk in _IMPORT_BLOCK_RE.finditer(uncommented):
-        kind_raw = (m_blk.group("kind") or "").strip().strip('"')
-        if kind_raw in ("test", "wbtest"):
+        prefix_kind = (m_blk.group("prefix_kind") or "").strip().strip('"')
+        suffix_kind = (m_blk.group("suffix_kind") or "").strip().strip('"')
+        if prefix_kind in ("test", "wbtest") or suffix_kind in ("test", "wbtest"):
             continue
         for m_str in _QUOTED_STR_RE.finditer(m_blk.group("body")):
             imp = m_str.group(1).strip().strip("/")

@@ -42,6 +42,7 @@ from mbcorpus.builders.cpt_builder import (
     DEFAULT_MOONC_VERSION,
     count_legacy_bang_calls,
 )
+from mbcorpus.mbt_bridge import detect_live_moonc_version
 from mbcorpus.builders.rl_builder import (
     RLVR_BUGFIX_DATA_SOURCE,
     RLVR_DATA_SOURCE,
@@ -879,7 +880,7 @@ def build_quality_report(
             if resolved_moonc:
                 break
     if not resolved_moonc:
-        resolved_moonc = DEFAULT_MOONC_VERSION
+        resolved_moonc = detect_live_moonc_version()
 
     violations: list[str] = []
 

@@ -1,8 +1,10 @@
 # Upstream authoritative sources and version pins for moonbit-corpus.
 
+# Fallback toolchain pins used only when live `moon` / `moonc` binaries are unavailable;
+# runtime provenance always probes `moon version --all` / `moonc -v` dynamically.
 toolchain:
-  moon_version: "0.1.20261126"
-  moonc_version: "v1.0.0-rc1+3c0520448"
+  moon_version: "0.1.20261207"
+  moonc_version: "v1.0.0-rc2+ca74ebe6d"
 
 mooncakes_registry:
   git_index_url: "https://mooncakes.io/git/index"

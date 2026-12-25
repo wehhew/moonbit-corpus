@@ -51,7 +51,12 @@ from mbcorpus.io_utils import (
     sha256_bytes,
     write_text_lf_nobom,
 )
-from mbcorpus.mbt_bridge import MbtCoreBridge, find_moon_binaries
+from mbcorpus.mbt_bridge import (
+    DEFAULT_MOONC_VERSION,
+    MbtCoreBridge,
+    detect_live_moonc_version,
+    find_moon_binaries,
+)
 from mbcorpus.quality.decontaminate import CandidateFileInput, HoldoutDecontamIndex
 from mbcorpus.quality.heuristics import _extract_snapshot_literals_in_test_body
 from mbcorpus.quality.split_router import RoutedCandidateRecord
@@ -86,7 +91,6 @@ SftTaskType = Literal[
 ]
 
 DEFAULT_SOURCES_CONFIG: Path = get_config_path("sources.yaml")
-DEFAULT_MOONC_VERSION: str = "v1.0.0-rc1+3c0520448"
 DEFAULT_MAX_SFT_TOKENS: int = 4096
 DEFAULT_MAX_MBTI_TOKENS: int = 512
 DEFAULT_MAX_CONTEXT_TOKENS: int = 768
@@ -192,7 +196,7 @@ _KEYWORDS_NOT_BANG_CALL: frozenset[str] = frozenset(
 
 _LEGACY_BANG_CALL_RE = re.compile(r"\b([a-z_][A-Za-z0-9_]*)[!?]\s*\(")
 _LEGACY_ASSERT_MACRO_RE = re.compile(
-    r"\b(assert_eq|assert_ne|assert_true|assert_false|inspect|fail)!\s*\("
+    r"\b(assert_eq|assert_not_eq|assert_ne|assert_true|assert_false|inspect|json_inspect|debug_inspect|fail)!\s*\("
 )
 _LEGACY_GENERIC_HEADER_RE = re.compile(
     r"^(\s*(?:pub(?:\([^)]*\))?\s+)?(?:priv\s+)?(?:async\s+)?)fn\s+"
@@ -208,7 +212,12 @@ _INTERNAL_PACKAGE_TYPE_RE = re.compile(
     r"(?:@[A-Za-z0-9_-]*/?internal\b|\binternal/[A-Za-z0-9_/-]+)"
 )
 _ABORT_OR_TODO_STUB_RE = re.compile(
-    r"(?:\b(?:abort|panic)!?\s*\(|\.\s*todo\s*\()"
+    r"(?:\b(?:abort|panic)\s*[!(]"
+    r"|(?:\.\s*todo|\btodo)\s*[!(]"
+    r"|@[A-Za-z0-9_/-]+\s*\.\s*todo\b"
+    r"|(?<!\.)\.\.\.(?!\.)"
+    r"|\|>\s*(?:@[A-Za-z0-9_/-]+\.)?(?:abort|panic|todo)\b"
+    r"|(?<![.\w])(?:@[A-Za-z0-9_/-]+\.)?(?:abort|panic)\b(?!\s*[:~=]))"
 )
 _TOP_TEST_DECL_RE = re.compile(
     r'(?m)^[ \t]*(?:async[ \t]+)?test(?:[ \t]+"(?:\\.|[^"\\\n])*")?(?:[ \t]*\([^)\n]*\))?[ \t]*\{'
@@ -355,24 +364,7 @@ def _normalize_lf(text: str) -> str:
 
 def detect_moonc_version(sources_yaml: Path | None = None) -> str:
     """Detect active `moonc` version string or fall back to `configs/sources.yaml`."""
-    try:
-        moon_bin, _ = find_moon_binaries()
-        res = run_bounded_subprocess([str(moon_bin), "version", "--all"], timeout_sec=5.0)
-        if res.returncode == 0:
-            m = _MOONC_VER_LINE_RE.search(res.stdout)
-            if m:
-                return m.group(1).strip()
-    except (FileNotFoundError, OSError):
-        pass
-
-    cfg_path = sources_yaml or DEFAULT_SOURCES_CONFIG
-    if cfg_path.is_file():
-        cfg = yaml.safe_load(read_text_bom_safe(cfg_path)) or {}
-        tc = cfg.get("toolchain") or {}
-        ver = str(tc.get("moonc_version") or "").strip()
-        if ver:
-            return ver
-    return DEFAULT_MOONC_VERSION
+    return detect_live_moonc_version(sources_yaml=sources_yaml)
 
 
 def validate_sft_routing_gate(
@@ -640,7 +632,9 @@ def scan_sft_antipatterns(
     if not anticheat_checked:
         if not allow_tests and _TOP_TEST_DECL_RE.search(scrubbed):
             violations.append("forbidden_test_block_in_impl")
-        if re.search(r"(?m)^\s*(?:pub\s+)?extern\b", scrubbed):
+        if re.search(r"(?m)^\s*(?:pub\s+)?extern\b", scrubbed) or re.search(
+            r"#\s*external\b", scrubbed
+        ):
             violations.append("forbidden_extern_ffi")
         if _FORBIDDEN_COMPILER_ATTR_RE.search(scrubbed):
             violations.append("forbidden_compiler_attribute")
