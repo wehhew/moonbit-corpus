@@ -221,9 +221,10 @@ test "analyze_source fixes for i, x in counting and handles 1.0 builtin types, o
 }
 
 ///|
-test "analyze_source token fallback still counts for i, x in and for (k, v) in on partial broken source" {
+test "analyze_source token fallback counts for i, x in, for (k, v) in, and struct-pattern for { a, b } in on partial broken source" {
   let broken_src =
-    #|pub fn partial(xs : Array[Int], m : Map[String, Int]) -> Int {
+    #|pub struct P { a : Int; b : Int }
+    #|pub fn partial(xs : Array[Int], m : Map[String, Int], ps : Array[P]) -> Int {
     #|  let mut acc = 0
     #|  for i, x in xs {
     #|    acc += i + x
@@ -232,12 +233,45 @@ test "analyze_source token fallback still counts for i, x in and for (k, v) in o
     #|    ignore(k)
     #|    acc += v
     #|  }
+    #|  for { a, b } in ps {
+    #|    acc += a + b
+    #|  }
+    #|  for i, { a, b } in ps {
+    #|    acc += i + a + b
+    #|  }
     #|  for c = 0; c < 3; c = c + 1 {
     #|    acc += c
+    #|  }
+    #|  for {
+    #|    break
     #|  }
     #|  acc +
     #|}
   let res = @ast_analyzer.analyze_source(filename="broken_for.mbt", source=broken_src)
   assert_eq(res.has_parse_error, true)
-  assert_eq(res.feature_counts.get("for_in"), Some(2))
+  assert_eq(res.feature_counts.get("for_in"), Some(4))
+}
+
+///|
+test "analyze_source preserves TopLetDef signature when attributes contain equals signs" {
+  let src =
+    #|///|
+    #|#deprecated("a=b")
+    #|pub let cfg_val : Int = 42
+    #|
+    #|///|
+    #|#cfg(target="wasm")
+    #|pub const MAX_ITEMS : Int = 100
+  let res = @ast_analyzer.analyze_source(filename="let_attr.mbt", source=src)
+  assert_eq(res.has_parse_error, false)
+  assert_eq(res.symbols.length(), 2)
+  assert_eq(res.symbols[0].kind, "let")
+  assert_eq(res.symbols[0].name, "cfg_val")
+  assert_eq(res.symbols[0].signature, "#deprecated(\"a=b\")\npub let cfg_val : Int")
+  assert_eq(res.symbols[1].kind, "const")
+  assert_eq(res.symbols[1].name, "MAX_ITEMS")
+  assert_eq(
+    res.symbols[1].signature,
+    "#cfg(target=\"wasm\")\npub const MAX_ITEMS : Int",
+  )
 }

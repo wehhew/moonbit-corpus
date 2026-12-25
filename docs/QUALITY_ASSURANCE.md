@@ -60,7 +60,8 @@ flowchart LR
    - 函数式与控制流：`match` 模式匹配、`is` 模式判断、守卫、`for .. in` 区间与集合迭代、`loop` 标签循环；
    - 参数惯用法：标签参数 `label~`、可选参数 `opt?`、带默认值参数；
    - 测试范式：`test "..."`、`inspect(..., content=...)`、`@quickcheck`；
-   - 并发与零拷贝匹配（`v1.6.0` 扩充至 15 项）：`async fn`、`StringView` / `BytesView` / `ArrayView` 视图类型、`lexmatch`（均经去注释与去字符串字面量后精确统计）。
+   - 并发与零拷贝匹配（`v1.6.0` 扩充至 15 项）：`async fn`、`StringView` / `BytesView` / `ArrayView` / `MutArrayView` 视图类型、`lexmatch` / `lexscan`；
+   - MoonBit 1.0 RC3/GA 新增特性监控（扩充至 **19 项**）：`extend_trait`（`extend ... with`）、`defer_errdefer`（`defer` / `errdefer`）、`declare_ffi`（`declare` / `extern` / `#external`）、`proof_contract`（`proof_assert` / `proof_let` / `where { proof_*: }` / `#proof_*` / `∀`/`∃`/`→`，均经去注释与去字符串字面量后精确统计）。
 3. **去重与去污硬断言**：
    - 精确去重后 SHA-256 重复率 $= 0\%$；同一源码文件不会同时出现在“模块拓扑拼接包”与“独立单文件”中；
    - 内部跨阶段隔离断言：`len(set(cpt.repo_cluster_id) & set(rl.repo_cluster_id)) == 0` 且 `len(set(sft.repo_cluster_id) & set(rl.repo_cluster_id)) == 0`；

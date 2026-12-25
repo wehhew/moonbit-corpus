@@ -26,7 +26,12 @@ from mbcorpus.builders.cpt_builder import (
     classify_and_normalize_module,
     count_legacy_bang_calls,
 )
-from mbcorpus.builders.rl_builder import _upgrade_mbt_for_rc1
+from mbcorpus.builders.rl_builder import (
+    _MOONBIT_KEYWORDS as RL_KEYWORDS,
+    _PRELUDE_AND_ASSERTION_NAMES as RL_PRELUDE_NAMES,
+    _upgrade_mbt_for_rc1,
+    default_constant_expr_for_type,
+)
 from mbcorpus.builders.sft_builder import (
     _BUILTIN_MBTI_TYPES,
     _mutate_via_bridge_or_fallback,
@@ -485,6 +490,494 @@ def test_cpt_tier2_uses_shared_syntax_upgrader_and_preserves_show_consumers(
     assert "Array::new" not in norm_b
     assert "inspect!" not in norm_b
 
+    # Case C: Multi-file legacy module with a custom user-defined `struct Set` in `set.mbt`
+    # and `Set::new()` called from `lib.mbt`. Tier 2 must NOT corrupt `fn Set::new()` nor
+    # falsely reject the module via cross-file constructor rewriting.
+    mod_c = tmp_path / "tier2_custom_set_multifile"
+    mod_c.mkdir()
+    write_text_lf_nobom(mod_c / "moon.mod.json", '{"name": "acme/t2c", "version": "0.1.0"}\n')
+    write_text_lf_nobom(mod_c / "moon.pkg.json", "{}\n")
+    write_text_lf_nobom(
+        mod_c / "set.mbt",
+        (
+            "pub struct Set {\n"
+            "  bits : Int\n"
+            "} derive(Eq)\n\n"
+            "pub fn Set::new() -> Set {\n"
+            "  { bits: 0 }\n"
+            "}\n"
+        ),
+    )
+    write_text_lf_nobom(
+        mod_c / "lib.mbt",
+        (
+            "pub fn empty_bits() -> Int {\n"
+            "  Set::new().bits\n"
+            "}\n\n"
+            'test "custom_set" {\n'
+            "  assert_eq!(empty_bits(), 0)\n"
+            "}\n"
+        ),
+    )
+    res_c = classify_and_normalize_module(mod_c, runner=runner, migrator=migrator, bridge=live_bridge)
+    assert res_c.accepted is True, f"Tier 2 falsely rejected custom Set module: {res_c.rejection_reason}"
+    assert res_c.quality_tier == "tier2_migrated"
+    assert "pub fn Set::new()" in res_c.normalized_files["set.mbt"]
+    assert "#derive(Eq)" in res_c.normalized_files["set.mbt"]
+    assert "Set::new().bits" in res_c.normalized_files["lib.mbt"]
+    assert "assert_eq!" not in res_c.normalized_files["lib.mbt"]
+
+    # Case D: Multi-file legacy module with cross-file custom `struct Set` + `derive(Show, Eq)`
+    # (on both `Set` and a separate `Tag` in `lib.mbt`) and NO `Show` consumer. Fallback 2a must
+    # keep `#derive(Debug, Eq)` while reverting only the colliding `Set::new()` constructor rewrite.
+    mod_d = tmp_path / "tier2_custom_set_multifile_keep_debug"
+    mod_d.mkdir()
+    write_text_lf_nobom(mod_d / "moon.mod.json", '{"name": "acme/t2d", "version": "0.1.0"}\n')
+    write_text_lf_nobom(mod_d / "moon.pkg.json", "{}\n")
+    write_text_lf_nobom(
+        mod_d / "set.mbt",
+        (
+            "pub struct Set {\n"
+            "  bits : Int\n"
+            "} derive(Show, Eq)\n\n"
+            "pub fn Set::new() -> Set {\n"
+            "  { bits: 0 }\n"
+            "}\n"
+        ),
+    )
+    write_text_lf_nobom(
+        mod_d / "lib.mbt",
+        (
+            "pub(all) struct Tag {\n"
+            "  id : Int32\n"
+            "} derive(Show, Eq)\n\n"
+            "pub fn empty_bits() -> Int {\n"
+            "  let t : Tag = { id: 0 }\n"
+            "  ignore(t)\n"
+            "  Set::new().bits\n"
+            "}\n\n"
+            'test "custom_set_debug" {\n'
+            "  assert_eq!(empty_bits(), 0)\n"
+            "}\n"
+        ),
+    )
+    res_d = classify_and_normalize_module(mod_d, runner=runner, migrator=migrator, bridge=live_bridge)
+    assert res_d.accepted is True, f"Tier 2 falsely rejected custom Set + Debug module: {res_d.rejection_reason}"
+    assert res_d.quality_tier == "tier2_migrated"
+    assert "#derive(Debug, Eq)" in res_d.normalized_files["set.mbt"]
+    assert "#derive(Show" not in res_d.normalized_files["set.mbt"]
+    assert "#derive(Debug, Eq)" in res_d.normalized_files["lib.mbt"]
+    assert "#derive(Show" not in res_d.normalized_files["lib.mbt"]
+    assert "pub fn Set::new()" in res_d.normalized_files["set.mbt"]
+    assert "Set::new().bits" in res_d.normalized_files["lib.mbt"]
+    assert "assert_eq!" not in res_d.normalized_files["lib.mbt"]
+
+    # Case E: Multi-file legacy module with cross-file custom `struct Set` + `derive(Show, Eq)`
+    # AND an `inspect(...)` Show consumer. Fallback 2a fails (missing `Show`), so Fallback 2b
+    # must fall back to `#derive(Show, Eq)` while keeping `Set::new()`.
+    mod_e = tmp_path / "tier2_custom_set_multifile_show_consumer"
+    mod_e.mkdir()
+    write_text_lf_nobom(mod_e / "moon.mod.json", '{"name": "acme/t2e", "version": "0.1.0"}\n')
+    write_text_lf_nobom(mod_e / "moon.pkg.json", "{}\n")
+    write_text_lf_nobom(
+        mod_e / "set.mbt",
+        (
+            "pub struct Set {\n"
+            "  bits : Int\n"
+            "} derive(Show, Eq)\n\n"
+            "pub fn Set::new() -> Set {\n"
+            "  { bits: 0 }\n"
+            "}\n"
+        ),
+    )
+    write_text_lf_nobom(
+        mod_e / "lib.mbt",
+        (
+            "pub fn make_empty_set() -> Set {\n"
+            "  Set::new()\n"
+            "}\n\n"
+            'test "custom_set_show_inspect" {\n'
+            '  inspect!(make_empty_set(), content="{bits: 0}")\n'
+            "}\n"
+        ),
+    )
+    res_e = classify_and_normalize_module(mod_e, runner=runner, migrator=migrator, bridge=live_bridge)
+    assert res_e.accepted is True, f"Tier 2 falsely rejected custom Set + Show consumer module: {res_e.rejection_reason}"
+    assert res_e.quality_tier == "tier2_migrated"
+    assert "#derive(Show, Eq)" in res_e.normalized_files["set.mbt"]
+    assert "pub fn Set::new()" in res_e.normalized_files["set.mbt"]
+    assert "Set::new()" in res_e.normalized_files["lib.mbt"]
+    assert "inspect!" not in res_e.normalized_files["lib.mbt"]
+
+    # Verify real MoonBit 1.0 `enumview` (non-generic & generic) and `extenum` fixtures parse
+    # cleanly under `moonbitlang/parser@0.4.11` and do not have their local constructors corrupted.
+    valid_views_src = (
+        "pub enumview Set {\n"
+        "  A\n"
+        "} for Int with view(self) {\n"
+        "  ignore(self)\n"
+        "  A\n"
+        "}\n\n"
+        "pub enumview[T : Eq] Map {\n"
+        "  Empty\n"
+        "  Cons(T, ArrayView[T])\n"
+        "} for ArrayView[T] with map_view(self) {\n"
+        "  match self {\n"
+        "    [] => Empty\n"
+        "    [h, .. t] => Cons(h, t)\n"
+        "  }\n"
+        "}\n\n"
+        "pub extenum HashSet\n"
+        "extenum HashSet += {\n"
+        "  One\n"
+        "}\n"
+        "declare pub extenum Bytes\n\n"
+        "pub fn use_all(n : Int) -> Unit {\n"
+        "  ignore((Set::new(), Map::new(capacity=2), HashSet::new(), Bytes::new(n)))\n"
+        "}\n"
+    )
+    ana_views = live_bridge.analyze_source("valid_views.mbt", valid_views_src)
+    assert ana_views["has_parse_error"] is False
+    rep_views = upgrade_mbt_source_with_report(valid_views_src)
+    assert rep_views.upgraded_source == valid_views_src
+    assert rep_views.changed is False
+    assert rep_views.upgraded_constructors is False
+
+
+def test_cpt_tier2_fallback_sequence_preserves_debug_and_avoids_redundant_checks(
+    tmp_path: Path,
+) -> None:
+    """Offline state-machine verification for Tier 2 Fallback 1 / 2a / 2b order."""
+    from types import SimpleNamespace
+
+    def _build_mod(name: str, set_src: str, lib_src: str) -> Path:
+        mod_dir = tmp_path / name
+        mod_dir.mkdir()
+        write_text_lf_nobom(mod_dir / "moon.mod.json", f'{{"name": "acme/{name}", "version": "0.1.0"}}\n')
+        write_text_lf_nobom(mod_dir / "moon.pkg.json", "{}\n")
+        write_text_lf_nobom(mod_dir / "set.mbt", set_src)
+        write_text_lf_nobom(mod_dir / "lib.mbt", lib_src)
+        return mod_dir
+
+    class _RecordingRunner:
+        def __init__(self, predicate: Any, *, quarantine_on: Any = None) -> None:
+            self._predicate = predicate
+            self._quarantine_on = quarantine_on
+            self.seen_states: list[tuple[bool, bool]] = []
+
+        def format_module(self, _mod_dir: Path) -> None:
+            return None
+
+        def check_module(self, mod_dir: Path, *, deny_warn: bool = False, frozen: bool = True) -> Any:
+            del deny_warn, frozen
+            set_txt = read_text_bom_safe(mod_dir / "set.mbt")
+            lib_txt = read_text_bom_safe(mod_dir / "lib.mbt")
+            has_debug = "#derive(Debug" in set_txt
+            rewrote_ctor = "Set([])" in lib_txt
+            self.seen_states.append((has_debug, rewrote_ctor))
+            if self._quarantine_on is not None and self._quarantine_on(has_debug, rewrote_ctor):
+                return SimpleNamespace(
+                    passed=False,
+                    quarantined=True,
+                    quarantine_reasons=("mock_hook",),
+                )
+            return SimpleNamespace(
+                passed=bool(self._predicate(has_debug, rewrote_ctor)),
+                quarantined=False,
+                quarantine_reasons=(),
+            )
+
+    set_with_show = (
+        "pub struct Set {\n  bits : Int\n} derive(Show, Eq)\n"
+        "pub fn Set::new() -> Set { { bits: 0 } }\n"
+    )
+    lib_using_set = "pub fn empty_bits() -> Int { Set::new().bits }\n"
+
+    # 1. Cross-file custom Set + NO Show consumer: passes on Fallback 2a `(Debug=True, ctor=False)`
+    r1 = _RecordingRunner(lambda has_debug, rewrote_ctor: not rewrote_ctor)
+    res1 = classify_and_normalize_module(
+        _build_mod("seq_keep_debug", set_with_show, lib_using_set),
+        runner=r1,
+    )
+    assert res1.accepted is True
+    assert r1.seen_states == [(True, True), (False, True), (True, False)]
+    assert "#derive(Debug, Eq)" in res1.normalized_files["set.mbt"]
+    assert "Set::new().bits" in res1.normalized_files["lib.mbt"]
+
+    # 2. Cross-file custom Set + Show consumer: Fallback 2a fails, passes on Fallback 2b `(Debug=False, ctor=False)`
+    r2 = _RecordingRunner(lambda has_debug, rewrote_ctor: (not has_debug) and (not rewrote_ctor))
+    res2 = classify_and_normalize_module(
+        _build_mod("seq_show_consumer", set_with_show, lib_using_set),
+        runner=r2,
+    )
+    assert res2.accepted is True
+    assert r2.seen_states == [(True, True), (False, True), (True, False), (False, False)]
+    assert "#derive(Show, Eq)" in res2.normalized_files["set.mbt"]
+    assert "Set::new().bits" in res2.normalized_files["lib.mbt"]
+
+    # 3. Cross-file custom Set + NO `derive(Show)` + real compile error: must NOT run Fallback 1 or 2b
+    set_no_show = (
+        "pub struct Set {\n  bits : Int\n} derive(Eq)\n"
+        "pub fn Set::new() -> Set { { bits: 0 } }\n"
+    )
+    r3 = _RecordingRunner(lambda _has_debug, _rewrote_ctor: False)
+    res3 = classify_and_normalize_module(
+        _build_mod("seq_no_show_fail", set_no_show, lib_using_set),
+        runner=r3,
+    )
+    assert res3.accepted is False
+    assert res3.rejection_reason == "compiler_check_failed"
+    assert r3.seen_states == [(False, True), (False, False)]
+
+    # 4. Only `derive(Show)` upgraded (NO constructors): must run Fallback 1 only, skipping 2a & 2b
+    lib_no_ctor = "pub fn const_zero() -> Int { 0 }\n"
+    r4 = _RecordingRunner(lambda _has_debug, _rewrote_ctor: False)
+    res4 = classify_and_normalize_module(
+        _build_mod("seq_show_only_fail", set_with_show, lib_no_ctor),
+        runner=r4,
+    )
+    assert res4.accepted is False
+    assert res4.rejection_reason == "compiler_check_failed"
+    assert r4.seen_states == [(True, False), (False, False)]
+
+    # 5. Quarantine during Fallback 2a must immediately stop and NOT run Fallback 2b
+    r5 = _RecordingRunner(
+        lambda _has_debug, _rewrote_ctor: False,
+        quarantine_on=lambda has_debug, rewrote_ctor: has_debug and (not rewrote_ctor),
+    )
+    res5 = classify_and_normalize_module(
+        _build_mod("seq_quarantine_2a", set_with_show, lib_using_set),
+        runner=r5,
+    )
+    assert res5.accepted is False
+    assert res5.rejection_reason == "quarantined_build_script"
+    assert r5.seen_states == [(True, True), (False, True), (True, False)]
+
+
+def test_syntax_upgrader_preserves_fn_defs_local_types_and_handles_complex_derives_and_puns() -> None:
+    # 1. Function definitions (`fn ... Type::new(`) and locally declared custom types MUST NOT be corrupted
+    fn_defs = (
+        "pub struct Set[T] {\n  xs : Array[T]\n}\n"
+        "pub fn[T] Set::new() -> Set[T] {\n  { xs: [] }\n}\n"
+        "pub fn use_local_set() -> Set[Int] {\n  Set::new()\n}\n"
+        "pub fn[T] Array::new() -> Array[T] {\n  []\n}\n"
+        "pub fn Bytes::new(len : Int) -> Bytes {\n  Bytes::make(len, b'\\x00')\n}\n"
+        "pub fn StringBuilder::new(size_hint~ : Int = 0) -> StringBuilder {\n"
+        "  StringBuilder(capacity=size_hint)\n"
+        "}\n"
+    )
+    rep_defs = upgrade_mbt_source_with_report(fn_defs)
+    assert rep_defs.upgraded_source == fn_defs
+    assert rep_defs.changed is False
+
+    # 1b. Locally declared `enumview` (non-generic, generic, multiline), `extenum` (base, extend,
+    #     declare), `trait`, `typealias ... as Alias`, and comment-prefixed decls MUST NOT be rewritten
+    enumview_set = (
+        "pub enumview Set {\n"
+        "  A\n"
+        "} for Int with view(self) {\n"
+        "  ignore(self)\n"
+        "  A\n"
+        "}\n"
+        "pub fn use_enumview_set() -> Unit {\n"
+        "  ignore((Set::new(), Set::new(capacity=4)))\n"
+        "}\n"
+    )
+    rep_ev = upgrade_mbt_source_with_report(enumview_set)
+    assert rep_ev.upgraded_source == enumview_set
+    assert rep_ev.changed is False
+    assert rep_ev.upgraded_constructors is False
+
+    # Generic `enumview[T]` (both attached and spaced/multiline) puts `[...]` BEFORE type name
+    generic_enumviews = (
+        "pub enumview[T] Set {\n"
+        "  A(T)\n"
+        "} for Array[T] with view(self) {\n"
+        "  A(self[0])\n"
+        "}\n"
+        "pub(all) enumview [T : Eq] Map {\n"
+        "  B(T)\n"
+        "} for Array[T] with map_view(self) {\n"
+        "  B(self[0])\n"
+        "}\n"
+        "pub enumview[\n"
+        "  T,\n"
+        "] HashSet {\n"
+        "  C(T)\n"
+        "} for Array[T] with hs_view(self) {\n"
+        "  C(self[0])\n"
+        "}\n"
+        "pub fn use_generic_views() -> Unit {\n"
+        "  ignore((Set::new(), Map::new(capacity=2), HashSet::new()))\n"
+        "}\n"
+    )
+    rep_gev = upgrade_mbt_source_with_report(generic_enumviews)
+    assert rep_gev.upgraded_source == generic_enumviews
+    assert rep_gev.changed is False
+    assert rep_gev.upgraded_constructors is False
+
+    # Real MoonBit 1.0 `extenum` forms (base, `+=` local extension, `declare`), shorthand,
+    # local `trait`, pre-1.0 `typealias ... as Alias`, and comment-prefixed declarations
+    extenum_and_friends = (
+        "pub extenum Set\n"
+        "extenum Set += {\n"
+        "  A\n"
+        "}\n"
+        "declare pub extenum Bytes\n"
+        "pub trait Map {\n"
+        "  new() -> Self\n"
+        "}\n"
+        "pub typealias @custom.MyHashMap as HashMap\n"
+        "/* local */ pub enumview HashSet { A }\n"
+        "pub fn use_custom_views(n : Int) -> Unit {\n"
+        "  ignore((Set::new(), Map::new(), HashMap::new(), HashSet::new(), Bytes::new(n)))\n"
+        "}\n"
+    )
+    rep_ext = upgrade_mbt_source_with_report(extenum_and_friends)
+    assert rep_ext.upgraded_source == extenum_and_friends
+    assert rep_ext.changed is False
+    assert rep_ext.upgraded_constructors is False
+
+    # Foreign `extenum @other.Set += { A }` and `typealias Array as MyArray` MUST NOT block stdlib upgrades
+    non_shadowing = (
+        "extenum @other.Set += {\n"
+        "  A\n"
+        "}\n"
+        "pub typealias Array as MyArray\n"
+        "pub fn still_stdlib() -> Unit {\n"
+        "  ignore((Set::new(), Array::new()))\n"
+        "}\n"
+    )
+    rep_non_shadow = upgrade_mbt_source_with_report(non_shadowing)
+    assert rep_non_shadow.changed is True
+    assert "Set([])" in rep_non_shadow.upgraded_source
+    assert "Array(capacity=0)" in rep_non_shadow.upgraded_source
+
+    # Qualified `@set.Set::new()` is still upgraded even when local `enumview[T] Set` exists
+    mixed_ev = (
+        "pub enumview[T] Set { A(T) } for Array[T] with view(self) { A(self[0]) }\n"
+        "pub fn mixed() -> Unit {\n"
+        "  ignore((Set::new(), @set.Set::new()))\n"
+        "}\n"
+    )
+    rep_mixed = upgrade_mbt_source_with_report(mixed_ev)
+    assert rep_mixed.changed is True
+    assert "Set::new()" in rep_mixed.upgraded_source
+    assert "@set.Set([])" in rep_mixed.upgraded_source
+
+    # Commented-out `enumview`/`extenum` must NOT falsely block stdlib constructor upgrades
+    decoy_ev = (
+        "// pub enumview Set { A }\n"
+        "// pub enumview[T] HashSet { A(T) }\n"
+        "/* pub extenum Map */\n"
+        "pub fn real_stdlib() -> Unit {\n"
+        "  ignore((Set::new(), Map::new(), HashSet::new()))\n"
+        "}\n"
+    )
+    rep_decoy_ev = upgrade_mbt_source_with_report(decoy_ev)
+    assert rep_decoy_ev.changed is True
+    assert "Set([])" in rep_decoy_ev.upgraded_source
+    assert "Map([])" in rep_decoy_ev.upgraded_source
+    assert "HashSet([])" in rep_decoy_ev.upgraded_source
+
+    # 2. Multiline generic struct header, newline before `derive`, multiline tuple struct,
+    #    comment line between `}` and `derive`, and inline comment inside `derive(...)`
+    complex_derives = (
+        "pub(all) struct LongBox[\n"
+        "  T,\n"
+        "  U,\n"
+        "] {\n"
+        "  a : T\n"
+        "  b : U\n"
+        "} derive(Eq, Show)\n\n"
+        "pub(all) struct NewlineDerive {\n"
+        "  x : Int\n"
+        "}\n"
+        "derive(Eq, Show)\n\n"
+        "pub(all) struct TupleMulti(\n"
+        "  Int,\n"
+        "  String,\n"
+        ") derive(Eq, Show)\n\n"
+        "pub(all) struct CommentBetween {\n"
+        "  x : Int\n"
+        "}\n"
+        "// keep\n"
+        "derive(\n"
+        "  Eq, // eq comment\n"
+        "  Show,\n"
+        ")\n"
+    )
+    up_cd = upgrade_mbt_source_for_1_0(complex_derives)
+    assert "#derive(Eq, Debug)\npub(all) struct LongBox[" in up_cd
+    assert "#derive(Eq, Debug)\npub(all) struct NewlineDerive {" in up_cd
+    assert "#derive(Eq, Debug)\npub(all) struct TupleMulti(" in up_cd
+    assert "#derive(Eq, Debug)\npub(all) struct CommentBetween {" in up_cd
+    assert "// keep" in up_cd
+    assert "// eq comment" not in up_cd  # stripped to keep `#derive(...)` valid single-line MoonBit
+    assert "} derive(" not in up_cd
+    assert "\nderive(" not in up_cd
+    assert upgrade_mbt_source_for_1_0(up_cd) == up_cd  # idempotent
+
+    # 3. Punned `size_hint~` / `capacity~` and trailing-comma `Bytes::new(n,)`
+    puns = (
+        "pub fn mk(size_hint : Int, capacity : Int) -> Unit {\n"
+        "  let a1 : Array[Int] = Array::new(size_hint~)\n"
+        "  let a2 : Array[Int] = Array::new(capacity~)\n"
+        "  let sb1 = StringBuilder::new(size_hint~)\n"
+        "  let sb2 = StringBuilder(size_hint~)\n"
+        "  let m : Map[String, Int] = Map::new(capacity~)\n"
+        "  let hm = @hashmap.HashMap::new(capacity~)\n"
+        "  let bs = Bytes::new(size_hint,)\n"
+        "  ignore((a1, a2, sb1, sb2, m, hm, bs))\n"
+        "}\n"
+    )
+    up_puns = upgrade_mbt_source_for_1_0(puns)
+    assert "Array(capacity=size_hint)" in up_puns
+    assert "Array(capacity~)" in up_puns
+    assert "StringBuilder(capacity=size_hint)" in up_puns
+    assert "size_hint~" not in up_puns
+    assert "Map([], capacity~)" in up_puns
+    assert "@hashmap.HashMap([], capacity~)" in up_puns
+    assert "Bytes::make(size_hint, b'\\x00')" in up_puns
+
+
+def test_rl_builder_tables_synced_with_moonbit_1_0() -> None:
+    assert MOONBIT_1_0_BUILTIN_TYPES <= RL_PRELUDE_NAMES
+    assert MOONBIT_1_0_KEYWORDS <= RL_KEYWORDS
+    for ty in ("Int8", "UInt8", "UInt32", "Float32", "Float64", "BigInt"):
+        assert default_constant_expr_for_type(ty, variant="zero") is not None
+        assert default_constant_expr_for_type(ty, variant="nonzero") is not None
+
+
+@pytest.mark.skipif(not HAS_MOON, reason="MoonBit toolchain not installed")
+def test_ast_analyzer_struct_for_in_fallback_and_let_attr_equals(
+    live_bridge: MbtCoreBridge,
+) -> None:
+    broken_struct_for = (
+        "pub struct P { a : Int; b : Int }\n"
+        "pub fn f(ps : Array[P]) -> Int {\n"
+        "  let mut s = 0\n"
+        "  for { a, b } in ps {\n"
+        "    s += a + b\n"
+        "  }\n"
+        "  for i, { a, b } in ps {\n"
+        "    s += i + a + b\n"
+        "  }\n"
+        "  for {\n"
+        "    break\n"
+        "  }\n"
+        "  s +\n"
+        "}\n"
+    )
+    ana_f = live_bridge.analyze_source("broken_struct_for.mbt", broken_struct_for)
+    assert ana_f["has_parse_error"] is True
+    assert ana_f["feature_counts"].get("for_in") == 2
+
+    let_attr = '///|\n#deprecated("a=b")\npub let cfg_val : Int = 42\n'
+    ana_l = live_bridge.analyze_source("let_attr.mbt", let_attr)
+    assert ana_l["has_parse_error"] is False
+    assert ana_l["symbols"][0]["signature"] == '#deprecated("a=b")\npub let cfg_val : Int'
+
 
 # ==============================================================================
 # 5. Layer 3 Monitoring Expansion + `moonc-prove` Probe Helper
@@ -548,10 +1041,13 @@ def test_audit_report_layer3_monitors_rc3_ga_syntax_and_ignores_decoys() -> None
         "///|\n"
         "declare pub fn foreign_probe(x : Int) -> Int\n\n"
         "///|\n"
+        "declare pub suberror ForeignErr\n\n"
+        "///|\n"
         "#external\n"
         "pub type RawPtr\n\n"
         "///|\n"
         "pub fn with_cleanup(x : Int) -> Int where {\n"
+        "  decrease: { x },\n"
         "  proof_require: x >= 0,\n"
         "  proof_ensure: res => res >= 0,\n"
         "} {\n"
@@ -572,7 +1068,7 @@ def test_audit_report_layer3_monitors_rc3_ga_syntax_and_ignores_decoys() -> None
     assert mat_real["defer_errdefer"]["doc_count"] == 1
     assert mat_real["defer_errdefer"]["occurrence_count"] == 2
     assert mat_real["declare_ffi"]["doc_count"] == 1
-    assert mat_real["declare_ffi"]["occurrence_count"] == 2
+    assert mat_real["declare_ffi"]["occurrence_count"] == 3
     assert mat_real["proof_contract"]["doc_count"] == 1
     assert mat_real["proof_contract"]["occurrence_count"] >= 3
 

@@ -167,14 +167,14 @@ _SYNTAX_EXTEND_TRAIT_RE = re.compile(
 )
 _SYNTAX_DEFER_ERRDEFER_RE = re.compile(r"(?<!\.)\b(?:defer|errdefer)\b")
 _SYNTAX_DECLARE_FFI_RE = re.compile(
-    r"(?:\bdeclare\s+(?:pub(?:\([^)\n]*\))?\s+|priv\s+|async\s+)*(?:fn|let|const|type|struct|enum|trait|impl)\b"
+    r"(?:\bdeclare\s+(?:pub(?:\([^)\n]*\))?\s+|priv\s+|async\s+)*(?:fn|let|const|type|struct|enum|suberror|enumview|extenum|trait|impl)\b"
     r"|\bextern\s+(?:\"[^\n\"]*\"\s+)?(?:pub(?:\([^)\n]*\))?\s+|priv\s+|async\s+)*(?:fn|type)\b"
     r"|^[ \t]*#external\b)",
     re.MULTILINE,
 )
 _SYNTAX_PROOF_CONTRACT_RE = re.compile(
     r"(?:\b(?:proof_assert|proof_let)\b"
-    r"|\bwhere\s*\{[^{}]*\bproof_[a-z_]+\s*:"
+    r"|\bwhere\s*\{(?:[^{}]|\{[^{}]*\})*\bproof_[a-z_]+\s*:"
     r"|^[ \t]*#proof_[a-z_]+\b"
     r"|[\u2200\u2203\u2192])",
     re.MULTILINE,

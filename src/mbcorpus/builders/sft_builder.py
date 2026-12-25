@@ -242,8 +242,11 @@ _RUST_PRIMITIVE_SUBS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"(->\s*)UInt8\b"), r"\1u8"),
     (re.compile(r"(->\s*)Byte\b"), r"\1u8"),
     (re.compile(r"(->\s*)Float64\b"), r"\1f64"),
+    (re.compile(r"(->\s*)Double\b"), r"\1f64"),
     (re.compile(r"(->\s*)Float32\b"), r"\1f32"),
+    (re.compile(r"(->\s*)Float\b"), r"\1f32"),
     (re.compile(r"(->\s*)Int\b"), r"\1i32"),
+    (re.compile(r"(->\s*)UInt\b"), r"\1u32"),
     (re.compile(r"(->\s*)Bool\b"), r"\1bool"),
 )
 
