@@ -69,6 +69,11 @@ from mbcorpus.toolchain.mooncakes_deps import (
     sync_worker_mooncakes_mount,
     unmount_worker_mooncakes,
 )
+from mbcorpus.toolchain.syntax_upgrader import (
+    MOONBIT_1_0_KEYWORDS,
+    MOONBIT_LEGACY_ASSERTION_MACROS,
+    upgrade_mbt_source_with_report,
+)
 from mbcorpus.toolchain.win_job import run_bounded_subprocess
 
 DEFAULT_PIPELINE_CONFIG: Path = get_config_path("pipeline.yaml")
@@ -122,63 +127,9 @@ CPT_PARQUET_ARROW_SCHEMA = pa.schema(
     ]
 )
 
-_MOONBIT_KEYWORDS: frozenset[str] = frozenset(
-    {
-        "fn",
-        "pub",
-        "priv",
-        "let",
-        "const",
-        "mut",
-        "if",
-        "else",
-        "match",
-        "is",
-        "guard",
-        "for",
-        "in",
-        "while",
-        "loop",
-        "break",
-        "continue",
-        "return",
-        "raise",
-        "noraise",
-        "suberror",
-        "try",
-        "catch",
-        "struct",
-        "enum",
-        "type",
-        "typealias",
-        "trait",
-        "traitalias",
-        "impl",
-        "with",
-        "using",
-        "async",
-        "test",
-        "extern",
-        "derive",
-        "as",
-        "true",
-        "false",
-    }
-)
+_MOONBIT_KEYWORDS: frozenset[str] = MOONBIT_1_0_KEYWORDS
 
-_LEGACY_ASSERTION_MACROS: frozenset[str] = frozenset(
-    {
-        "assert_eq",
-        "assert_not_eq",
-        "assert_ne",
-        "assert_true",
-        "assert_false",
-        "inspect",
-        "json_inspect",
-        "debug_inspect",
-        "fail",
-    }
-)
+_LEGACY_ASSERTION_MACROS: frozenset[str] = MOONBIT_LEGACY_ASSERTION_MACROS
 
 _DANGEROUS_HOOK_KEYS: frozenset[str] = DANGEROUS_CONFIG_HOOK_KEYS
 
@@ -204,7 +155,9 @@ _TOP_FIM_DECL_RE = re.compile(
 )
 
 _TOKEN_ESTIMATE_RE = re.compile(
-    r"\n[ \t]*|[A-Za-z_][A-Za-z0-9_]*|\d+|[\u4e00-\u9fff]|///\||->|=>|\|>|==|!=|<=|>=|&&|\|\||::|\.\.|[^\s]",
+    r"\n[ \t]*|[A-Za-z_][A-Za-z0-9_]*|\d+|[\u4e00-\u9fff]|///\||"
+    r"\.\.<=|>=\.\.|\.\.=|\.\.<|\.\.\.|>\.\.|"
+    r"->|=>|\|>|<\||<\+|<\?|=~|==|!=|<=|>=|&&|\|\||::|\.\.|[^\s]",
     re.UNICODE,
 )
 _CAMEL_SUBWORD_RE = re.compile(r"[A-Z]?[a-z]+|[A-Z]+(?=[A-Z][a-z]|\b)|\d+")
@@ -981,12 +934,36 @@ def classify_and_normalize_module(
             active_migrator = SafeSyntaxMigrator(bridge=active_bridge)
 
         replaced_macros: list[str] = []
+        pre_upgrade_mbt_sources: dict[Path, str] = {}
+        any_derive_show_upgraded = False
+
         for mbt_fp in iter_project_files(work_dir, suffixes=(".mbt",)):
             raw_src = read_text_bom_safe(mbt_fp)
+            pre_upgrade_mbt_sources[mbt_fp] = raw_src
             if active_migrator is not None:
-                mig_src, changed, macs = active_migrator.migrate_source_text(raw_src)
+                mig_src, changed, macs = active_migrator.migrate_source_text(
+                    raw_src,
+                    upgrade_derive_show=True,
+                )
+                if "Show" in raw_src and "derive" in raw_src:
+                    probe_up = upgrade_mbt_source_with_report(
+                        raw_src,
+                        upgrade_derive_show=True,
+                        upgrade_legacy_assertions=False,
+                    )
+                    if probe_up.upgraded_derive_show:
+                        any_derive_show_upgraded = True
             else:
-                mig_src, changed, macs = migrate_assertion_macros_python(raw_src)
+                after_macs, changed_m, macs = migrate_assertion_macros_python(raw_src)
+                up_res = upgrade_mbt_source_with_report(
+                    after_macs,
+                    upgrade_derive_show=True,
+                    upgrade_legacy_assertions=False,
+                )
+                mig_src = up_res.upgraded_source
+                changed = bool(changed_m or up_res.changed)
+                if up_res.upgraded_derive_show:
+                    any_derive_show_upgraded = True
             if changed:
                 write_text_lf_nobom(mbt_fp, mig_src)
                 replaced_macros.extend(macs)
@@ -1020,6 +997,28 @@ def classify_and_normalize_module(
 
         try:
             t2_res = active_runner.check_module(work_dir, deny_warn=False, frozen=True)
+            # If upgrading `derive(Show)` -> `derive(Debug)` broke a `Show` consumer
+            # (e.g., `inspect(x)` / `"\{x}"` / `Show::to_string`), retry once preserving `Show`
+            # while still keeping trailing-derive and deprecated constructor upgrades.
+            if not t2_res.passed and not t2_res.quarantined and any_derive_show_upgraded:
+                for mbt_fp, orig_src in pre_upgrade_mbt_sources.items():
+                    if active_migrator is not None:
+                        mig_fb, _, _ = active_migrator.migrate_source_text(
+                            orig_src,
+                            upgrade_derive_show=False,
+                        )
+                    else:
+                        after_macs, _, _ = migrate_assertion_macros_python(orig_src)
+                        mig_fb = upgrade_mbt_source_with_report(
+                            after_macs,
+                            upgrade_derive_show=False,
+                            upgrade_legacy_assertions=False,
+                        ).upgraded_source
+                    write_text_lf_nobom(mbt_fp, mig_fb)
+                _try_run_moon_fmt(work_dir, active_runner)
+                fb_clean_ok, _ = _verify_zero_legacy_in_dir(work_dir, active_bridge)
+                if fb_clean_ok:
+                    t2_res = active_runner.check_module(work_dir, deny_warn=False, frozen=True)
         finally:
             if mounted_offline_deps:
                 unmount_worker_mooncakes(work_dir)

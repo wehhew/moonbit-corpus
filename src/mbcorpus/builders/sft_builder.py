@@ -69,6 +69,10 @@ from mbcorpus.toolchain.snippet_pool import (
     SnippetSandboxPool,
     parse_moonc_json_diagnostics,
 )
+from mbcorpus.toolchain.syntax_upgrader import (
+    MOONBIT_1_0_BUILTIN_TYPES,
+    MOONBIT_1_0_KEYWORDS,
+)
 from mbcorpus.toolchain.win_job import run_bounded_subprocess
 
 VALID_SFT_TASK_TYPES: tuple[str, ...] = (
@@ -166,34 +170,7 @@ _DOUBLE_OPTION_COMPLEX_RE = re.compile(
     r"\b[a-z_][A-Za-z0-9_]*\?\s*:\s*[A-Za-z0-9_.@/\[\], ()]+?\?(?=\s*[,)=])"
 )
 
-_KEYWORDS_NOT_BANG_CALL: frozenset[str] = frozenset(
-    {
-        "if",
-        "else",
-        "while",
-        "for",
-        "in",
-        "loop",
-        "match",
-        "is",
-        "guard",
-        "return",
-        "raise",
-        "let",
-        "const",
-        "mut",
-        "pub",
-        "priv",
-        "fn",
-        "async",
-        "test",
-        "try",
-        "catch",
-        "and",
-        "or",
-        "not",
-    }
-)
+_KEYWORDS_NOT_BANG_CALL: frozenset[str] = MOONBIT_1_0_KEYWORDS | frozenset({"or", "not"})
 
 _LEGACY_BANG_CALL_RE = re.compile(r"\b([a-z_][A-Za-z0-9_]*)[!?]\s*\(")
 _LEGACY_ASSERT_MACRO_RE = re.compile(
@@ -241,11 +218,31 @@ _MOONC_VER_LINE_RE = re.compile(r"(?m)^moonc\s+(\S+)")
 _RUST_PRIMITIVE_SUBS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"(:\s*)Int64\b"), r"\1i64"),
     (re.compile(r"(:\s*)UInt64\b"), r"\1u64"),
+    (re.compile(r"(:\s*)Int32\b"), r"\1i32"),
+    (re.compile(r"(:\s*)UInt32\b"), r"\1u32"),
+    (re.compile(r"(:\s*)Int16\b"), r"\1i16"),
+    (re.compile(r"(:\s*)UInt16\b"), r"\1u16"),
+    (re.compile(r"(:\s*)Int8\b"), r"\1i8"),
+    (re.compile(r"(:\s*)UInt8\b"), r"\1u8"),
+    (re.compile(r"(:\s*)Byte\b"), r"\1u8"),
     (re.compile(r"(:\s*)Int\b"), r"\1i32"),
     (re.compile(r"(:\s*)UInt\b"), r"\1u32"),
+    (re.compile(r"(:\s*)Float64\b"), r"\1f64"),
     (re.compile(r"(:\s*)Double\b"), r"\1f64"),
+    (re.compile(r"(:\s*)Float32\b"), r"\1f32"),
     (re.compile(r"(:\s*)Float\b"), r"\1f32"),
     (re.compile(r"(:\s*)Bool\b"), r"\1bool"),
+    (re.compile(r"(->\s*)Int64\b"), r"\1i64"),
+    (re.compile(r"(->\s*)UInt64\b"), r"\1u64"),
+    (re.compile(r"(->\s*)Int32\b"), r"\1i32"),
+    (re.compile(r"(->\s*)UInt32\b"), r"\1u32"),
+    (re.compile(r"(->\s*)Int16\b"), r"\1i16"),
+    (re.compile(r"(->\s*)UInt16\b"), r"\1u16"),
+    (re.compile(r"(->\s*)Int8\b"), r"\1i8"),
+    (re.compile(r"(->\s*)UInt8\b"), r"\1u8"),
+    (re.compile(r"(->\s*)Byte\b"), r"\1u8"),
+    (re.compile(r"(->\s*)Float64\b"), r"\1f64"),
+    (re.compile(r"(->\s*)Float32\b"), r"\1f32"),
     (re.compile(r"(->\s*)Int\b"), r"\1i32"),
     (re.compile(r"(->\s*)Bool\b"), r"\1bool"),
 )
@@ -868,40 +865,7 @@ def prune_mbti_for_target(
     return (out + "\n") if out else ""
 
 
-_BUILTIN_MBTI_TYPES: frozenset[str] = frozenset(
-    {
-        "Int",
-        "Int64",
-        "UInt",
-        "UInt64",
-        "Double",
-        "Float",
-        "Bool",
-        "String",
-        "Char",
-        "Unit",
-        "Byte",
-        "Bytes",
-        "Array",
-        "FixedArray",
-        "Option",
-        "Result",
-        "Error",
-        "Map",
-        "Set",
-        "Iter",
-        "Show",
-        "Eq",
-        "Compare",
-        "Hash",
-        "Default",
-        "Some",
-        "None",
-        "Ok",
-        "Err",
-        "Self",
-    }
-)
+_BUILTIN_MBTI_TYPES: frozenset[str] = MOONBIT_1_0_BUILTIN_TYPES
 
 _MBTI_TYPE_DECL_RE = re.compile(
     r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:priv\s+)?(?:extern\s+)?"
@@ -2357,14 +2321,36 @@ _SYNTAX_E3002_MUTATION_KINDS: frozenset[str] = frozenset(
 
 _PY_FALLBACK_TYPE_SWAP: dict[str, str] = {
     "Int": "String",
+    "Int8": "String",
+    "Int16": "String",
+    "Int32": "String",
     "Int64": "String",
     "UInt": "String",
+    "UInt8": "String",
+    "UInt16": "String",
+    "UInt32": "String",
+    "UInt64": "String",
+    "Float": "String",
+    "Float32": "String",
+    "Float64": "String",
     "Double": "String",
+    "Byte": "String",
+    "BigInt": "String",
     "Bool": "Int",
     "String": "Int",
+    "StringView": "Int",
+    "StringBuilder": "Int",
     "Char": "Int",
+    "Bytes": "Int",
+    "BytesView": "Int",
     "Unit": "Int",
 }
+_PY_FALLBACK_TYPE_ALT: str = "|".join(
+    sorted(_PY_FALLBACK_TYPE_SWAP.keys(), key=len, reverse=True)
+)
+_PY_FALLBACK_PARAM_TYPE_ALT: str = "|".join(
+    sorted((k for k in _PY_FALLBACK_TYPE_SWAP if k != "Unit"), key=len, reverse=True)
+)
 _PY_FALLBACK_METHOD_SWAP: dict[str, str] = {
     "length": "len",
     "push": "append",
@@ -2423,7 +2409,7 @@ def _mutate_via_bridge_or_fallback(
 
     # Pure-Python fallback mirroring `mbt_core/mutator/mutator.mbt` semantic priority order
     m_ret = re.search(
-        r"(->\s*)(Int64|UInt|Double|String|Bool|Char|Unit|Int)(\s*(?:\{|raise\b|noraise\b|\?))",
+        rf"(->\s*)({_PY_FALLBACK_TYPE_ALT})(\s*(?:\{{|raise\b|noraise\b|\?))",
         norm,
     )
     if m_ret and m_ret.group(2) in _PY_FALLBACK_TYPE_SWAP:
@@ -2434,7 +2420,7 @@ def _mutate_via_bridge_or_fallback(
         )
 
     m_param = re.search(
-        r"(\b[a-z_][A-Za-z0-9_]*[~?]?\s*:\s*)(Int64|UInt|Double|String|Bool|Char|Int)(\s*[,)=])",
+        rf"(\b[a-z_][A-Za-z0-9_]*[~?]?\s*:\s*)({_PY_FALLBACK_PARAM_TYPE_ALT})(\s*[,)=])",
         norm,
     )
     if m_param and m_param.group(2) in _PY_FALLBACK_TYPE_SWAP:

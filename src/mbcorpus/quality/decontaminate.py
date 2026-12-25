@@ -47,6 +47,10 @@ from mbcorpus.io_utils import (
     write_text_lf_nobom,
 )
 from mbcorpus.mbt_bridge import MbtCoreBridge, find_moon_binaries
+from mbcorpus.toolchain.syntax_upgrader import (
+    MOONBIT_1_0_KEYWORDS,
+    MOONBIT_1_0_MULTI_CHAR_OPS,
+)
 from mbcorpus.toolchain.win_job import run_bounded_subprocess
 
 DEFAULT_HOLDOUT_CONFIG: Path = get_config_path("holdout_benchmarks.yaml")
@@ -78,10 +82,12 @@ _PROTECTED_STDLIB_SLUGS: frozenset[str] = frozenset(
 
 _CANONICAL_TYPE_ALIASES: dict[str, str] = {
     "Int": "Int",
+    "Int8": "Int8",
     "Int32": "Int",
     "Int16": "Int16",
     "Int64": "Int64",
     "UInt": "UInt",
+    "UInt8": "UInt8",
     "UInt32": "UInt",
     "UInt16": "UInt16",
     "UInt64": "UInt64",
@@ -96,11 +102,14 @@ _CANONICAL_TYPE_ALIASES: dict[str, str] = {
     "BytesView": "BytesView",
     "String": "String",
     "StringView": "StringView",
+    "StringBuilder": "StringBuilder",
     "Array": "Array",
     "ArrayView": "ArrayView",
+    "MutArrayView": "MutArrayView",
     "FixedArray": "FixedArray",
     "ReadOnlyArray": "ReadOnlyArray",
     "Map": "Map",
+    "Set": "Set",
     "Iter": "Iter",
     "Iter2": "Iter2",
     "Option": "Option",
@@ -109,55 +118,21 @@ _CANONICAL_TYPE_ALIASES: dict[str, str] = {
     "Error": "Error",
     "Json": "Json",
     "BigInt": "BigInt",
+    "Debug": "Debug",
+    "Show": "Show",
+    "Eq": "Eq",
+    "Compare": "Compare",
+    "Hash": "Hash",
+    "ToJson": "ToJson",
+    "FromJson": "FromJson",
+    "Logger": "Logger",
     "Some": "Some",
     "None": "None",
     "Ok": "Ok",
     "Err": "Err",
 }
 
-_MOONBIT_KEYWORDS: frozenset[str] = frozenset(
-    {
-        "fn",
-        "pub",
-        "priv",
-        "let",
-        "const",
-        "mut",
-        "if",
-        "else",
-        "match",
-        "is",
-        "guard",
-        "for",
-        "in",
-        "while",
-        "loop",
-        "break",
-        "continue",
-        "return",
-        "raise",
-        "noraise",
-        "suberror",
-        "try",
-        "catch",
-        "struct",
-        "enum",
-        "type",
-        "typealias",
-        "trait",
-        "traitalias",
-        "impl",
-        "with",
-        "using",
-        "async",
-        "test",
-        "extern",
-        "derive",
-        "as",
-        "true",
-        "false",
-    }
-)
+_MOONBIT_KEYWORDS: frozenset[str] = MOONBIT_1_0_KEYWORDS
 
 # Only preserve genuine test/runtime intrinsics; ordinary identifier names such as
 # `content` or `default` MUST remain Alpha-renamable in 15-token k-grams.
@@ -183,11 +158,14 @@ _PRESERVED_LIDENTS: frozenset[str] = frozenset(
 _BODY_SIGNAL_TOKENS: frozenset[str] = frozenset(
     {
         "let",
+        "var",
         "const",
         "mut",
         "if",
         "else",
         "match",
+        "lexmatch",
+        "lexscan",
         "is",
         "guard",
         "for",
@@ -195,11 +173,18 @@ _BODY_SIGNAL_TOKENS: frozenset[str] = frozenset(
         "while",
         "loop",
         "break",
+        "nobreak",
         "continue",
         "return",
         "raise",
+        "throw",
         "try",
         "catch",
+        "defer",
+        "errdefer",
+        "nocancel",
+        "proof_assert",
+        "proof_let",
         "assert_eq",
         "assert_not_eq",
         "assert_ne",
@@ -222,9 +207,16 @@ _BODY_SIGNAL_TOKENS: frozenset[str] = frozenset(
         "&&",
         "||",
         "|>",
+        "<|",
+        "<+",
+        "<?",
+        "=~",
         "..",
         "..=",
+        "..<=",
         "..<",
+        ">..",
+        ">=..",
         "+=",
         "-=",
         "*=",
@@ -337,29 +329,7 @@ _COMMON_PLACEHOLDER_STRINGS_LOWER: frozenset[str] = frozenset(
     }
 )
 
-_MULTI_CHAR_OPS: tuple[str, ...] = (
-    "..=",
-    "..<",
-    "...",
-    "->",
-    "=>",
-    "|>",
-    "==",
-    "!=",
-    "<=",
-    ">=",
-    "&&",
-    "||",
-    "<<",
-    ">>",
-    "+=",
-    "-=",
-    "*=",
-    "/=",
-    "%=",
-    "::",
-    "..",
-)
+_MULTI_CHAR_OPS: tuple[str, ...] = MOONBIT_1_0_MULTI_CHAR_OPS
 
 _TILDE_FENCE_OPEN_RE = re.compile(r"^(?P<indent>[ \t]*)(?P<fence>~{3,})(?P<info>.*)$")
 

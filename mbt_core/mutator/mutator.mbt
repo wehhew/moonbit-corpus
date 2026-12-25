@@ -103,16 +103,30 @@ fn is_mutator_ignored_call_ident(ident : String) -> Bool {
 ///|
 fn mismatched_primitive_type(ty : String) -> String? {
   match ty {
-    "Int" => Some("String")
-    "Int64" => Some("String")
-    "UInt" => Some("String")
-    "UInt64" => Some("String")
-    "Double" => Some("String")
-    "Float" => Some("String")
-    "Bool" => Some("Int")
-    "String" => Some("Int")
-    "Char" => Some("Int")
-    "Unit" => Some("Int")
+    "Int"
+    | "Int8"
+    | "Int16"
+    | "Int32"
+    | "Int64"
+    | "UInt"
+    | "UInt8"
+    | "UInt16"
+    | "UInt32"
+    | "UInt64"
+    | "Float"
+    | "Float32"
+    | "Float64"
+    | "Double"
+    | "Byte"
+    | "BigInt" => Some("String")
+    "Bool"
+    | "String"
+    | "StringView"
+    | "StringBuilder"
+    | "Char"
+    | "Bytes"
+    | "BytesView"
+    | "Unit" => Some("Int")
     _ => None
   }
 }

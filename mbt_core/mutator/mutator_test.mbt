@@ -249,3 +249,38 @@ test "inject_logic_bug supports TopImpl trait bodies and skips top-level/test/un
     #|}
   assert_true(@mutator.inject_logic_bug(tricky, 0) is None)
 }
+
+///|
+test "inject_compile_error mutates MoonBit 1.0 explicit bit-width numeric and core builtin types" {
+  let samples : Array[(String, String)] = [
+    ("pub fn f1(x : Int8) -> Int8 {\n  x\n}\n", "-> String"),
+    ("pub fn f2(x : UInt8) -> UInt8 {\n  x\n}\n", "-> String"),
+    ("pub fn f3(x : Int16) -> Int16 {\n  x\n}\n", "-> String"),
+    ("pub fn f4(x : UInt16) -> UInt16 {\n  x\n}\n", "-> String"),
+    ("pub fn f5(x : Int32) -> Int32 {\n  x\n}\n", "-> String"),
+    ("pub fn f6(x : UInt32) -> UInt32 {\n  x\n}\n", "-> String"),
+    ("pub fn f7(x : Float32) -> Float32 {\n  x\n}\n", "-> String"),
+    ("pub fn f8(x : Float64) -> Float64 {\n  x\n}\n", "-> String"),
+    ("pub fn f9(x : Byte) -> Byte {\n  x\n}\n", "-> String"),
+    ("pub fn f10(x : BigInt) -> BigInt {\n  x\n}\n", "-> String"),
+    ("pub fn f11(sb : StringBuilder) -> StringBuilder {\n  sb\n}\n", "-> Int"),
+  ]
+  for sample in samples {
+    let (src, expected_ret) = sample
+    let mut saw_ret = false
+    let mut saw_param = false
+    for seed in 0..<4 {
+      if @mutator.inject_compile_error(src, seed) is Some(m) {
+        if m.mutation_kind == "return_type_mismatch" &&
+          m.mutated_source.contains(expected_ret) {
+          saw_ret = true
+        }
+        if m.mutation_kind == "param_type_mismatch" {
+          saw_param = true
+        }
+      }
+    }
+    assert_true(saw_ret)
+    assert_true(saw_param)
+  }
+}

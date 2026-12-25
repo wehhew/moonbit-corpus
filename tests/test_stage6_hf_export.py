@@ -79,11 +79,11 @@ HAS_MOON = _has_moon_toolchain()
 
 
 # ---------------------------------------------------------------------------
-# Rich deterministic fixture builders covering all 4 configs & 15 syntax features
+# Rich deterministic fixture builders covering all 4 configs & 19 syntax features
 # ---------------------------------------------------------------------------
 
 _RICH_SYNTAX_VARIETY_SNIPPETS: tuple[str, ...] = (
-    # 0: struct + labeled_optional_params + match_is_guard
+    # 0: struct + labeled_optional_params + match_is_guard + defer_errdefer
     (
         "///|\n"
         "pub struct CounterConfig {\n"
@@ -105,10 +105,11 @@ _RICH_SYNTAX_VARIETY_SNIPPETS: tuple[str, ...] = (
         "}\n\n"
         "///|\n"
         "pub async fn refresh_counter(cfg~ : CounterConfig) -> Int {\n"
+        "  defer ignore(cfg.step)\n"
         "  advance(cfg~)\n"
         "}\n"
     ),
-    # 1: enum + type_newtype + trait_impl
+    # 1: enum + type_newtype + trait_impl + extend_trait
     (
         "///|\n"
         "pub type TokenId(Int)\n\n"
@@ -129,16 +130,20 @@ _RICH_SYNTAX_VARIETY_SNIPPETS: tuple[str, ...] = (
         "  }\n"
         "}\n\n"
         "///|\n"
+        "pub extend ExprNode with Evaluable::{eval_node}\n\n"
+        "///|\n"
         "pub fn view_widths(s : StringView, b : BytesView, xs : ArrayView[Int]) -> Int {\n"
         "  ignore(s)\n"
         "  ignore(b)\n"
         "  xs.length()\n"
         "}\n"
     ),
-    # 2: pub_using + suberror_raise + try_catch
+    # 2: pub_using + suberror_raise + try_catch + declare_ffi
     (
         "///|\n"
         "pub using @buffer {type Buffer}\n\n"
+        "///|\n"
+        "declare pub fn budget_probe_hook(n : Int) -> Int\n\n"
         "///|\n"
         "pub suberror ParseLimitError {\n"
         "  TooLarge(Int)\n"
@@ -167,7 +172,7 @@ _RICH_SYNTAX_VARIETY_SNIPPETS: tuple[str, ...] = (
         "  }\n"
         "}\n"
     ),
-    # 3: for_in_loop + test_inspect_quickcheck
+    # 3: for_in_loop + test_inspect_quickcheck + proof_contract
     (
         "///|\n"
         "pub fn prefix_totals(xs : Array[Int]) -> Array[Int] {\n"
@@ -177,6 +182,7 @@ _RICH_SYNTAX_VARIETY_SNIPPETS: tuple[str, ...] = (
         "    running += item\n"
         "    out.push(running)\n"
         "  }\n"
+        "  proof_assert out.length() == xs.length()\n"
         "  let adjusted = loop (0, running) {\n"
         "    (idx, acc) => if idx >= 1 { break acc } else { continue (idx + 1, acc) }\n"
         "  }\n"
@@ -778,7 +784,7 @@ def test_full_4config_staging_datasets_polars_and_reward_seam(tmp_path: Path) ->
             if hasattr(live_verifier, "close") and callable(live_verifier.close):
                 live_verifier.close()
 
-    # Verify `quality_report.json` (all 5 layers + all 15 MoonBit syntax features populated)
+    # Verify `quality_report.json` (all 5 layers + all 19 MoonBit syntax features populated)
     qr_json = json.loads(read_text_bom_safe(staging_res.quality_report_path))
     assert qr_json["passed_static_gates"] is True
     assert qr_json["ready_for_public_release"] is False

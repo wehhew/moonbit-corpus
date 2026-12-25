@@ -3,10 +3,10 @@ name = "wehhew/mbt_core"
 version = "1.6.0"
 
 import {
-  "moonbitlang/lexer@0.4.5",
-  "moonbitlang/moon_config@0.4.6",
-  "moonbitlang/parser@0.4.9",
-  "moonbitlang/x@0.5.1",
+  "moonbitlang/lexer@0.4.6",
+  "moonbitlang/moon_config@0.4.7",
+  "moonbitlang/parser@0.4.11",
+  "moonbitlang/x@0.5.10",
 }
 
 license = "Apache-2.0"

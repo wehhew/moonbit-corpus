@@ -61,6 +61,10 @@ from mbcorpus.toolchain.config_migrator import (
     load_json_lenient_or_none,
     migrate_moon_pkg_json_text as _shared_migrate_moon_pkg_json_text,
 )
+from mbcorpus.toolchain.syntax_upgrader import (
+    normalize_derive_trait_list as _shared_normalize_derive_trait_list,
+    upgrade_mbt_source_for_1_0 as _shared_upgrade_mbt_source_for_1_0,
+)
 from mbcorpus.quality.decontaminate import CandidateFileInput
 from mbcorpus.quality.split_router import RoutedCandidateRecord
 from mbcorpus.toolchain.mooncakes_deps import (
@@ -307,119 +311,20 @@ def _normalize_lf(text: str) -> str:
     return text.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
 
 
-_TOP_TYPE_DECL_START_RE = re.compile(
-    r"(?m)^([ \t]*)(?:pub(?:\([^)\n]*\))?[ \t]+|priv[ \t]+)?(?:struct|enum|suberror|type)\b"
-)
-
-
 def _normalize_derive_trait_list(raw_traits: str) -> str:
-    """Normalize derive trait list for MoonBit 1.0 RC1 (`Show` -> `Debug` without duplicates)."""
-    traits = [t.strip() for t in raw_traits.split(",") if t.strip()]
-    has_explicit_debug = any(t in ("Debug", "@debug.Debug") for t in traits)
-    out: list[str] = []
-    for tr in traits:
-        mapped = "Debug" if tr == "Show" else tr
-        if mapped == "Debug" and has_explicit_debug and tr == "Show":
-            continue
-        if mapped not in out:
-            out.append(mapped)
-    return ", ".join(out)
+    """Normalize derive trait list for MoonBit 1.0 (`Show` -> `Debug` without duplicates)."""
+    return _shared_normalize_derive_trait_list(raw_traits, upgrade_show_to_debug=True)
 
 
 def _upgrade_mbt_for_rc1(source: str) -> str:
-    """Upgrade common MoonBit pre-1.0 / 0.9 deprecations to zero-warning MoonBit 1.0 RC1 syntax:
-    1. `derive(Show)` / `#derive(Show)` -> `Debug` (`[0027] derive(Show) is deprecated`).
-    2. Trailing `} derive(...)` / `type ... derive(...)` -> prefix `#derive(...)` (`[0027]`).
-    3. `Array::new()` -> `Array(capacity=0)`, `Array::new(capacity=...)` -> `Array(capacity=...)`,
-       `StringBuilder::new(` -> `StringBuilder(` (`[0020]`), and legacy `assert_eq!(...)` -> `assert_eq(...)`.
+    """Upgrade common MoonBit pre-1.0 / 0.9 deprecations to zero-warning MoonBit 1.0 syntax
+    via shared `mbcorpus.toolchain.syntax_upgrader.upgrade_mbt_source_for_1_0`.
     """
-    src = _normalize_lf(source)
-
-    # 1. Upgrade `Show` -> `Debug` inside any `#derive(...)` or `derive(...)` clause
-    src = re.sub(
-        r"(#?\bderive[ \t]*)\(([^()\n]*)\)",
-        lambda m: f"{m.group(1)}({_normalize_derive_trait_list(m.group(2))})",
-        src,
+    return _shared_upgrade_mbt_source_for_1_0(
+        source,
+        upgrade_derive_show=True,
+        upgrade_legacy_assertions=True,
     )
-
-    # 2. Rewrite trailing `} derive(...)` / single-line `... derive(...)` on top-level type decls
-    if "derive" in src:
-        pieces: list[str] = []
-        cursor = 0
-        n = len(src)
-        for m in _TOP_TYPE_DECL_START_RE.finditer(src):
-            if m.start() < cursor:
-                continue
-            line_start = m.start()
-            indent = m.group(1)
-            decl_nl = src.find("\n", line_start)
-            if decl_nl == -1:
-                decl_nl = n
-
-            # Locate `{` on the declaration header line (outside comments/strings)
-            header_slice = src[m.end() : decl_nl]
-            header_code = header_slice.split("//", 1)[0]
-            rel_brace = header_code.find("{")
-            if rel_brace != -1:
-                open_b = m.end() + rel_brace
-                close_b = _find_matching_delim(src, open_b, "{", "}")
-                if close_b != -1:
-                    close_nl = src.find("\n", close_b + 1)
-                    if close_nl == -1:
-                        close_nl = n
-                    tail_after_brace = src[close_b + 1 : close_nl]
-                    m_tr = re.match(
-                        r"^([ \t]*derive[ \t]*\(([^()\n]*)\))([ \t]*(?://.*)?)$",
-                        tail_after_brace,
-                    )
-                    if m_tr:
-                        norm_tr = _normalize_derive_trait_list(m_tr.group(2))
-                        trailing_comment = m_tr.group(3)
-                        pieces.append(src[cursor:line_start])
-                        pieces.append(
-                            f"{indent}#derive({norm_tr})\n{src[line_start : close_b + 1]}{trailing_comment}"
-                        )
-                        cursor = close_nl
-                        continue
-            else:
-                decl_line = src[line_start:decl_nl]
-                code_part, sep_c, comment_part = decl_line.partition("//")
-                m_sl = re.search(r"[ \t]+derive[ \t]*\(([^()\n]*)\)[ \t]*$", code_part)
-                if m_sl:
-                    norm_tr = _normalize_derive_trait_list(m_sl.group(1))
-                    clean_decl = code_part[: m_sl.start()].rstrip()
-                    if sep_c:
-                        clean_decl = f"{clean_decl}  //{comment_part}"
-                    pieces.append(src[cursor:line_start])
-                    pieces.append(f"{indent}#derive({norm_tr})\n{clean_decl}")
-                    cursor = decl_nl
-                    continue
-
-        if cursor > 0:
-            pieces.append(src[cursor:])
-            src = "".join(pieces)
-
-    # 3. Upgrade 1.0 RC1 deprecated stdlib constructors & legacy assertion bang macros
-    src = re.sub(r"\bArray::new[ \t]*\([ \t]*\)", "Array(capacity=0)", src)
-    src = re.sub(r"\bArray::new[ \t]*\(\s*capacity[ \t]*=", "Array(capacity=", src)
-    src = re.sub(r"\bArray::new[ \t]*\(\s*size_hint[ \t]*=", "Array(capacity=", src)
-    src = re.sub(
-        r"\bStringBuilder::new[ \t]*\(\s*size_hint[ \t]*=",
-        "StringBuilder(capacity=",
-        src,
-    )
-    src = re.sub(r"\bStringBuilder::new[ \t]*\(", "StringBuilder(", src)
-    src = re.sub(
-        r"\bStringBuilder[ \t]*\(\s*size_hint[ \t]*=",
-        "StringBuilder(capacity=",
-        src,
-    )
-    src = re.sub(
-        r"\b(assert_eq|assert_not_eq|assert_true|assert_false|inspect)![ \t]*\(",
-        r"\1(",
-        src,
-    )
-    return src
 
 
 _upgrade_deprecated_derive_debug = _upgrade_mbt_for_rc1
