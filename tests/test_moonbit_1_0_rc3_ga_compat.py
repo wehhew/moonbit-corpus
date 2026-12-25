@@ -527,6 +527,160 @@ def test_cpt_tier2_uses_shared_syntax_upgrader_and_preserves_show_consumers(
     assert "Set::new().bits" in res_c.normalized_files["lib.mbt"]
     assert "assert_eq!" not in res_c.normalized_files["lib.mbt"]
 
+    # Case D: Multi-file legacy module with cross-file custom `struct Set` + `derive(Show, Eq)`
+    # and NO `Show` consumer. Fallback 2a must keep `#derive(Debug, Eq)` while reverting only
+    # the colliding `Set::new()` constructor rewrite.
+    mod_d = tmp_path / "tier2_custom_set_multifile_keep_debug"
+    mod_d.mkdir()
+    write_text_lf_nobom(mod_d / "moon.mod.json", '{"name": "acme/t2d", "version": "0.1.0"}\n')
+    write_text_lf_nobom(mod_d / "moon.pkg.json", "{}\n")
+    write_text_lf_nobom(
+        mod_d / "set.mbt",
+        (
+            "pub struct Set {\n"
+            "  bits : Int\n"
+            "} derive(Show, Eq)\n\n"
+            "pub fn Set::new() -> Set {\n"
+            "  { bits: 0 }\n"
+            "}\n"
+        ),
+    )
+    write_text_lf_nobom(
+        mod_d / "lib.mbt",
+        (
+            "pub fn empty_bits() -> Int {\n"
+            "  Set::new().bits\n"
+            "}\n\n"
+            'test "custom_set_debug" {\n'
+            "  assert_eq!(empty_bits(), 0)\n"
+            "}\n"
+        ),
+    )
+    res_d = classify_and_normalize_module(mod_d, runner=runner, migrator=migrator, bridge=live_bridge)
+    assert res_d.accepted is True, f"Tier 2 falsely rejected custom Set + Debug module: {res_d.rejection_reason}"
+    assert res_d.quality_tier == "tier2_migrated"
+    assert "#derive(Debug, Eq)" in res_d.normalized_files["set.mbt"]
+    assert "#derive(Show" not in res_d.normalized_files["set.mbt"]
+    assert "pub fn Set::new()" in res_d.normalized_files["set.mbt"]
+    assert "Set::new().bits" in res_d.normalized_files["lib.mbt"]
+    assert "assert_eq!" not in res_d.normalized_files["lib.mbt"]
+
+    # Case E: Multi-file legacy module with cross-file custom `struct Set` + `derive(Show, Eq)`
+    # AND an `inspect(...)` Show consumer. Fallback 2a fails (missing `Show`), so Fallback 2b
+    # must fall back to `#derive(Show, Eq)` while keeping `Set::new()`.
+    mod_e = tmp_path / "tier2_custom_set_multifile_show_consumer"
+    mod_e.mkdir()
+    write_text_lf_nobom(mod_e / "moon.mod.json", '{"name": "acme/t2e", "version": "0.1.0"}\n')
+    write_text_lf_nobom(mod_e / "moon.pkg.json", "{}\n")
+    write_text_lf_nobom(
+        mod_e / "set.mbt",
+        (
+            "pub struct Set {\n"
+            "  bits : Int\n"
+            "} derive(Show, Eq)\n\n"
+            "pub fn Set::new() -> Set {\n"
+            "  { bits: 0 }\n"
+            "}\n"
+        ),
+    )
+    write_text_lf_nobom(
+        mod_e / "lib.mbt",
+        (
+            "pub fn make_empty_set() -> Set {\n"
+            "  Set::new()\n"
+            "}\n\n"
+            'test "custom_set_show_inspect" {\n'
+            '  inspect!(make_empty_set(), content="{bits: 0}")\n'
+            "}\n"
+        ),
+    )
+    res_e = classify_and_normalize_module(mod_e, runner=runner, migrator=migrator, bridge=live_bridge)
+    assert res_e.accepted is True, f"Tier 2 falsely rejected custom Set + Show consumer module: {res_e.rejection_reason}"
+    assert res_e.quality_tier == "tier2_migrated"
+    assert "#derive(Show, Eq)" in res_e.normalized_files["set.mbt"]
+    assert "pub fn Set::new()" in res_e.normalized_files["set.mbt"]
+    assert "Set::new()" in res_e.normalized_files["lib.mbt"]
+    assert "inspect!" not in res_e.normalized_files["lib.mbt"]
+
+
+def test_cpt_tier2_fallback_sequence_preserves_debug_and_avoids_redundant_checks(
+    tmp_path: Path,
+) -> None:
+    """Offline state-machine verification for Tier 2 Fallback 1 / 2a / 2b order."""
+    from types import SimpleNamespace
+
+    def _build_mod(name: str, set_src: str, lib_src: str) -> Path:
+        mod_dir = tmp_path / name
+        mod_dir.mkdir()
+        write_text_lf_nobom(mod_dir / "moon.mod.json", f'{{"name": "acme/{name}", "version": "0.1.0"}}\n')
+        write_text_lf_nobom(mod_dir / "moon.pkg.json", "{}\n")
+        write_text_lf_nobom(mod_dir / "set.mbt", set_src)
+        write_text_lf_nobom(mod_dir / "lib.mbt", lib_src)
+        return mod_dir
+
+    class _RecordingRunner:
+        def __init__(self, predicate: Any) -> None:
+            self._predicate = predicate
+            self.seen_states: list[tuple[bool, bool]] = []
+
+        def format_module(self, _mod_dir: Path) -> None:
+            return None
+
+        def check_module(self, mod_dir: Path, *, deny_warn: bool = False, frozen: bool = True) -> Any:
+            del deny_warn, frozen
+            set_txt = read_text_bom_safe(mod_dir / "set.mbt")
+            lib_txt = read_text_bom_safe(mod_dir / "lib.mbt")
+            has_debug = "#derive(Debug" in set_txt
+            rewrote_ctor = "Set([])" in lib_txt
+            self.seen_states.append((has_debug, rewrote_ctor))
+            return SimpleNamespace(
+                passed=bool(self._predicate(has_debug, rewrote_ctor)),
+                quarantined=False,
+                quarantine_reasons=(),
+            )
+
+    set_with_show = (
+        "pub struct Set {\n  bits : Int\n} derive(Show, Eq)\n"
+        "pub fn Set::new() -> Set { { bits: 0 } }\n"
+    )
+    lib_using_set = "pub fn empty_bits() -> Int { Set::new().bits }\n"
+
+    # 1. Cross-file custom Set + NO Show consumer: passes on Fallback 2a `(Debug=True, ctor=False)`
+    r1 = _RecordingRunner(lambda has_debug, rewrote_ctor: not rewrote_ctor)
+    res1 = classify_and_normalize_module(
+        _build_mod("seq_keep_debug", set_with_show, lib_using_set),
+        runner=r1,
+    )
+    assert res1.accepted is True
+    assert r1.seen_states == [(True, True), (False, True), (True, False)]
+    assert "#derive(Debug, Eq)" in res1.normalized_files["set.mbt"]
+    assert "Set::new().bits" in res1.normalized_files["lib.mbt"]
+
+    # 2. Cross-file custom Set + Show consumer: Fallback 2a fails, passes on Fallback 2b `(Debug=False, ctor=False)`
+    r2 = _RecordingRunner(lambda has_debug, rewrote_ctor: (not has_debug) and (not rewrote_ctor))
+    res2 = classify_and_normalize_module(
+        _build_mod("seq_show_consumer", set_with_show, lib_using_set),
+        runner=r2,
+    )
+    assert res2.accepted is True
+    assert r2.seen_states == [(True, True), (False, True), (True, False), (False, False)]
+    assert "#derive(Show, Eq)" in res2.normalized_files["set.mbt"]
+    assert "Set::new().bits" in res2.normalized_files["lib.mbt"]
+
+    # 3. Cross-file custom Set + NO `derive(Show)` + real compile error: must NOT run Fallback 1 or 2b
+    set_no_show = (
+        "pub struct Set {\n  bits : Int\n} derive(Eq)\n"
+        "pub fn Set::new() -> Set { { bits: 0 } }\n"
+    )
+    r3 = _RecordingRunner(lambda _has_debug, _rewrote_ctor: False)
+    res3 = classify_and_normalize_module(
+        _build_mod("seq_no_show_fail", set_no_show, lib_using_set),
+        runner=r3,
+    )
+    assert res3.accepted is False
+    assert res3.rejection_reason == "compiler_check_failed"
+    assert r3.seen_states == [(False, True), (False, False)]
+
 
 def test_syntax_upgrader_preserves_fn_defs_local_types_and_handles_complex_derives_and_puns() -> None:
     # 1. Function definitions (`fn ... Type::new(`) and locally declared custom types MUST NOT be corrupted
@@ -543,6 +697,64 @@ def test_syntax_upgrader_preserves_fn_defs_local_types_and_handles_complex_deriv
     rep_defs = upgrade_mbt_source_with_report(fn_defs)
     assert rep_defs.upgraded_source == fn_defs
     assert rep_defs.changed is False
+
+    # 1b. Locally declared `enumview` / `extenum` shadowing stdlib types MUST NOT be rewritten
+    enumview_set = (
+        "pub enumview Set {\n"
+        "  A\n"
+        "}\n"
+        "pub fn use_enumview_set() -> Unit {\n"
+        "  ignore((Set::new(), Set::new(capacity=4)))\n"
+        "}\n"
+    )
+    rep_ev = upgrade_mbt_source_with_report(enumview_set)
+    assert rep_ev.upgraded_source == enumview_set
+    assert rep_ev.changed is False
+    assert rep_ev.upgraded_constructors is False
+
+    extenum_types = (
+        "pub extenum Set {\n"
+        "  A\n"
+        "}\n"
+        "pub(all) enumview Map {\n"
+        "  B\n"
+        "}\n"
+        "declare pub extenum Bytes {\n"
+        "  C\n"
+        "}\n"
+        "pub fn use_custom_views(n : Int) -> Unit {\n"
+        "  ignore((Set::new(), Map::new(capacity=2), Bytes::new(n)))\n"
+        "}\n"
+    )
+    rep_ext = upgrade_mbt_source_with_report(extenum_types)
+    assert rep_ext.upgraded_source == extenum_types
+    assert rep_ext.changed is False
+    assert rep_ext.upgraded_constructors is False
+
+    # Qualified `@set.Set::new()` is still upgraded even when local `enumview Set` exists
+    mixed_ev = (
+        "pub enumview Set { A }\n"
+        "pub fn mixed() -> Unit {\n"
+        "  ignore((Set::new(), @set.Set::new()))\n"
+        "}\n"
+    )
+    rep_mixed = upgrade_mbt_source_with_report(mixed_ev)
+    assert rep_mixed.changed is True
+    assert "Set::new()" in rep_mixed.upgraded_source
+    assert "@set.Set([])" in rep_mixed.upgraded_source
+
+    # Commented-out `enumview`/`extenum` must NOT falsely block stdlib constructor upgrades
+    decoy_ev = (
+        "// pub enumview Set { A }\n"
+        "/* pub extenum Map { B } */\n"
+        "pub fn real_stdlib() -> Unit {\n"
+        "  ignore((Set::new(), Map::new()))\n"
+        "}\n"
+    )
+    rep_decoy_ev = upgrade_mbt_source_with_report(decoy_ev)
+    assert rep_decoy_ev.changed is True
+    assert "Set([])" in rep_decoy_ev.upgraded_source
+    assert "Map([])" in rep_decoy_ev.upgraded_source
 
     # 2. Multiline generic struct header, newline before `derive`, multiline tuple struct,
     #    comment line between `}` and `derive`, and inline comment inside `derive(...)`

@@ -1028,15 +1028,25 @@ def classify_and_normalize_module(
                     upgrade_constructors=True,
                 ):
                     t2_res = active_runner.check_module(work_dir, deny_warn=False, frozen=True)
-            # Fallback 2: If constructor rewrites collided with a cross-file user-defined type
+            # Fallback 2a: If constructor rewrites collided with a cross-file user-defined type
             # (e.g. `struct Set` in `set.mbt` + `Set::new()` in `lib.mbt`), retry without
-            # constructor rewrites while still preserving assertion-macro & `#derive` upgrades.
+            # constructor rewrites while keeping `derive(Show)` -> `derive(Debug)` so modules
+            # without `Show` consumers retain `#derive(Debug, ...)`.
             if not t2_res.passed and not t2_res.quarantined and any_constructors_upgraded:
                 if _reapply_tier2_mbt_sources(
-                    upgrade_derive_show=False,
+                    upgrade_derive_show=True,
                     upgrade_constructors=False,
                 ):
                     t2_res = active_runner.check_module(work_dir, deny_warn=False, frozen=True)
+                # Fallback 2b: Only if Fallback 2a still fails and the initial pass upgraded
+                # `Show` -> `Debug`, also revert `Show -> Debug` (both a cross-file constructor
+                # collision AND a `Show` consumer are present).
+                if not t2_res.passed and not t2_res.quarantined and any_derive_show_upgraded:
+                    if _reapply_tier2_mbt_sources(
+                        upgrade_derive_show=False,
+                        upgrade_constructors=False,
+                    ):
+                        t2_res = active_runner.check_module(work_dir, deny_warn=False, frozen=True)
         finally:
             if mounted_offline_deps:
                 unmount_worker_mooncakes(work_dir)

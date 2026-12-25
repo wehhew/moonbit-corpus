@@ -374,7 +374,7 @@ def _find_matching_delim_masked(
 
 _LOCAL_TYPE_DECL_RE = re.compile(
     r"(?m)^[ \t]*(?:pub(?:\([^)\n]*\))?[ \t]+|priv[ \t]+|extern[ \t]+|declare[ \t]+)*"
-    r"(?:struct|enum|suberror|type|typealias)[ \t]+([A-Z][A-Za-z0-9_]*)\b"
+    r"(?:struct|enum|enumview|extenum|suberror|type|typealias)[ \t]+([A-Z][A-Za-z0-9_]*)\b"
 )
 
 
