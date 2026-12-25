@@ -159,6 +159,21 @@ def find_moon_binaries() -> tuple[Path, Path]:
     return moon_path, moonrun_path
 
 
+def find_moonc_prove_binary() -> Path | None:
+    """Locate optional MoonBit 1.0 RC3+ `moonc-prove` formal verification binary, if installed."""
+    direct = shutil.which("moonc-prove")
+    if direct:
+        p = Path(direct)
+        if p.is_file():
+            return p
+    home_bin = Path.home() / ".moon" / "bin"
+    for name in ("moonc-prove.exe", "moonc-prove"):
+        cand = home_bin / name
+        if cand.is_file():
+            return cand
+    return None
+
+
 class MbtCoreBridge:
     """Compiles `mbt_core` once to Wasm and executes batch JSONL requests via `moonrun`."""
 

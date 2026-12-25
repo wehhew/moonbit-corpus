@@ -99,3 +99,145 @@ test "analyze_source preserves Type::method on generic methods and extracts TopI
     res.fim_spans.iter().any(fn(sp) { sp.kind == "trait_impl_body" && sp.name == "Eq::Stack[T]::equal" }),
   )
 }
+
+///|
+test "analyze_source fixes for i, x in counting and handles 1.0 builtin types, operators, assertions, and 5 new AST nodes" {
+  let src =
+    #|///|
+    #|pub using @buffer { type Buffer }
+    #|
+    #|///|
+    #|pub struct Pair {
+    #|  a : Int8
+    #|  b : UInt32
+    #|}
+    #|
+    #|///|
+    #|pub extend Pair with Show::{to_string}
+    #|
+    #|///|
+    #|pub impl Eq for Pair
+    #|
+    #|///|
+    #|declare pub impl Hash for Pair
+    #|
+    #|///|
+    #|declare pub let ext_limit : Int32
+    #|
+    #|///|
+    #|pub const MAX_BYTES : UInt16 = 256
+    #|
+    #|///|
+    #|pub enumview SliceView {
+    #|  Empty
+    #|  NonEmpty(Int, ArrayView[Int])
+    #|} for ArrayView[Int] with slice_view(self) {
+    #|  match self {
+    #|    [] => Empty
+    #|    [head, .. rest] => NonEmpty(head, rest)
+    #|  }
+    #|}
+    #|
+    #|///|
+    #|pub fn loop_and_ops(
+    #|  xs : Array[Float64],
+    #|  m : Map[String, BigInt],
+    #|  sb : StringBuilder,
+    #|  it : Iter[UInt8],
+    #|  it2 : Iter2[Int16, Float32],
+    #|) -> Int {
+    #|  ignore((sb, it, it2))
+    #|  let mut total = 0
+    #|  for i, x in xs {
+    #|    ignore((i, x))
+    #|    total += 1
+    #|  }
+    #|  for k, v in m {
+    #|    ignore((k, v))
+    #|    total += 1
+    #|  }
+    #|  for n in 0..<=3 {
+    #|    total += n
+    #|  }
+    #|  for idx = 0; idx < 2; idx = idx + 1 {
+    #|    total += idx
+    #|  }
+    #|  total
+    #|}
+    #|
+    #|///|
+    #|test "1.0 assertions fingerprints" {
+    #|  assert_not_eq(1, 2)
+    #|  assert_true(17 > 3)
+    #|  assert_false(false)
+    #|  json_inspect([1, 2], content=[1, 2])
+    #|  debug_inspect(42, content="42")
+    #|}
+  let res = @ast_analyzer.analyze_source(filename="rc3_nodes.mbt", source=src)
+  assert_eq(res.has_parse_error, false)
+
+  // `for i, x in xs`, `for k, v in m`, `for n in 0..<=3` = 3 (C-style `for idx = 0; ...` MUST NOT be counted)
+  assert_eq(res.feature_counts.get("for_in"), Some(3))
+  assert_eq(res.feature_counts.get("extend_decl"), Some(1))
+  assert_eq(res.feature_counts.get("enumview_decl"), Some(1))
+  assert_eq(res.feature_counts.get("declare_decl"), Some(2))
+  assert_eq(res.feature_counts.get("inspect_call"), Some(2))
+
+  // 1.0 explicit bit-width types & core types preserved (not collapsed to TYPE_ID)
+  for ty in ["Int8", "UInt32", "Int32", "UInt16", "Float64", "BigInt", "StringBuilder", "Iter", "UInt8", "Iter2", "Int16", "Float32", "Show", "Eq", "Hash"] {
+    assert_true(res.normalized_tokens.contains(ty))
+  }
+  assert_true(res.normalized_tokens.contains("..<="))
+
+  // Verify all 5 new AST node kinds
+  let kinds : Array[String] = res.symbols.map(fn(s) { s.kind })
+  assert_true(kinds.contains("using"))
+  assert_true(kinds.contains("extend"))
+  assert_true(kinds.contains("impl_relation"))
+  assert_true(kinds.contains("declare_impl_relation"))
+  assert_true(kinds.contains("declare_let"))
+  assert_true(kinds.contains("const"))
+  assert_true(kinds.contains("view"))
+  assert_true(
+    res.fim_spans.iter().any(fn(sp) { sp.kind == "view_body" && sp.name == "SliceView" }),
+  )
+
+  // Verify expanded test_io_fingerprints
+  assert_true(
+    res.test_io_fingerprints.iter().any(fn(fp) { fp.has_prefix("assert_not_eq(") }),
+  )
+  assert_true(
+    res.test_io_fingerprints.iter().any(fn(fp) { fp.has_prefix("assert_true(") }),
+  )
+  assert_true(
+    res.test_io_fingerprints.iter().any(fn(fp) { fp.has_prefix("assert_false(") }),
+  )
+  assert_true(
+    res.test_io_fingerprints.iter().any(fn(fp) { fp.has_prefix("json_inspect(") }),
+  )
+  assert_true(
+    res.test_io_fingerprints.iter().any(fn(fp) { fp.has_prefix("debug_inspect(") }),
+  )
+}
+
+///|
+test "analyze_source token fallback still counts for i, x in and for (k, v) in on partial broken source" {
+  let broken_src =
+    #|pub fn partial(xs : Array[Int], m : Map[String, Int]) -> Int {
+    #|  let mut acc = 0
+    #|  for i, x in xs {
+    #|    acc += i + x
+    #|  }
+    #|  for (k, v) in m {
+    #|    ignore(k)
+    #|    acc += v
+    #|  }
+    #|  for c = 0; c < 3; c = c + 1 {
+    #|    acc += c
+    #|  }
+    #|  acc +
+    #|}
+  let res = @ast_analyzer.analyze_source(filename="broken_for.mbt", source=broken_src)
+  assert_eq(res.has_parse_error, true)
+  assert_eq(res.feature_counts.get("for_in"), Some(2))
+}

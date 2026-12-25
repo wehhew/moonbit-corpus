@@ -10,8 +10,9 @@ Implements the complete 5-layer quality verification pipeline defined in
     blocks, `0` code lines `> 1000` chars (excluding Markdown prose), and `0` raw
     `inspect(..., content=...)` snapshot literals `> 1024` bytes.
   - Layer 3 (`layer3_distribution_and_isolation`): Exact `cpt_permissive` `repo_cluster_id`
-    token-share anti-dominance cap (`<= 8%`), 15-feature MoonBit 1.0 core syntax coverage
-    matrix across CPT + SFT + RLVR, exact `sha256` deduplication assertions, global
+    token-share anti-dominance cap (`<= 8%`), 19-feature MoonBit 1.0 core syntax coverage
+    matrix across CPT + SFT + RLVR (including RC3/GA `extend_trait`, `defer_errdefer`,
+    `declare_ffi`, and `proof_contract` monitoring), exact `sha256` deduplication assertions, global
     cross-stage `(CPT | SFT) & RL == 0` cluster disjointness, `rl_train` vs `rl_val` ID
     disjointness, and optional `HoldoutDecontamIndex` zero-leakage verification.
   - Layer 4 (`layer4_antipattern_and_spot_check`): SFT prompt & completion anti-pattern
@@ -92,6 +93,10 @@ CORE_SYNTAX_FEATURES: tuple[str, ...] = (
     "async_fn",
     "view_types",
     "lexmatch",
+    "extend_trait",
+    "defer_errdefer",
+    "declare_ffi",
+    "proof_contract",
 )
 
 _FILE_SEGMENT_HEADER_RE = re.compile(
@@ -155,8 +160,25 @@ _SYNTAX_TEST_INSPECT_QC_SCUBBED_RE = re.compile(
 _SYNTAX_ASYNC_FN_RE = re.compile(
     r"(?:\basync[ \t]+(?:fn|test)\b|@[A-Za-z0-9_/-]*async\b)"
 )
-_SYNTAX_VIEW_TYPES_RE = re.compile(r"\b(?:StringView|BytesView|ArrayView)\b")
-_SYNTAX_LEXMATCH_RE = re.compile(r"\blexmatch\b")
+_SYNTAX_VIEW_TYPES_RE = re.compile(r"\b(?:StringView|BytesView|ArrayView|MutArrayView)\b")
+_SYNTAX_LEXMATCH_RE = re.compile(r"\b(?:lexmatch|lexscan)\b")
+_SYNTAX_EXTEND_TRAIT_RE = re.compile(
+    r"\bextend\s+[A-Za-z_@][A-Za-z0-9_./@-]*\s+with\b"
+)
+_SYNTAX_DEFER_ERRDEFER_RE = re.compile(r"(?<!\.)\b(?:defer|errdefer)\b")
+_SYNTAX_DECLARE_FFI_RE = re.compile(
+    r"(?:\bdeclare\s+(?:pub(?:\([^)\n]*\))?\s+|priv\s+|async\s+)*(?:fn|let|const|type|struct|enum|trait|impl)\b"
+    r"|\bextern\s+(?:\"[^\n\"]*\"\s+)?(?:pub(?:\([^)\n]*\))?\s+|priv\s+|async\s+)*(?:fn|type)\b"
+    r"|^[ \t]*#external\b)",
+    re.MULTILINE,
+)
+_SYNTAX_PROOF_CONTRACT_RE = re.compile(
+    r"(?:\b(?:proof_assert|proof_let)\b"
+    r"|\bwhere\s*\{[^{}]*\bproof_[a-z_]+\s*:"
+    r"|^[ \t]*#proof_[a-z_]+\b"
+    r"|[\u2200\u2203\u2192])",
+    re.MULTILINE,
+)
 
 
 def _normalize_lf(text: str) -> str:
@@ -413,7 +435,7 @@ def _count_syntax_features_in_code_views(
     mbt_views: Sequence[str],
     mbti_views: Sequence[str],
 ) -> dict[str, int]:
-    """Count occurrences of all 15 MoonBit 1.0 core syntax features across a document's code views."""
+    """Count occurrences of all 19 MoonBit 1.0 core syntax features across a document's code views."""
     counts: dict[str, int] = {feat: 0 for feat in CORE_SYNTAX_FEATURES}
     if mbti_views:
         counts["mbti_interface"] += len(mbti_views)
@@ -440,6 +462,10 @@ def _count_syntax_features_in_code_views(
         counts["async_fn"] += len(_SYNTAX_ASYNC_FN_RE.findall(scrubbed))
         counts["view_types"] += len(_SYNTAX_VIEW_TYPES_RE.findall(scrubbed))
         counts["lexmatch"] += len(_SYNTAX_LEXMATCH_RE.findall(scrubbed))
+        counts["extend_trait"] += len(_SYNTAX_EXTEND_TRAIT_RE.findall(scrubbed))
+        counts["defer_errdefer"] += len(_SYNTAX_DEFER_ERRDEFER_RE.findall(scrubbed))
+        counts["declare_ffi"] += len(_SYNTAX_DECLARE_FFI_RE.findall(scrubbed))
+        counts["proof_contract"] += len(_SYNTAX_PROOF_CONTRACT_RE.findall(scrubbed))
 
     for raw_code in mbt_views:
         if _MBTI_INTERFACE_HEADER_RE.search(raw_code):

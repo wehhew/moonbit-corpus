@@ -232,35 +232,141 @@ fn bump(counts : Map[String, Int32], key : String) -> Unit {
 
 ///|
 fn is_builtin_type_name(u : String) -> Bool {
-  u == "Int" ||
-  u == "Int16" ||
-  u == "Int64" ||
-  u == "UInt" ||
-  u == "UInt16" ||
-  u == "UInt64" ||
-  u == "Float" ||
-  u == "Double" ||
-  u == "Bool" ||
-  u == "Char" ||
-  u == "Byte" ||
-  u == "Bytes" ||
-  u == "String" ||
-  u == "StringView" ||
-  u == "BytesView" ||
-  u == "Array" ||
-  u == "ArrayView" ||
-  u == "FixedArray" ||
-  u == "ReadOnlyArray" ||
-  u == "Map" ||
-  u == "Option" ||
-  u == "Result" ||
-  u == "Unit" ||
-  u == "Error" ||
-  u == "Json" ||
-  u == "Some" ||
-  u == "None" ||
-  u == "Ok" ||
-  u == "Err"
+  match u {
+    "Int"
+    | "Int8"
+    | "Int16"
+    | "Int32"
+    | "Int64"
+    | "UInt"
+    | "UInt8"
+    | "UInt16"
+    | "UInt32"
+    | "UInt64"
+    | "Float"
+    | "Float32"
+    | "Float64"
+    | "Double"
+    | "Bool"
+    | "Char"
+    | "Byte"
+    | "Bytes"
+    | "BigInt"
+    | "String"
+    | "StringView"
+    | "StringBuilder"
+    | "BytesView"
+    | "Array"
+    | "ArrayView"
+    | "MutArrayView"
+    | "FixedArray"
+    | "ReadOnlyArray"
+    | "Map"
+    | "Set"
+    | "Iter"
+    | "Iter2"
+    | "Option"
+    | "Result"
+    | "Unit"
+    | "Error"
+    | "Json"
+    | "Ref"
+    | "Debug"
+    | "Show"
+    | "Eq"
+    | "Compare"
+    | "Hash"
+    | "Default"
+    | "ToJson"
+    | "FromJson"
+    | "Logger"
+    | "Some"
+    | "None"
+    | "Ok"
+    | "Err"
+    | "Self" => true
+    _ => false
+  }
+}
+
+///|
+fn is_test_io_assert_ident(id : String) -> Bool {
+  match id {
+    "assert_eq"
+    | "assert_not_eq"
+    | "assert_true"
+    | "assert_false"
+    | "inspect"
+    | "json_inspect"
+    | "debug_inspect" => true
+    _ => false
+  }
+}
+
+///|
+priv struct AstFeatureCounter {
+  mut for_in_count : Int32
+}
+
+///|
+impl @syntax.IterVisitor for AstFeatureCounter with fn visit_Expr_ForEach(
+  env,
+  patterns~,
+  expr~,
+  init~,
+  continue_block~,
+  body~,
+  else_block~,
+  where_clause~,
+  label~,
+  loc~,
+) {
+  env.for_in_count += 1
+  @syntax.IterVisitor::visit_Expr_ForEach(
+    @syntax.IterVisitor::base(env),
+    patterns~,
+    expr~,
+    init~,
+    continue_block~,
+    body~,
+    else_block~,
+    where_clause~,
+    label~,
+    loc~,
+  )
+}
+
+///|
+fn is_token_for_in_header(
+  toks : Array[(@tokens.Token, @basic.Position, @basic.Position)],
+  for_idx : Int32,
+) -> Bool {
+  let n = toks.length()
+  let mut j = for_idx + 1
+  let mut p_dep = 0
+  let mut b_dep = 0
+  while j < n {
+    match toks[j].0 {
+      @tokens.Token::LPAREN => p_dep += 1
+      @tokens.Token::RPAREN => if p_dep > 0 { p_dep -= 1 }
+      @tokens.Token::LBRACKET => b_dep += 1
+      @tokens.Token::RBRACKET => if b_dep > 0 { b_dep -= 1 }
+      @tokens.Token::IN =>
+        if p_dep == 0 && b_dep == 0 {
+          return true
+        }
+      @tokens.Token::EQUAL
+      | @tokens.Token::SEMI(_)
+      | @tokens.Token::LBRACE
+      | @tokens.Token::EOF =>
+        if p_dep == 0 && b_dep == 0 {
+          return false
+        }
+      _ => ()
+    }
+    j += 1
+  }
+  false
 }
 
 ///|
@@ -347,7 +453,9 @@ pub fn analyze_source(filename~ : String, source~ : String) -> SourceAnalysis {
         bump(feature_counts, "noraise")
         normalized_tokens.push("noraise")
       }
-      @tokens.Token::TRY | @tokens.Token::TRY_QUESTION => {
+      @tokens.Token::TRY
+      | @tokens.Token::TRY_QUESTION
+      | @tokens.Token::TRY_EXCLAMATION => {
         bump(feature_counts, "try_op")
         normalized_tokens.push("try")
       }
@@ -362,6 +470,50 @@ pub fn analyze_source(filename~ : String, source~ : String) -> SourceAnalysis {
       @tokens.Token::USING => {
         bump(feature_counts, "using_decl")
         normalized_tokens.push("using")
+      }
+      @tokens.Token::EXTEND => {
+        bump(feature_counts, "extend_decl")
+        normalized_tokens.push("extend")
+      }
+      @tokens.Token::DEFER => {
+        bump(feature_counts, "defer_stmt")
+        normalized_tokens.push("defer")
+      }
+      @tokens.Token::ERRDEFER => {
+        bump(feature_counts, "errdefer_stmt")
+        normalized_tokens.push("errdefer")
+      }
+      @tokens.Token::DECLARE => {
+        bump(feature_counts, "declare_decl")
+        normalized_tokens.push("declare")
+      }
+      @tokens.Token::LEXMATCH => {
+        bump(feature_counts, "lexmatch_expr")
+        normalized_tokens.push("lexmatch")
+      }
+      @tokens.Token::LEXSCAN => {
+        bump(feature_counts, "lexscan_expr")
+        normalized_tokens.push("lexscan")
+      }
+      @tokens.Token::ENUMVIEW => {
+        bump(feature_counts, "enumview_decl")
+        normalized_tokens.push("enumview")
+      }
+      @tokens.Token::EXTENUM => {
+        bump(feature_counts, "extenum_decl")
+        normalized_tokens.push("extenum")
+      }
+      @tokens.Token::WHERE => {
+        bump(feature_counts, "where_clause")
+        normalized_tokens.push("where")
+      }
+      @tokens.Token::PROOF_ASSERT => {
+        bump(feature_counts, "proof_assert")
+        normalized_tokens.push("proof_assert")
+      }
+      @tokens.Token::PROOF_LET => {
+        bump(feature_counts, "proof_let")
+        normalized_tokens.push("proof_let")
       }
       @tokens.Token::TRAIT => {
         bump(feature_counts, "trait_decl")
@@ -380,7 +532,7 @@ pub fn analyze_source(filename~ : String, source~ : String) -> SourceAnalysis {
         normalized_tokens.push("enum")
       }
       @tokens.Token::FOR => {
-        if i + 2 < n && toks[i + 2].0 is @tokens.Token::IN {
+        if !parse_reports.is_empty() && is_token_for_in_header(toks, i) {
           bump(feature_counts, "for_in")
         }
         normalized_tokens.push("for")
@@ -399,7 +551,17 @@ pub fn analyze_source(filename~ : String, source~ : String) -> SourceAnalysis {
       }
       @tokens.Token::FN => normalized_tokens.push("fn")
       @tokens.Token::LET => normalized_tokens.push("let")
+      @tokens.Token::VAR => normalized_tokens.push("var")
       @tokens.Token::MUTABLE => normalized_tokens.push("mut")
+      @tokens.Token::READONLY => normalized_tokens.push("readonly")
+      @tokens.Token::NOCANCEL => normalized_tokens.push("nocancel")
+      @tokens.Token::NOBREAK => normalized_tokens.push("nobreak")
+      @tokens.Token::PACKAGE => normalized_tokens.push("package")
+      @tokens.Token::THROW => normalized_tokens.push("throw")
+      @tokens.Token::LETREC => normalized_tokens.push("letrec")
+      @tokens.Token::FORALL => normalized_tokens.push("forall")
+      @tokens.Token::EXISTS => normalized_tokens.push("exists")
+      @tokens.Token::IMPLIES => normalized_tokens.push("implies")
       @tokens.Token::IF => normalized_tokens.push("if")
       @tokens.Token::ELSE => normalized_tokens.push("else")
       @tokens.Token::RETURN => normalized_tokens.push("return")
@@ -418,6 +580,18 @@ pub fn analyze_source(filename~ : String, source~ : String) -> SourceAnalysis {
       @tokens.Token::PLUS => normalized_tokens.push("+")
       @tokens.Token::MINUS => normalized_tokens.push("-")
       @tokens.Token::STAR => normalized_tokens.push("*")
+      @tokens.Token::RANGE_LT_INCLUSIVE => normalized_tokens.push("..<=")
+      @tokens.Token::RANGE_INCLUSIVE => normalized_tokens.push("..=")
+      @tokens.Token::RANGE_EXCLUSIVE => normalized_tokens.push("..<")
+      @tokens.Token::RANGE_INCLUSIVE_REV => normalized_tokens.push(">=..")
+      @tokens.Token::RANGE_EXCLUSIVE_REV => normalized_tokens.push(">..")
+      @tokens.Token::ELLIPSIS => normalized_tokens.push("...")
+      @tokens.Token::DOTDOT => normalized_tokens.push("..")
+      @tokens.Token::PIPE => normalized_tokens.push("|>")
+      @tokens.Token::PIPE_LEFT => normalized_tokens.push("<|")
+      @tokens.Token::LT_PLUS => normalized_tokens.push("<+")
+      @tokens.Token::LT_QUESTION => normalized_tokens.push("<?")
+      @tokens.Token::EQ_TILDE => normalized_tokens.push("=~")
       @tokens.Token::INFIX1(op)
       | @tokens.Token::INFIX2(op)
       | @tokens.Token::INFIX3(op)
@@ -435,7 +609,7 @@ pub fn analyze_source(filename~ : String, source~ : String) -> SourceAnalysis {
           normalized_tokens.push("TYPE_ID")
         }
       @tokens.Token::LIDENT(id) => {
-        if id == "inspect" &&
+        if (id == "inspect" || id == "json_inspect" || id == "debug_inspect") &&
           i + 1 < n &&
           toks[i + 1].0 is @tokens.Token::LPAREN {
           bump(feature_counts, "inspect_call")
@@ -445,7 +619,7 @@ pub fn analyze_source(filename~ : String, source~ : String) -> SourceAnalysis {
           toks[i + 2].0 is @tokens.Token::LPAREN {
           bump(feature_counts, "legacy_bang_call")
         }
-        if (id == "assert_eq" || id == "inspect") && i + 1 < n {
+        if is_test_io_assert_ident(id) && i + 1 < n {
           let mut j = i + 1
           if toks[j].0 is @tokens.Token::EXCLAMATION && j + 1 < n {
             j += 1
@@ -461,7 +635,7 @@ pub fn analyze_source(filename~ : String, source~ : String) -> SourceAnalysis {
                 @tokens.Token::INT(v) => lits.push("I:\{v}")
                 @tokens.Token::FLOAT(v) | @tokens.Token::DOUBLE(v) =>
                   lits.push("F:\{v}")
-                @tokens.Token::STRING(s) =>
+                @tokens.Token::STRING(s) | @tokens.Token::MULTILINE_STRING(s) =>
                   if s.length() <= 64 {
                     lits.push("S:\{s}")
                   }
@@ -471,7 +645,12 @@ pub fn analyze_source(filename~ : String, source~ : String) -> SourceAnalysis {
               }
               k += 1
             }
-            if lits.length() >= 2 {
+            let min_lits = if id == "assert_true" || id == "assert_false" {
+              1
+            } else {
+              2
+            }
+            if lits.length() >= min_lits {
               let joined_lits = lits.join("|")
               test_io_fingerprints.push("\{id}(\{joined_lits})")
             }
@@ -494,7 +673,11 @@ pub fn analyze_source(filename~ : String, source~ : String) -> SourceAnalysis {
     (cnum_to_u8[sc], cnum_to_u8[ec], cnum_to_u16[sc], cnum_to_u16[ec])
   }
 
+  let ast_counter : AstFeatureCounter = { for_in_count: 0 }
   for imp in impls {
+    if parse_reports.is_empty() {
+      @syntax.IterVisitor::visit_Impl(ast_counter, imp)
+    }
     match imp {
       @syntax.Impl::TopFuncDef(fun_decl~, decl_body~, loc~, ..) => {
         let (ds_b, de_b, ds_u16, de_u16) = map_loc_bytes(loc)
@@ -706,8 +889,238 @@ pub fn analyze_source(filename~ : String, source~ : String) -> SourceAnalysis {
           method_name: "",
         })
       }
+      @syntax.Impl::TopExtend(
+        type_name~,
+        trait_~,
+        names~,
+        vis~,
+        attrs~,
+        loc~,
+        doc~,
+      ) => {
+        let (ds_b, de_b, ds_u16, de_u16) = map_loc_bytes(loc)
+        let raw_decl = source[ds_u16:de_u16].trim(chars=" \t\r\n").to_owned()
+        let owner = format_type_name(type_name)
+        let tr_name = format_type_name(trait_)
+        let ext_names : Array[String] = []
+        for item in names {
+          ext_names.push(item.binder.name)
+        }
+        let joined_names = ext_names.join(",")
+        let full_name = if joined_names.is_empty() {
+          "\{owner}::\{tr_name}"
+        } else {
+          "\{owner}::\{tr_name}::\{joined_names}"
+        }
+        symbols.push({
+          kind: "extend",
+          name: full_name,
+          is_pub: vis is @syntax.Visibility::Pub(..),
+          is_async: false,
+          has_raise: false,
+          is_deprecated: has_deprecated_attr(attrs),
+          signature: raw_decl,
+          docstring: clean_docstring(doc),
+          start_line: loc.start.lnum,
+          end_line: loc.end.lnum,
+          decl_start_byte: ds_b,
+          decl_end_byte: de_b,
+          body_start_byte: -1,
+          body_end_byte: -1,
+          owner_type: owner,
+          trait_name: tr_name,
+          self_type: owner,
+          method_name: joined_names,
+        })
+      }
+      @syntax.Impl::TopView(
+        source_ty~,
+        view_type_name~,
+        view_func_name~,
+        body~,
+        vis~,
+        loc~,
+        attrs~,
+        doc~,
+        ..
+      ) => {
+        let (ds_b, de_b, ds_u16, de_u16) = map_loc_bytes(loc)
+        let bloc = @syntax.loc_of_expression(body)
+        let (bs_b, be_b, bs_u16, _) = map_loc_bytes(bloc)
+        let sig_end = if bs_u16 > ds_u16 && bs_u16 <= de_u16 {
+          bs_u16
+        } else {
+          de_u16
+        }
+        let sig = source[ds_u16:sig_end].trim(chars=" \t\r\n").to_owned()
+        let owner = format_type_expr(source_ty)
+        if be_b > bs_b {
+          fim_spans.push({
+            kind: "view_body",
+            name: view_type_name,
+            start_byte: bs_b,
+            end_byte: be_b,
+          })
+        }
+        symbols.push({
+          kind: "view",
+          name: view_type_name,
+          is_pub: vis is @syntax.Visibility::Pub(..),
+          is_async: false,
+          has_raise: false,
+          is_deprecated: has_deprecated_attr(attrs),
+          signature: sig,
+          docstring: clean_docstring(doc),
+          start_line: loc.start.lnum,
+          end_line: loc.end.lnum,
+          decl_start_byte: ds_b,
+          decl_end_byte: de_b,
+          body_start_byte: bs_b,
+          body_end_byte: be_b,
+          owner_type: owner,
+          trait_name: "",
+          self_type: owner,
+          method_name: view_func_name.name,
+        })
+      }
+      @syntax.Impl::TopImplRelation(
+        self_ty~,
+        trait_~,
+        vis~,
+        attrs~,
+        loc~,
+        doc~,
+        is_declare~,
+        ..
+      ) => {
+        let (ds_b, de_b, ds_u16, de_u16) = map_loc_bytes(loc)
+        let raw_decl = source[ds_u16:de_u16].trim(chars=" \t\r\n").to_owned()
+        let tr_name = format_type_name(trait_)
+        let st_name = format_type_expr(self_ty)
+        let full_name = "\{tr_name}::\{st_name}"
+        let kind = if is_declare {
+          "declare_impl_relation"
+        } else {
+          "impl_relation"
+        }
+        symbols.push({
+          kind,
+          name: full_name,
+          is_pub: vis is @syntax.Visibility::Pub(..),
+          is_async: false,
+          has_raise: false,
+          is_deprecated: has_deprecated_attr(attrs),
+          signature: raw_decl,
+          docstring: clean_docstring(doc),
+          start_line: loc.start.lnum,
+          end_line: loc.end.lnum,
+          decl_start_byte: ds_b,
+          decl_end_byte: de_b,
+          body_start_byte: -1,
+          body_end_byte: -1,
+          owner_type: st_name,
+          trait_name: tr_name,
+          self_type: st_name,
+          method_name: "",
+        })
+      }
+      @syntax.Impl::TopUsing(pkg~, names~, vis~, attrs~, loc~, doc~) => {
+        let (ds_b, de_b, ds_u16, de_u16) = map_loc_bytes(loc)
+        let raw_decl = source[ds_u16:de_u16].trim(chars=" \t\r\n").to_owned()
+        let used_names : Array[String] = []
+        for item in names {
+          let (alias_target, _) = item
+          used_names.push(alias_target.binder.name)
+        }
+        let joined = used_names.join(",")
+        let full_name = if joined.is_empty() {
+          "@\{pkg.name}"
+        } else {
+          "@\{pkg.name}::\{joined}"
+        }
+        symbols.push({
+          kind: "using",
+          name: full_name,
+          is_pub: vis is @syntax.Visibility::Pub(..),
+          is_async: false,
+          has_raise: false,
+          is_deprecated: has_deprecated_attr(attrs),
+          signature: raw_decl,
+          docstring: clean_docstring(doc),
+          start_line: loc.start.lnum,
+          end_line: loc.end.lnum,
+          decl_start_byte: ds_b,
+          decl_end_byte: de_b,
+          body_start_byte: -1,
+          body_end_byte: -1,
+          owner_type: "",
+          trait_name: "",
+          self_type: "",
+          method_name: joined,
+        })
+      }
+      @syntax.Impl::TopLetDef(
+        binder~,
+        expr~,
+        vis~,
+        is_constant~,
+        loc~,
+        attrs~,
+        doc~,
+        is_declare~,
+        ..
+      ) => {
+        let (ds_b, de_b, ds_u16, de_u16) = map_loc_bytes(loc)
+        let raw_decl = source[ds_u16:de_u16].trim(chars=" \t\r\n").to_owned()
+        let kind = if is_declare {
+          "declare_let"
+        } else if is_constant {
+          "const"
+        } else {
+          "let"
+        }
+        let mut bs_b = -1
+        let mut be_b = -1
+        if !is_declare {
+          let eloc = @syntax.loc_of_expression(expr)
+          let (b0, b1, _, _) = map_loc_bytes(eloc)
+          bs_b = b0
+          be_b = b1
+        }
+        let sig = if is_declare {
+          raw_decl
+        } else {
+          match raw_decl.find("=") {
+            Some(eq_idx) => raw_decl[:eq_idx].trim(chars=" \t\r\n").to_owned()
+            None => raw_decl
+          }
+        }
+        symbols.push({
+          kind,
+          name: binder.name,
+          is_pub: vis is @syntax.Visibility::Pub(..),
+          is_async: false,
+          has_raise: false,
+          is_deprecated: has_deprecated_attr(attrs),
+          signature: sig,
+          docstring: clean_docstring(doc),
+          start_line: loc.start.lnum,
+          end_line: loc.end.lnum,
+          decl_start_byte: ds_b,
+          decl_end_byte: de_b,
+          body_start_byte: bs_b,
+          body_end_byte: be_b,
+          owner_type: "",
+          trait_name: "",
+          self_type: "",
+          method_name: "",
+        })
+      }
       _ => ()
     }
+  }
+  if parse_reports.is_empty() && ast_counter.for_in_count > 0 {
+    feature_counts["for_in"] = ast_counter.for_in_count
   }
 
   {

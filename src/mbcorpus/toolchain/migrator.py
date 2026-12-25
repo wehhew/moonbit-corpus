@@ -13,6 +13,10 @@ from mbcorpus.toolchain.config_migrator import (
     sanitize_moon_mod_text as _shared_sanitize_moon_mod_text,
 )
 from mbcorpus.toolchain.snippet_pool import SnippetEvalResult, SnippetSandboxPool
+from mbcorpus.toolchain.syntax_upgrader import (
+    upgrade_mbt_source_for_1_0 as _shared_upgrade_mbt_source_for_1_0,
+    upgrade_mbt_source_with_report as _shared_upgrade_mbt_source_with_report,
+)
 from mbcorpus.toolchain.win_job import run_bounded_subprocess
 
 
@@ -26,18 +30,45 @@ class SnippetMigrationOutcome:
 
 
 class SafeSyntaxMigrator:
-    """Upgrades legacy assertion macros & `moon.mod.json` configs, then enforces compiler/test verification."""
+    """Upgrades legacy assertion macros, 1.0 syntax deprecations, and `moon.mod.json` configs,
+    then enforces compiler/test verification.
+    """
 
     def __init__(self, bridge: MbtCoreBridge | None = None) -> None:
         self.bridge = bridge or MbtCoreBridge()
         self.moon_bin, _ = find_moon_binaries()
 
-    def migrate_source_text(self, source: str) -> tuple[str, bool, list[str]]:
+    @staticmethod
+    def upgrade_source_for_1_0(
+        source: str,
+        *,
+        upgrade_derive_show: bool = True,
+        upgrade_legacy_assertions: bool = True,
+    ) -> str:
+        """Apply deterministic MoonBit 1.0 syntax & stdlib constructor upgrades (comment/string safe)."""
+        return _shared_upgrade_mbt_source_for_1_0(
+            source,
+            upgrade_derive_show=upgrade_derive_show,
+            upgrade_legacy_assertions=upgrade_legacy_assertions,
+        )
+
+    def migrate_source_text(
+        self,
+        source: str,
+        *,
+        upgrade_derive_show: bool = False,
+    ) -> tuple[str, bool, list[str]]:
         clean = source.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
         res = self.bridge.migrate_assertions(clean)
+        after_macros = str(res["migrated_source"])
+        up = _shared_upgrade_mbt_source_with_report(
+            after_macros,
+            upgrade_derive_show=upgrade_derive_show,
+            upgrade_legacy_assertions=False,
+        )
         return (
-            res["migrated_source"],
-            bool(res["changed"]),
+            up.upgraded_source,
+            bool(res["changed"] or up.changed),
             list(res.get("replaced_macros", [])),
         )
 

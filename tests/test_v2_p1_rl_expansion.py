@@ -668,11 +668,22 @@ pub impl Eq for Vec2 with equal(self, other) {
     assert sym_by_name["Eq::Vec2::equal"]["trait_name"] == "Eq"
     assert sym_by_name["Eq::Vec2::equal"]["self_type"] == "Vec2"
 
-    # Also verify Unicode U+2028 in docstring does NOT trigger JSONDecodeError across bridge
+    # Also verify Unicode U+2028 in docstring does NOT trigger JSONDecodeError across bridge.
+    # Under `moonbitlang/lexer@0.4.6` (matching `moonc [3001]`), raw U+2028 is reported as
+    # an `IllegalLineBreak` lexical error while AST recovery + JSONL sanitization preserve `ok_fn`
+    # and its docstring intact; escaped `"\u{2028}"` parses with zero errors.
     u2028_src = '///| Doc with \u2028 line sep\npub fn ok_fn(x : Int) -> Int {\n  x + 1\n}\n'
     ana_u = bridge.analyze_source("u2028.mbt", u2028_src)
-    assert ana_u["has_parse_error"] is False
-    assert any(s["name"] == "ok_fn" for s in ana_u["symbols"])
+    assert ana_u["has_parse_error"] is True
+    assert ana_u["lexical_error_count"] >= 1
+    assert any(
+        s["name"] == "ok_fn" and "\u2028" in s["docstring"]
+        for s in ana_u["symbols"]
+    )
+    u2028_esc_src = 'pub fn ok_esc() -> String {\n  "\\u{2028}"\n}\n'
+    ana_u_esc = bridge.analyze_source("u2028_esc.mbt", u2028_esc_src)
+    assert ana_u_esc["has_parse_error"] is False
+    assert any(s["name"] == "ok_esc" for s in ana_u_esc["symbols"])
 
     # Anticheat rejects `#cfg` and `abort` inside `TopImpl`
     ac_bad = bridge.scan_anticheat(
