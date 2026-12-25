@@ -157,7 +157,10 @@ def _create_synthetic_dep_cache(
 
 
 @pytest.mark.skipif(not HAS_MOON, reason="MoonBit toolchain not installed")
-def test_live_readonly_mooncakes_mount_and_cfg_boundaries(tmp_path: Path) -> None:
+def test_live_readonly_mooncakes_mount_and_cfg_boundaries(
+    tmp_path: Path,
+    shared_mbt_bridge: MbtCoreBridge,
+) -> None:
     cache_dir = tmp_path / "ro_mooncakes_cache"
     dep_dir = _create_synthetic_dep_cache(
         cache_dir,
@@ -166,8 +169,7 @@ def test_live_readonly_mooncakes_mount_and_cfg_boundaries(tmp_path: Path) -> Non
         include_cfg_in_dep=True,
     )
 
-    bridge = MbtCoreBridge(repo_root=REPO_ROOT)
-    bridge.ensure_built()
+    bridge = shared_mbt_bridge
     pool_dir = tmp_path / "sandbox_pool"
     pool = SnippetSandboxPool(
         pool_dir=pool_dir,
@@ -389,9 +391,11 @@ def test_path_traversal_and_disallowed_external_deps_blocked(tmp_path: Path) -> 
 
 
 @pytest.mark.skipif(not HAS_MOON, reason="MoonBit toolchain not installed")
-def test_package_preflight_short_circuits_multi_fn_broken_package(tmp_path: Path) -> None:
-    bridge = MbtCoreBridge(repo_root=REPO_ROOT)
-    bridge.ensure_built()
+def test_package_preflight_short_circuits_multi_fn_broken_package(
+    tmp_path: Path,
+    shared_mbt_bridge: MbtCoreBridge,
+) -> None:
+    bridge = shared_mbt_bridge
     pool = SnippetSandboxPool(
         pool_dir=tmp_path / "pf_pool",
         wasm_policy_path=EMPTY_WASM_POLICY,

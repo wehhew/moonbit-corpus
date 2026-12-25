@@ -24,7 +24,7 @@ from mbcorpus.toolchain.mooncakes_deps import (
 from mbcorpus.toolchain.win_job import SubprocessResult, run_bounded_subprocess
 
 _MOON_TEST_SUMMARY_RE = re.compile(
-    r"Total tests:\s*(\d+),\s*passed:\s*(\d+),\s*failed:\s*(\d+)\."
+    r"Total tests:\s*(\d+),\s*passed:\s*(\d+),\s*failed:\s*(\d+)(?:,\s*skipped:\s*(\d+))?\."
 )
 
 
@@ -328,6 +328,7 @@ class ModuleWorkspaceRunner:
                     "-C",
                     str(resolved_dir),
                     "check",
+                    "--no-mbti",
                     "--output-json",
                     "--target",
                     target,

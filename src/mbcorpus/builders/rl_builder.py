@@ -5711,6 +5711,10 @@ _IMPLICIT_OPERATOR_OR_TRAIT_METHODS: frozenset[str] = frozenset(
 )
 
 _SCAFFOLD_DIAG_LOC_RE = re.compile(r"╭─\[[ \t]*([^\r\n\]]+?):(\d+):(\d+)[ \t]*\]")
+_SCAFFOLD_NORENDER_DIAG_RE = re.compile(
+    r"(?m)^([^\r\n]+?):(\d+):(\d+)(?:-\d+:\d+)?[ \t]+\[E?\d+\][^\r\n]*?"
+    r"Unused[ \t]+(function|variable|constant|value|let|constructor|field|type|struct|enum|trait)[ \t]+'([^'\r\n]+)'"
+)
 _UNUSED_PRIVATE_MSG_RE = re.compile(
     r"Unused[ \t]+(function|variable|constant|value|let|constructor|field|type|struct|enum|trait)[ \t]+'([^'\r\n]+)'"
 )
@@ -5722,6 +5726,8 @@ def _find_scaffold_unused_private_warnings(
 ) -> list[tuple[str, str, str]]:
     """Detect `Unused function/variable/constant/...` diagnostics originating inside `scaffold_files` `.mbt` files.
 
+    Supports both rendered box-drawing diagnostics (`╭─[ path:line:col ]`) and compact
+    `--no-render` diagnostics (`path:line:col-line:col [E0001] ... Unused function '...'`).
     Returns a list of `(scaffold_rel_path, unused_kind, symbol_name)`. Ignores warnings inside
     `impl.mbt`, `rl_eval_test.mbt`, and `Unused package` warnings from `moon.pkg`.
     """
@@ -5735,9 +5741,17 @@ def _find_scaffold_unused_private_warnings(
     if not mbt_keys:
         return []
 
+    def _match_key(raw_path: str) -> str | None:
+        norm_p = raw_path.strip().replace("\\", "/")
+        for k in mbt_keys:
+            if norm_p == k or norm_p.endswith("/" + k):
+                return k
+        return None
+
     hits: list[tuple[str, str, str]] = []
     seen: set[tuple[str, str, str]] = set()
-    # Split stderr into per-diagnostic chunks starting at `Error:` or `Warning:`
+
+    # 1. Rendered box-drawing diagnostic chunks (`Error:` / `Warning:`)
     chunks = re.split(r"(?m)(?=^(?:Error|Warning):)", stderr_text)
     for chunk in chunks:
         m_msg = _UNUSED_PRIVATE_MSG_RE.search(chunk)
@@ -5746,18 +5760,24 @@ def _find_scaffold_unused_private_warnings(
         m_loc = _SCAFFOLD_DIAG_LOC_RE.search(chunk)
         if not m_loc:
             continue
-        raw_path = m_loc.group(1).strip().replace("\\", "/")
-        matched_key: str | None = None
-        for k in mbt_keys:
-            if raw_path == k or raw_path.endswith("/" + k):
-                matched_key = k
-                break
+        matched_key = _match_key(m_loc.group(1))
         if matched_key is None:
             continue
         entry = (matched_key, m_msg.group(1).lower(), m_msg.group(2).strip())
         if entry not in seen:
             seen.add(entry)
             hits.append(entry)
+
+    # 2. Compact `--no-render` single-line diagnostics (`path:line:col [E0001] ... Unused ...`)
+    for m_nr in _SCAFFOLD_NORENDER_DIAG_RE.finditer(stderr_text):
+        matched_key = _match_key(m_nr.group(1))
+        if matched_key is None:
+            continue
+        entry = (matched_key, m_nr.group(4).lower(), m_nr.group(5).strip())
+        if entry not in seen:
+            seen.add(entry)
+            hits.append(entry)
+
     return hits
 
 

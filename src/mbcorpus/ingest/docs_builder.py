@@ -980,26 +980,43 @@ def validate_doc_code_fences(
 
         compile_ok: bool | None = None
         if reason is None and sandbox_pool is not None:
-            if wrapped_test:
-                test_payload = f"test {{\n  ignore({{\n{code}\n  }})\n}}\n"
-            elif int(ana.get("feature_counts", {}).get("test_block", 0)) > 0:
-                test_payload = code
+            check_impl_fn = getattr(sandbox_pool, "check_impl_only", None)
+            if callable(check_impl_fn):
+                check_payload = (
+                    f"test {{\n  ignore({{\n{code}\n  }})\n}}\n"
+                    if wrapped_test
+                    else code
+                )
+                chk_res = check_impl_fn(check_payload, deny_warn=False)
+                compile_ok = bool(chk_res.passed)
+                if not compile_ok:
+                    if chk_res.error_diagnostics:
+                        first_err = chk_res.error_diagnostics[0].message.splitlines()[0].strip()
+                    else:
+                        snippet_err = [ln.strip() for ln in chk_res.raw_output.splitlines() if ln.strip()]
+                        first_err = snippet_err[0] if snippet_err else "moon_check_failed"
+                    reason = f"compile_error:{first_err or 'moon_check_failed'}"
             else:
-                test_payload = f'{code}\n\ntest "__doc_compile_probe" {{\n  ()\n}}\n'
+                if wrapped_test:
+                    test_payload = f"test {{\n  ignore({{\n{code}\n  }})\n}}\n"
+                elif int(ana.get("feature_counts", {}).get("test_block", 0)) > 0:
+                    test_payload = code
+                else:
+                    test_payload = f'{code}\n\ntest "__doc_compile_probe" {{\n  ()\n}}\n'
 
-            eval_res = sandbox_pool.verify_submission(
-                task_id=f"{doc_id}#fence{idx}",
-                impl_code="",
-                test_code=test_payload,
-                test_filename="doc_fence_wbtest.mbt",
-                enforce_anticheat=False,
-                deny_warn=False,
-            )
-            compile_ok = eval_res.compile_passed
-            if not compile_ok:
-                snippet_err = eval_res.stderr.strip().splitlines()
-                first_err = snippet_err[0] if snippet_err else "moon_check_failed"
-                reason = f"compile_error:{first_err}"
+                eval_res = sandbox_pool.verify_submission(
+                    task_id=f"{doc_id}#fence{idx}",
+                    impl_code="",
+                    test_code=test_payload,
+                    test_filename="doc_fence_wbtest.mbt",
+                    enforce_anticheat=False,
+                    deny_warn=False,
+                )
+                compile_ok = eval_res.compile_passed
+                if not compile_ok:
+                    snippet_err = eval_res.stderr.strip().splitlines()
+                    first_err = snippet_err[0] if snippet_err else "moon_check_failed"
+                    reason = f"compile_error:{first_err}"
 
         fence_passed = reason is None
         if fence_passed:

@@ -100,20 +100,7 @@ def _make_routing(
     }
 
 
-@pytest.fixture(scope="module")
-def live_bridge() -> MbtCoreBridge:
-    return MbtCoreBridge()
-
-
-@pytest.fixture(scope="module")
-def live_pool(tmp_path_factory: pytest.TempPathFactory, live_bridge: MbtCoreBridge) -> SnippetSandboxPool:
-    pool = SnippetSandboxPool(
-        tmp_path_factory.mktemp("p3_pool"),
-        pool_size=1,
-        bridge=live_bridge,
-        test_timeout_sec=30.0,
-    )
-    yield pool
+# `live_bridge` and `live_pool` session fixtures are provided by `tests/conftest.py`.
 
 
 def test_mbt_core_mutate_logic_bug_all_categories_and_compose_two(

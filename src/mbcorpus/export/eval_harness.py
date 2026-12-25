@@ -36,6 +36,7 @@ from mbcorpus.toolchain.migrator import SafeSyntaxMigrator
 from mbcorpus.toolchain.snippet_pool import (
     CompilerDiagnostic,
     ImplCheckResult,
+    SnippetEvalResult,
     SnippetSandboxPool,
 )
 
@@ -822,6 +823,97 @@ def load_predictions_jsonl(
     return read_jsonl(path)
 
 
+_HARD_COMPILE_ERROR_DIAG_RE = re.compile(
+    r"(?m)^[^\r\n]+:\d+:\d+(?:-\d+:\d+)?[ \t]+\[E?[1-9]\d{3,}\][ \t]+(?!Error[ \t]+Warning\b|Warning\b)"
+)
+
+
+def _is_definitely_hard_compile_error(stderr: str) -> bool:
+    """Return True only when `--no-render` diagnostics contain a real non-warning error (`[E1000+]`).
+
+    Conservative fail-safe: returns False for warning-only failures (`[E0xxx] Error Warning (...)`)
+    or unrecognized/empty diagnostic formats so `_verify_assembled_and_strict` safely falls back
+    to `deny_warn=False`.
+    """
+    return bool(stderr and _HARD_COMPILE_ERROR_DIAG_RE.search(stderr))
+
+
+def _verify_assembled_and_strict(
+    task: HoldoutBenchmarkTask,
+    target_fn: str | None,
+    assembled: str,
+    pool: SnippetSandboxPool,
+) -> tuple[SnippetEvalResult, bool]:
+    """Semantically equivalent fast path for `(compile@1, strict_compile@1, pass@k)`.
+
+    - When `strict_impl == assembled` (entry is already `pub` or no target fn), try
+      `deny_warn=True` first so clean completions AND hard compile errors finish in a
+      single `moon test` run; only fall back to `deny_warn=False` when compilation failed
+      without a confirmed hard non-warning error (e.g. warning-only failure).
+    - When `strict_impl != assembled` (Devy1 private `fn` promoted to `pub fn`), run
+      functional `verify_submission(..., deny_warn=False)` once, and if it compiles,
+      run a single `check_impl_only(strict_impl, deny_warn=True)` (`moon check --no-mbti
+      --deny-warn`) instead of a redundant second full `moon test`.
+    """
+    strict_impl = _promote_entry_to_pub_for_strict_check(assembled, target_fn)
+    if strict_impl == assembled:
+        ev_strict = pool.verify_submission(
+            task_id=task.task_id,
+            impl_code=assembled,
+            test_code=task.adapted_1_0_tests,
+            test_filename="eval_wbtest.mbt",
+            expected_test_count=task.expected_test_count,
+            enforce_anticheat=True,
+            deny_warn=True,
+        )
+        if ev_strict.compile_passed:
+            return ev_strict, True
+        if (
+            not ev_strict.anticheat_passed
+            or ev_strict.timed_out
+            or ev_strict.output_truncated
+            or _is_definitely_hard_compile_error(ev_strict.stderr)
+        ):
+            return ev_strict, False
+        ev = pool.verify_submission(
+            task_id=task.task_id,
+            impl_code=assembled,
+            test_code=task.adapted_1_0_tests,
+            test_filename="eval_wbtest.mbt",
+            expected_test_count=task.expected_test_count,
+            enforce_anticheat=True,
+            deny_warn=False,
+        )
+        return ev, False
+
+    ev = pool.verify_submission(
+        task_id=task.task_id,
+        impl_code=assembled,
+        test_code=task.adapted_1_0_tests,
+        test_filename="eval_wbtest.mbt",
+        expected_test_count=task.expected_test_count,
+        enforce_anticheat=True,
+        deny_warn=False,
+    )
+    strict_ok = False
+    if ev.compile_passed:
+        check_impl_fn = getattr(pool, "check_impl_only", None)
+        if callable(check_impl_fn):
+            strict_ok = bool(check_impl_fn(strict_impl, deny_warn=True).passed)
+        else:
+            ev_strict = pool.verify_submission(
+                task_id=f"{task.task_id}:strict",
+                impl_code=strict_impl,
+                test_code=task.adapted_1_0_tests,
+                test_filename="eval_wbtest.mbt",
+                expected_test_count=task.expected_test_count,
+                enforce_anticheat=False,
+                deny_warn=True,
+            )
+            strict_ok = ev_strict.compile_passed
+    return ev, strict_ok
+
+
 def evaluate_predictions(
     tasks: Sequence[HoldoutBenchmarkTask],
     predictions: Mapping[str, Sequence[str] | str] | Sequence[Mapping[str, Any]],
@@ -855,29 +947,7 @@ def evaluate_predictions(
 
         for s_idx, raw_comp in enumerate(raw_samples):
             assembled = assemble_prompt_and_completion(task.raw_prompt, raw_comp)
-            ev = pool.verify_submission(
-                task_id=task.task_id,
-                impl_code=assembled,
-                test_code=task.adapted_1_0_tests,
-                test_filename="eval_wbtest.mbt",
-                expected_test_count=task.expected_test_count,
-                enforce_anticheat=True,
-                deny_warn=False,
-            )
-
-            strict_ok = False
-            if ev.compile_passed:
-                strict_impl = _promote_entry_to_pub_for_strict_check(assembled, target_fn)
-                ev_strict = pool.verify_submission(
-                    task_id=f"{task.task_id}:strict",
-                    impl_code=strict_impl,
-                    test_code=task.adapted_1_0_tests,
-                    test_filename="eval_wbtest.mbt",
-                    expected_test_count=task.expected_test_count,
-                    enforce_anticheat=False,
-                    deny_warn=True,
-                )
-                strict_ok = ev_strict.compile_passed
+            ev, strict_ok = _verify_assembled_and_strict(task, target_fn, assembled, pool)
 
             if ev.compile_passed:
                 num_compiled += 1
@@ -1831,29 +1901,7 @@ def _evaluate_assembled_sample_final(
     turn_diagnostics: list[str],
 ) -> SampleEvalRecord:
     """Run official final `verify_submission` (`eval_wbtest.mbt` + anticheat + strict check)."""
-    ev = pool.verify_submission(
-        task_id=task.task_id,
-        impl_code=assembled,
-        test_code=task.adapted_1_0_tests,
-        test_filename="eval_wbtest.mbt",
-        expected_test_count=task.expected_test_count,
-        enforce_anticheat=True,
-        deny_warn=False,
-    )
-
-    strict_ok = False
-    if ev.compile_passed:
-        strict_impl = _promote_entry_to_pub_for_strict_check(assembled, target_fn)
-        ev_strict = pool.verify_submission(
-            task_id=f"{task.task_id}:strict",
-            impl_code=strict_impl,
-            test_code=task.adapted_1_0_tests,
-            test_filename="eval_wbtest.mbt",
-            expected_test_count=task.expected_test_count,
-            enforce_anticheat=False,
-            deny_warn=True,
-        )
-        strict_ok = ev_strict.compile_passed
+    ev, strict_ok = _verify_assembled_and_strict(task, target_fn, assembled, pool)
 
     resolved_t1 = ev.compile_passed if turn1_compile_passed is None else bool(turn1_compile_passed)
     repaired_compile = bool((not resolved_t1) and ev.compile_passed)

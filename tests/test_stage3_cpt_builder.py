@@ -85,13 +85,7 @@ def _has_moon_toolchain() -> bool:
 HAS_MOON = _has_moon_toolchain()
 
 
-@pytest.fixture(scope="session")
-def live_bridge() -> MbtCoreBridge:
-    if not HAS_MOON:
-        pytest.skip("MoonBit toolchain (`moon` / `moonrun`) not installed in environment")
-    b = MbtCoreBridge()
-    b.ensure_built()
-    return b
+# `live_bridge` session fixture is provided by `tests/conftest.py`.
 
 
 def _make_routed_dict(

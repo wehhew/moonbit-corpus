@@ -35,24 +35,7 @@ PRE_CUTOFF_DATE = "2024-05-10T00:00:00Z"
 POST_CUTOFF_DATE = "2025-02-01T00:00:00Z"
 
 
-@pytest.fixture(scope="session")
-def bridge() -> MbtCoreBridge:
-    root = Path(__file__).resolve().parents[1]
-    b = MbtCoreBridge(repo_root=root)
-    b.ensure_built()
-    return b
-
-
-@pytest.fixture(scope="session")
-def sandbox_pool(tmp_path_factory: pytest.TempPathFactory, bridge: MbtCoreBridge) -> SnippetSandboxPool:
-    pool_root = tmp_path_factory.mktemp("stage1_docs_pool")
-    return SnippetSandboxPool(
-        pool_dir=pool_root,
-        bridge=bridge,
-        pool_size=1,
-        test_timeout_sec=12.0,
-        memory_limit_mb=1024,
-    )
+# `bridge` and `sandbox_pool` session fixtures are provided by `tests/conftest.py`.
 
 
 def _git(repo_dir: Path, args: list[str], *, commit_date: str | None = None) -> str:

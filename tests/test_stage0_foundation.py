@@ -17,24 +17,7 @@ from mbcorpus.toolchain.snippet_pool import SnippetSandboxPool
 from mbcorpus.toolchain.win_job import run_bounded_subprocess
 
 
-@pytest.fixture(scope="session")
-def bridge() -> MbtCoreBridge:
-    b = MbtCoreBridge()
-    b.ensure_built()
-    return b
-
-
-@pytest.fixture(scope="session")
-def sandbox_pool(tmp_path_factory: pytest.TempPathFactory, bridge: MbtCoreBridge) -> SnippetSandboxPool:
-    pool_root = tmp_path_factory.mktemp("moonbit_pool")
-    return SnippetSandboxPool(
-        pool_dir=pool_root,
-        bridge=bridge,
-        pool_size=1,
-        test_timeout_sec=10.0,
-        memory_limit_mb=1024,
-        max_output_bytes=262_144,
-    )
+# `bridge` and `sandbox_pool` session fixtures are provided by `tests/conftest.py`.
 
 
 def test_bom_normalization_and_module_runner(tmp_path: Path, bridge: MbtCoreBridge) -> None:

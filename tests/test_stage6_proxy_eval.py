@@ -573,9 +573,12 @@ def test_negative_gates_contamination_leak_memorization_spike_and_rlvr_collapse(
 
 
 @pytest.mark.skipif(not HAS_MOON, reason="MoonBit `moon` toolchain required for live Wasm sandbox test")
-def test_live_moon_sandbox_4stage_ablation_and_demo_cli_script(tmp_path: Path) -> None:
-    bridge = MbtCoreBridge(repo_root=WORKTREE_ROOT)
-    bridge.ensure_built()
+def test_live_moon_sandbox_4stage_ablation_and_demo_cli_script(
+    tmp_path: Path,
+    shared_mbt_bridge: MbtCoreBridge,
+    shared_sandbox_pool: SnippetSandboxPool,
+) -> None:
+    bridge = shared_mbt_bridge
     migrator = SafeSyntaxMigrator(bridge=bridge)
 
     tasks = build_demo_holdout_tasks(migrator=migrator)
@@ -586,12 +589,7 @@ def test_live_moon_sandbox_4stage_ablation_and_demo_cli_script(tmp_path: Path) -
         assert "assert_eq!" not in t.adapted_1_0_tests
         assert adapt_benchmark_tests_to_1_0(t.raw_tests, migrator) == t.adapted_1_0_tests
 
-    pool = SnippetSandboxPool(
-        pool_dir=tmp_path / "live_pool",
-        bridge=bridge,
-        pool_size=1,
-        test_timeout_sec=15.0,
-    )
+    pool = shared_sandbox_pool
 
     s_base = evaluate_stage_on_holdouts(
         "baseline",
