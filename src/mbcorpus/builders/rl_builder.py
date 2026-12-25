@@ -29,7 +29,6 @@ from dataclasses import dataclass
 import json
 from pathlib import Path
 import re
-import shutil
 from typing import Any, Iterable, Literal, Mapping, Sequence
 
 import polars as pl
@@ -54,7 +53,6 @@ from mbcorpus.mbt_bridge import (
     DEFAULT_MOONC_VERSION,
     MbtCoreBridge,
     detect_live_moonc_version,
-    find_moon_binaries,
 )
 from mbcorpus.toolchain.config_migrator import (
     has_dangerous_config_hooks,
@@ -75,7 +73,6 @@ from mbcorpus.toolchain.mooncakes_deps import (
     parse_moon_mod_external_deps,
 )
 from mbcorpus.toolchain.snippet_pool import SnippetEvalResult, SnippetSandboxPool
-from mbcorpus.toolchain.win_job import run_bounded_subprocess
 
 RLVR_DATA_SOURCE: str = "moonbit_corpus_rlvr"
 RLVR_BUGFIX_DATA_SOURCE: str = "moonbit_corpus_rlvr_bugfix"
@@ -5489,13 +5486,18 @@ def extract_hollowed_package_candidates(
                 is_fallback_multi: bool,
                 *,
                 record_rejections: bool = True,
+                _local_name: str = local_name,
+                _qualified_test_blocks: Sequence[tuple[str, str]] = qualified_test_blocks,
+                _impl_files: Sequence[Any] = impl_files,
+                _pkg_short: str = pkg_short,
+                _mounted_mod_name: str = mounted_mod_name,
             ) -> HollowedPackageSpec | None:
                 unit_fn_single = unit_fn_names[0] if len(unit_fn_names) == 1 else ""
                 try:
                     hollowed_stub, pub_specs = synthesize_hollowed_stub(
                         unit_ref_src,
                         bridge=bridge,
-                        filename=local_name,
+                        filename=_local_name,
                         target_fn_name=unit_fn_single or None,
                         target_fn_names=unit_fn_names if len(unit_fn_names) >= 2 else None,
                         scaffold_files=unit_scaffold,
@@ -5515,20 +5517,20 @@ def extract_hollowed_package_candidates(
                     if owner_idents:
                         owner_matched = [
                             (decl, body)
-                            for decl, body in qualified_test_blocks
+                            for decl, body in _qualified_test_blocks
                             if any(
                                 re.search(rf"\b{re.escape(oid)}\b", _strip_comments_and_strings_keep_layout(decl))
                                 for oid in owner_idents
                             )
                         ]
-                        base_blocks = owner_matched if owner_matched else qualified_test_blocks
+                        base_blocks = owner_matched if owner_matched else _qualified_test_blocks
                     else:
-                        base_blocks = qualified_test_blocks
+                        base_blocks = _qualified_test_blocks
                     blocks_for_target = _narrow_blocks_for_trait_impl(base_blocks, pub_specs)
-                elif match_mode == "strict" or len(impl_files) > 1:
+                elif match_mode == "strict" or len(_impl_files) > 1:
                     relevant_blocks = [
                         (decl, body)
-                        for decl, body in qualified_test_blocks
+                        for decl, body in _qualified_test_blocks
                         if any(
                             re.search(rf"\b{re.escape(fn_id)}\b", _strip_comments_and_strings_keep_layout(decl))
                             for fn_id in explicit_idents
@@ -5552,9 +5554,9 @@ def extract_hollowed_package_candidates(
                             ]
                         blocks_for_target = relevant_blocks
                     else:
-                        blocks_for_target = relevant_blocks if relevant_blocks else qualified_test_blocks
+                        blocks_for_target = relevant_blocks if relevant_blocks else _qualified_test_blocks
                 else:
-                    blocks_for_target = qualified_test_blocks
+                    blocks_for_target = _qualified_test_blocks
 
                 try:
                     pub_tests, hid_tests, est_k = split_public_and_hidden_tests(
@@ -5592,8 +5594,8 @@ def extract_hollowed_package_candidates(
 
                 combined_tests = pub_tests.rstrip() + "\n\n" + hid_tests.lstrip()
                 return HollowedPackageSpec(
-                    pkg_short_name=pkg_short,
-                    module_name=mounted_mod_name,
+                    pkg_short_name=_pkg_short,
+                    module_name=_mounted_mod_name,
                     target_file=target_file,
                     source_rel_path=spec_rel,
                     reference_solution=unit_ref_src,

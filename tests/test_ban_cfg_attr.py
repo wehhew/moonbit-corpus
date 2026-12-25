@@ -6,8 +6,6 @@ import hashlib
 from pathlib import Path
 from typing import Any
 
-import pytest
-
 from mbcorpus.builders.rl_builder import (
     extract_hollowed_package_candidates,
     run_two_sided_oracle_probes,

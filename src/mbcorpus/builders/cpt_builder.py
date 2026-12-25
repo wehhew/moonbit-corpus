@@ -28,7 +28,7 @@ from mbcorpus.io_utils import (
     write_text_lf_nobom,
 )
 from mbcorpus.mbt_bridge import (
-    DEFAULT_MOONC_VERSION,
+    DEFAULT_MOONC_VERSION as DEFAULT_MOONC_VERSION,
     MbtCoreBridge,
     detect_live_moonc_version,
     find_moon_binaries,

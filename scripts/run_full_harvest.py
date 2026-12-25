@@ -54,6 +54,7 @@ from mbcorpus.builders.cpt_builder import (  # noqa: E402
     load_cpt_builder_config,
 )
 from mbcorpus.builders.rl_builder import (  # noqa: E402
+    RLVR_BUGFIX_DATA_SOURCE,
     RlvrTaskRecord,
     build_rlvr_tasks_for_candidate,
     write_rlvr_parquet,
@@ -66,7 +67,9 @@ from mbcorpus.builders.sft_builder import (  # noqa: E402
     SftRecord,
     build_code_to_test_pairs,
     build_compiler_repair_pairs,
+    build_config_migration_pairs,
     build_docstring_to_code_pairs,
+    build_mbti_to_impl_pairs,
     build_semantic_bugfix_pairs,
     downsample_mechanical_getters,
     has_cfg_attribute,
@@ -85,14 +88,17 @@ from mbcorpus.export.hf_exporter import (  # noqa: E402
 )
 from mbcorpus.ingest.docs_builder import (  # noqa: E402
     build_moonbit_docs_corpus,
+    extract_apache2_code_examples,
     extract_moonbit_fences,
+    extract_permissive_repo_prose_docs,
+    materialize_apache2_examples_workspace,
 )
 from mbcorpus.ingest.github_repos import (  # noqa: E402
     OfficialRepoSpec,
     SyncedRepoRecord,
     _has_shallow_marker,
     _repo_local_subdir_name,
-    discover_community_github_repos,
+    discover_community_github_repos_deep,
     discover_org_permissive_repos,
     get_head_sha,
     load_official_repo_specs,
@@ -930,6 +936,240 @@ def _collect_bounded_sft_files(
     )
 
 
+def _collect_legacy_config_files_for_sft(
+    mod_dir: Path,
+    dirty_rels: set[str],
+) -> list[CandidateFileInput]:
+    out: list[CandidateFileInput] = []
+    for fp in sorted(iter_project_files(mod_dir, filenames=("moon.mod.json", "moon.pkg.json"))):
+        try:
+            rel = fp.resolve().relative_to(mod_dir.resolve()).as_posix()
+        except Exception:
+            continue
+        if rel in dirty_rels:
+            continue
+        try:
+            txt = read_text_bom_safe(fp)
+        except Exception:
+            continue
+        out.append(CandidateFileInput(rel_path=rel, content=txt))
+    return out
+
+
+def _discover_stage1c_community_specs(
+    *,
+    max_community_repos: int,
+    excluded_urls: set[str],
+    ingested_repo_urls: set[str],
+    sources_config: Path,
+    holdout_config: Path,
+) -> tuple[list[OfficialRepoSpec], dict[str, Any]]:
+    """Discover additional org & community MoonBit GitHub repos via multi-channel deep discovery.
+
+    - `max_community_repos > 0`: cap total deep-discovered repos to `max_community_repos`.
+    - `max_community_repos < 0`: unlimited deep discovery (time-windowed + Code Search + awesome + orgs).
+    - `max_community_repos == 0`: skip broad community search and enumerate official/community orgs only.
+    """
+    discovered_specs: list[OfficialRepoSpec] = []
+    seen_norm = set(ingested_repo_urls)
+    telemetry: dict[str, Any] = {"mode": "org_only"}
+
+    if max_community_repos == 0:
+        org_specs = discover_org_permissive_repos(
+            orgs=("moonbitlang", "moonbit-community"),
+            excluded_urls=excluded_urls,
+            already_ingested_urls=seen_norm,
+        )
+        for sp in org_specs:
+            if sp.normalized_url not in seen_norm:
+                seen_norm.add(sp.normalized_url)
+                discovered_specs.append(sp)
+        telemetry["org_repos_discovered"] = len(discovered_specs)
+        return discovered_specs, telemetry
+
+    cap = int(max_community_repos) if max_community_repos > 0 else None
+    deep_res = discover_community_github_repos_deep(
+        max_repos=cap,
+        orgs=("moonbitlang", "moonbit-community"),
+        include_unverified_license=True,
+        excluded_urls=excluded_urls,
+        already_ingested_urls=seen_norm,
+        sources_yaml_path=sources_config,
+        holdout_yaml_path=holdout_config,
+    )
+    for sp in (*deep_res.permissive_repos, *deep_res.needs_physical_license_check):
+        if sp.normalized_url and sp.normalized_url not in seen_norm:
+            seen_norm.add(sp.normalized_url)
+            discovered_specs.append(sp)
+    telemetry = {
+        "mode": "deep",
+        "permissive_discovered": len(deep_res.permissive_repos),
+        "needs_physical_license_check": len(deep_res.needs_physical_license_check),
+        "channel_counts": dict(deep_res.channel_counts),
+        "skipped_counts": dict(deep_res.skipped_counts),
+        "queries_executed": int(deep_res.queries_executed),
+        "subdivided_windows": int(deep_res.subdivided_windows),
+        "errors_count": len(deep_res.errors),
+    }
+    return discovered_specs, telemetry
+
+
+def _audit_community_repo_license(rec: SyncedRepoRecord) -> tuple[str, ModuleLicenseAudit]:
+    raw_spdx = str(rec.spdx or "").strip()
+    declared = (
+        None
+        if raw_spdx.upper() in ("", "UNVERIFIED", "NONE", "NOASSERTION")
+        else raw_spdx
+    )
+    return (
+        rec.repo,
+        audit_module_directory(
+            Path(rec.local_dir),
+            module_name=rec.repo,
+            version=rec.head_sha[:12],
+            declared_spdx=declared,
+            repository=rec.url,
+            trusted_official_override=False,
+        ),
+    )
+
+
+def _collect_repo_prose_cpt_records(
+    *,
+    routed_rows: list[dict[str, Any]],
+    cand_dir_map: Mapping[str, Mapping[str, Any]],
+    dirty_paths_by_cid: Mapping[str, set[str]],
+    excluded_urls: set[str],
+    sources_config: Path,
+    cpt_builder: CptCorpusBuilder,
+    bridge: MbtCoreBridge,
+    sandbox_pool: SnippetSandboxPool | None,
+    ckpt_path: Path,
+    resume: bool,
+) -> tuple[list[CptCorpusRecord], dict[str, Any]]:
+    """Extract badge-stripped, MoonBit 1.0 fence-verified README/design-doc prose from permissive
+    `cpt_cluster` code repositories into `cpt_permissive` while strictly obeying `configs/sources.yaml`
+    exclusions and deduplicating by resolved file path.
+    """
+    if not resume and ckpt_path.exists():
+        ckpt_path.unlink()
+    prose_done = _load_checkpoint_jsonl(ckpt_path) if resume else {}
+    prose_lock = threading.Lock()
+
+    emitted_records: list[CptCorpusRecord] = []
+    seen_abs_paths: set[str] = set()
+    seen_packed_units: set[tuple[str, str]] = set()
+    outcomes: Counter[str] = Counter()
+    candidates_scanned = 0
+
+    for row in routed_rows:
+        cid = str(row["candidate_id"])
+        allowed = row.get("allowed_stages") or []
+        info = cand_dir_map.get(cid)
+        if not info or info.get("kind") != "module" or info.get("skip_repo_prose"):
+            continue
+        if "cpt" not in allowed:
+            continue
+        if str(row.get("assigned_cluster") or "") != "cpt_cluster":
+            continue
+        if str(row.get("license_status") or "") != "permissive":
+            continue
+
+        candidates_scanned += 1
+        if cid in prose_done:
+            cached = prose_done[cid]
+            for rdict in cached.get("records") or ():
+                rec = deserialize_cpt_record(rdict)
+                unit_key = rec.packed_units[0] if rec.packed_units else (cid, rec.id)
+                if unit_key not in seen_packed_units:
+                    seen_packed_units.add(unit_key)
+                    emitted_records.append(rec)
+                    outcomes["repo_prose_accepted"] += 1
+            for abs_p in cached.get("abs_paths") or ():
+                seen_abs_paths.add(str(abs_p))
+            for rsn, cnt in (cached.get("rejections") or {}).items():
+                outcomes[f"repo_prose_rejected:{rsn}"] += int(cnt)
+            continue
+
+        dirty_set = dirty_paths_by_cid.get(cid, set())
+        scan_dirs: list[Path] = [Path(str(info["dir"])).resolve()]
+        repo_root_raw = info.get("repo_root")
+        if repo_root_raw:
+            rr = Path(str(repo_root_raw)).resolve()
+            if rr not in scan_dirs and rr.is_dir():
+                scan_dirs.append(rr)
+
+        cand_records: list[CptCorpusRecord] = []
+        cand_abs_paths: list[str] = []
+        cand_rejections: Counter[str] = Counter()
+        source_repo = str(row.get("module_or_repo") or info.get("repo") or cid)
+        repo_url = str(row.get("normalized_repo_url") or "")
+        spdx = str(row.get("spdx_license") or "")
+
+        for sdir in scan_dirs:
+            docs, rejs = extract_permissive_repo_prose_docs(
+                sdir,
+                source_repo=source_repo,
+                repo_url=repo_url,
+                license_status=str(row.get("license_status") or ""),
+                spdx_license=spdx,
+                assigned_cluster=str(row.get("assigned_cluster") or ""),
+                allowed_stages=tuple(str(s) for s in allowed),
+                dirty_rels=dirty_set,
+                excluded_urls=excluded_urls,
+                sources_yaml_path=sources_config,
+                bridge=bridge,
+                sandbox_pool=sandbox_pool,
+            )
+            for k, v in rejs.items():
+                cand_rejections[k] += int(v)
+            for pdoc in docs:
+                if pdoc.abs_path in seen_abs_paths:
+                    continue
+                rel_label = (
+                    pdoc.rel_path
+                    if sdir == scan_dirs[0]
+                    else f"_repo_root/{pdoc.rel_path}"
+                )
+                _cfg, mrec, mrej = cpt_builder.build_markdown_document(
+                    rel_label,
+                    pdoc.cleaned_markdown,
+                    row,
+                    doc_type=pdoc.doc_type,  # type: ignore[arg-type]
+                )
+                if mrec is not None:
+                    unit_key = mrec.packed_units[0] if mrec.packed_units else (cid, rel_label)
+                    if unit_key in seen_packed_units:
+                        continue
+                    seen_abs_paths.add(pdoc.abs_path)
+                    seen_packed_units.add(unit_key)
+                    cand_abs_paths.append(pdoc.abs_path)
+                    cand_records.append(mrec)
+                    emitted_records.append(mrec)
+                    outcomes["repo_prose_accepted"] += 1
+                else:
+                    cand_rejections[str(mrej or "cpt_markdown_rejected")] += 1
+
+        for rsn, cnt in cand_rejections.items():
+            outcomes[f"repo_prose_rejected:{rsn}"] += int(cnt)
+        _append_checkpoint_jsonl(
+            ckpt_path,
+            prose_lock,
+            {
+                "candidate_id": cid,
+                "records": [serialize_cpt_record(r) for r in cand_records],
+                "abs_paths": cand_abs_paths,
+                "rejections": dict(cand_rejections),
+            },
+        )
+
+    return emitted_records, {
+        "candidates_scanned": candidates_scanned,
+        "accepted_records": len(emitted_records),
+        "outcomes": dict(outcomes),
+    }
+
+
 # ---------------------------------------------------------------------------
 # Main Full-Scale Harvest Orchestrator
 # ---------------------------------------------------------------------------
@@ -985,12 +1225,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--max-community-repos",
         type=int,
         default=500,
-        help="Max community GitHub MoonBit repos to discover via GitHub Search API (0 = skip).",
+        help="Max community GitHub MoonBit repos via deep multi-channel discovery (0 = org-only/skip search, -1 = unlimited).",
     )
     p.add_argument(
         "--skip-github-discovery",
         action="store_true",
         help="Skip GitHub org (moonbitlang/moonbit-community) and community Search API discovery.",
+    )
+    p.add_argument(
+        "--skip-repo-prose-cpt",
+        action="store_true",
+        help="Skip extracting badge-cleaned README.md / README.mbt.md / docs/*.md prose from permissive code repos into cpt_permissive.",
     )
     p.add_argument(
         "--sft-max-files-per-module",
@@ -1024,6 +1269,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--sft-enable-semantic-bugfix",
         action="store_true",
         help="Emit two-sided verified semantic_bugfix SFT records strictly from cpt_cluster modules.",
+    )
+    p.add_argument(
+        "--sft-enable-mbti-to-impl",
+        action="store_true",
+        help="Emit verified .mbti interface-driven implementation (mbti_to_impl) SFT records from cpt_cluster modules.",
+    )
+    p.add_argument(
+        "--sft-enable-config-migration",
+        action="store_true",
+        help="Emit verified moon.mod.json / moon.pkg.json -> MoonBit 1.0 config_migration SFT records from cpt_cluster modules.",
     )
     p.add_argument(
         "--sft-max-bugs-per-file",
@@ -1063,6 +1318,34 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--rl-no-round-robin",
         action="store_true",
         help="Disable cross-file round-robin ordering when applying --rl-max-tasks-per-candidate.",
+    )
+    p.add_argument(
+        "--rl-mooncakes-cache-dir",
+        type=Path,
+        default=None,
+        help="Optional read-only .mooncakes/ cache directory for Stage 5 RLVR and Stage 6 offline_mooncakes_bundle.tar.gz (defaults to --cpt-mooncakes-cache-dir).",
+    )
+    p.add_argument(
+        "--rl-allowed-external-deps",
+        type=str,
+        default=None,
+        help="Optional JSON allowlist path or comma-separated external deps for Stage 5 RLVR and Stage 6 bundling (defaults to --cpt-allowed-external-deps).",
+    )
+    p.add_argument(
+        "--rl-enable-bugfix",
+        action="store_true",
+        help="Enable Bug-Fix RLVR task synthesis on rl_train ONLY (strictly forbidden on frozen rl_val).",
+    )
+    p.add_argument(
+        "--rl-max-bugfix-tasks-per-candidate",
+        type=int,
+        default=3,
+        help="Max Bug-Fix RLVR tasks per rl_train candidate when --rl-enable-bugfix is set (default: 3).",
+    )
+    p.add_argument(
+        "--rl-disable-two-bug-composition",
+        action="store_true",
+        help="Disable 2-bug composition when --rl-enable-bugfix is enabled.",
     )
     p.add_argument(
         "--max-repo-bytes",
@@ -1343,10 +1626,12 @@ def run_full_harvest(args: argparse.Namespace) -> dict[str, Any]:
     )
 
     # =========================================================================
-    # Stage 1C: Official Org (`moonbitlang`, `moonbit-community`) & Community GitHub Discovery
+    # Stage 1C: Official Org (`moonbitlang`, `moonbit-community`) & Deep Multi-Channel GitHub Discovery
     # =========================================================================
     community_records: list[SyncedRepoRecord] = []
+    deep_discovery_telemetry: dict[str, Any] = {}
     comm_manifest_path = manifests_dir / "community_repos.jsonl"
+    deep_discovery_meta_path = manifests_dir / "github_deep_discovery.json"
     if not args.skip_github_discovery:
         t_s1c = time.perf_counter()
         if resume and comm_manifest_path.is_file():
@@ -1361,38 +1646,45 @@ def run_full_harvest(args: argparse.Namespace) -> dict[str, Any]:
                 except Exception:
                     continue
             community_records.sort(key=lambda r: r.repo)
+            if deep_discovery_meta_path.is_file():
+                try:
+                    deep_discovery_telemetry = json.loads(read_text_bom_safe(deep_discovery_meta_path))
+                except Exception:
+                    deep_discovery_telemetry = {}
             print(
                 f"[Stage 1C] Resumed {len(community_records)} cloned community repos from "
                 f"{comm_manifest_path.name} in {time.perf_counter() - t_s1c:.1f}s",
                 flush=True,
             )
         else:
-            print("[Stage 1C] Discovering moonbitlang/moonbit-community & GitHub community MoonBit repos...", flush=True)
+            print(
+                "[Stage 1C] Running deep multi-channel GitHub discovery "
+                "(orgs + windowed language/topic + Code Search + awesome-moonbit)...",
+                flush=True,
+            )
             discovered_specs: list[OfficialRepoSpec] = []
             try:
-                org_specs = discover_org_permissive_repos(
-                    orgs=("moonbitlang", "moonbit-community"),
+                discovered_specs, deep_discovery_telemetry = _discover_stage1c_community_specs(
+                    max_community_repos=int(args.max_community_repos),
                     excluded_urls=all_excluded_urls,
-                    already_ingested_urls=ingested_repo_urls,
+                    ingested_repo_urls=ingested_repo_urls,
+                    sources_config=args.sources_config,
+                    holdout_config=args.holdout_config,
                 )
-                discovered_specs.extend(org_specs)
-                for sp in org_specs:
-                    ingested_repo_urls.add(sp.normalized_url)
-                print(f"  -> Discovered {len(org_specs)} additional org permissive repos", flush=True)
+                for sp in discovered_specs:
+                    if sp.normalized_url:
+                        ingested_repo_urls.add(sp.normalized_url)
+                write_text_lf_nobom(
+                    deep_discovery_meta_path,
+                    json.dumps(deep_discovery_telemetry, ensure_ascii=False, indent=2) + "\n",
+                )
+                print(
+                    f"  -> Deep discovery yielded {len(discovered_specs)} candidate GitHub repos "
+                    f"({deep_discovery_telemetry.get('channel_counts', {})})",
+                    flush=True,
+                )
             except Exception as exc:
-                print(f"  -> Org discovery skipped/warning: {exc}", flush=True)
-
-            if args.max_community_repos > 0:
-                try:
-                    comm_specs = discover_community_github_repos(
-                        max_repos=int(args.max_community_repos),
-                        excluded_urls=all_excluded_urls,
-                        already_ingested_urls=ingested_repo_urls,
-                    )
-                    discovered_specs.extend(comm_specs)
-                    print(f"  -> Discovered {len(comm_specs)} additional community GitHub repos", flush=True)
-                except Exception as exc:
-                    print(f"  -> Community GitHub search skipped/warning: {exc}", flush=True)
+                print(f"  -> Deep GitHub discovery skipped/warning: {exc}", flush=True)
 
             community_dest = raw_dir / "community_repos"
             if discovered_specs:
@@ -1436,21 +1728,8 @@ def run_full_harvest(args: argparse.Namespace) -> dict[str, Any]:
 
     community_audits: dict[str, ModuleLicenseAudit] = {}
     if community_records:
-        def _audit_comm(rec: SyncedRepoRecord) -> tuple[str, ModuleLicenseAudit]:
-            return (
-                rec.repo,
-                audit_module_directory(
-                    Path(rec.local_dir),
-                    module_name=rec.repo,
-                    version=rec.head_sha[:12],
-                    declared_spdx=rec.spdx,
-                    repository=rec.url,
-                    trusted_official_override=False,
-                ),
-            )
-
         with ThreadPoolExecutor(max_workers=max(8, workers)) as ex:
-            for r_name, aud in ex.map(_audit_comm, community_records):
+            for r_name, aud in ex.map(_audit_community_repo_license, community_records):
                 community_audits[r_name] = aud
 
     mc_audits_raw: dict[str, ModuleLicenseAudit] = {}
@@ -1484,12 +1763,32 @@ def run_full_harvest(args: argparse.Namespace) -> dict[str, Any]:
     ]
     write_license_audit_report(reports_dir / "license_audit.json", all_license_audits)
 
-    # Verified moonbit-docs extraction (cached to manifests/docs_verified.json on resume)
+    # Verified moonbit-docs extraction (prose + Apache-2.0 examples cached on resume)
     docs_cache_path = manifests_dir / "docs_verified.json"
+    docs_apache2_cache_path = manifests_dir / "docs_apache2_examples.json"
     docs_rec = next((r for r in official_records if r.is_docs), None)
+    docs_pool: SnippetSandboxPool | None = None
     verified_docs_list: list[dict[str, Any]] = []
+    docs_apache2_examples_list: list[dict[str, Any]] = []
+    docs_apache2_module_dirs: list[Path] = []
+    docs_apache2_root = raw_dir / "docs_apache2_examples"
+
     if resume and docs_cache_path.is_file():
         verified_docs_list = json.loads(read_text_bom_safe(docs_cache_path))
+        if docs_apache2_cache_path.is_file():
+            docs_apache2_examples_list = json.loads(read_text_bom_safe(docs_apache2_cache_path))
+        elif docs_rec is not None:
+            docs_apache2_examples_list = [
+                ex.to_dict()
+                for ex in extract_apache2_code_examples(
+                    Path(docs_rec.local_dir),
+                    bridge=main_bridge,
+                )
+            ]
+            write_text_lf_nobom(
+                docs_apache2_cache_path,
+                json.dumps(docs_apache2_examples_list, ensure_ascii=False, indent=2) + "\n",
+            )
     elif docs_rec is not None:
         docs_pool = SnippetSandboxPool(
             pool_dir=out_root / "docs_pool",
@@ -1509,10 +1808,34 @@ def run_full_harvest(args: argparse.Namespace) -> dict[str, Any]:
                     "expanded_markdown": d.expanded_markdown,
                 }
             )
+        docs_apache2_examples_list = [ex.to_dict() for ex in docs_res.apache2_examples]
         write_text_lf_nobom(
             docs_cache_path,
             json.dumps(verified_docs_list, ensure_ascii=False, indent=2) + "\n",
         )
+        write_text_lf_nobom(
+            docs_apache2_cache_path,
+            json.dumps(docs_apache2_examples_list, ensure_ascii=False, indent=2) + "\n",
+        )
+
+    if docs_apache2_examples_list and docs_rec is not None:
+        docs_apache2_module_dirs = materialize_apache2_examples_workspace(
+            docs_apache2_examples_list,
+            docs_apache2_root,
+        )
+        if docs_apache2_module_dirs:
+            all_license_audits.append(
+                ModuleLicenseAudit(
+                    module_name="moonbitlang/moonbit-docs",
+                    version=docs_rec.head_sha[:12],
+                    declared_spdx="Apache-2.0",
+                    normalized_spdx="Apache-2.0",
+                    spdx_category="permissive",
+                    status="permissive",
+                    repository=docs_rec.url,
+                )
+            )
+            write_license_audit_report(reports_dir / "license_audit.json", all_license_audits)
 
     primary_mc_set = set(primary_mc_names)
     report["stage1"] = {
@@ -1526,12 +1849,16 @@ def run_full_harvest(args: argparse.Namespace) -> dict[str, Any]:
         ),
         "community_repos_cloned": len(community_records),
         "community_license_counts": dict(Counter(a.status for a in community_audits.values())),
+        "deep_discovery": deep_discovery_telemetry,
         "verified_docs_cc_by_sa": len(verified_docs_list),
+        "docs_apache2_examples_files": len(docs_apache2_examples_list),
+        "docs_apache2_example_modules": len(docs_apache2_module_dirs),
     }
     print(
         f"  -> Stage 1D done in {time.perf_counter() - t_s1d:.1f}s | "
         f"mc_primary_lic={report['stage1']['mooncakes_primary_license_counts']} | "
-        f"comm_lic={report['stage1']['community_license_counts']} | docs={len(verified_docs_list)}",
+        f"comm_lic={report['stage1']['community_license_counts']} | "
+        f"docs={len(verified_docs_list)} | docs_apache2_mods={len(docs_apache2_module_dirs)}",
         flush=True,
     )
 
@@ -1622,7 +1949,12 @@ def run_full_harvest(args: argparse.Namespace) -> dict[str, Any]:
                         "stage_lock": rec.stage_lock,
                     }
                 )
-                cand_dir_map[cid] = {"kind": "module", "dir": str(mdir), "repo": rec.repo}
+                cand_dir_map[cid] = {
+                    "kind": "module",
+                    "dir": str(mdir),
+                    "repo_root": str(rdir),
+                    "repo": rec.repo,
+                }
 
         for rec in official_records:
             if rec.is_docs or rec.repo not in official_audits:
@@ -1689,6 +2021,32 @@ def run_full_harvest(args: argparse.Namespace) -> dict[str, Any]:
                 }
             )
             cand_dir_map[cid_docs] = {"kind": "docs", "docs": verified_docs_list}
+
+        if docs_apache2_module_dirs and docs_rec is not None:
+            for ex_dir in docs_apache2_module_dirs:
+                rel_ex = ex_dir.resolve().relative_to(docs_apache2_root.resolve()).as_posix()
+                cid_ex = f"official:moonbitlang/moonbit-docs#apache2/{rel_ex}"
+                stage2_specs.append(
+                    {
+                        "kind": "module",
+                        "dir": str(ex_dir),
+                        "candidate_id": cid_ex,
+                        "module_or_repo": "moonbitlang/moonbit-docs",
+                        "source_type": "official_repo",
+                        "version_or_sha": docs_rec.head_sha,
+                        "repo_url": docs_rec.url,
+                        "author": "moonbitlang",
+                        "license_status": "permissive",
+                        "spdx_license": "Apache-2.0",
+                        "stage_lock": "cpt_or_sft",
+                    }
+                )
+                cand_dir_map[cid_ex] = {
+                    "kind": "module",
+                    "dir": str(ex_dir),
+                    "repo": "moonbitlang/moonbit-docs",
+                    "skip_repo_prose": True,
+                }
 
         pinned_manifest = getattr(args, "pinned_clusters_manifest", None)
         router_cfg = load_split_router_config(
@@ -2053,6 +2411,34 @@ def run_full_harvest(args: argparse.Namespace) -> dict[str, Any]:
                         pending_map[ex.submit(_process_cpt_module, item)] = item
                         work_pos += 1
 
+    repo_prose_summary: dict[str, Any] = {"skipped": True, "candidates_scanned": 0, "accepted_records": 0}
+    if not bool(getattr(args, "skip_repo_prose_cpt", False)):
+        if docs_pool is None:
+            docs_pool = SnippetSandboxPool(
+                pool_dir=out_root / "docs_pool",
+                bridge=main_bridge,
+                pool_size=min(4, workers),
+                test_timeout_sec=15.0,
+            )
+        repo_prose_records, repo_prose_summary = _collect_repo_prose_cpt_records(
+            routed_rows=routed_rows,
+            cand_dir_map=cand_dir_map,
+            dirty_paths_by_cid=dirty_paths_by_cid,
+            excluded_urls=all_excluded_urls,
+            sources_config=args.sources_config,
+            cpt_builder=main_cpt_builder,
+            bridge=main_bridge,
+            sandbox_pool=docs_pool,
+            ckpt_path=checkpoints_dir / "stage3_repo_prose.jsonl",
+            resume=resume,
+        )
+        permissive_cpt_records.extend(repo_prose_records)
+        print(
+            f"  -> Stage 3 repo prose CPT: scanned={repo_prose_summary['candidates_scanned']}, "
+            f"accepted={repo_prose_summary['accepted_records']}",
+            flush=True,
+        )
+
     qa_cfg = QualityAuditConfig()
     permissive_cpt_records, cpt_perm_qa_drops = _filter_cpt_records_for_qa(
         permissive_cpt_records,
@@ -2075,6 +2461,7 @@ def run_full_harvest(args: argparse.Namespace) -> dict[str, Any]:
         "module_tier_counts": dict(cpt_tier_counts),
         "module_rejection_reasons": dict(cpt_reject_reasons.most_common(30)),
         "markdown_documents": dict(md_doc_outcomes),
+        "repo_prose_docs": repo_prose_summary,
         "pre_finalize_qa_drops_permissive": cpt_perm_qa_drops,
         "pre_finalize_qa_drops_docs": cpt_docs_qa_drops,
         "pre_cap_permissive_packs": len(cpt_fin.permissive_dedup.kept),
@@ -2115,6 +2502,8 @@ def run_full_harvest(args: argparse.Namespace) -> dict[str, Any]:
     sft_synth_undoc = bool(getattr(args, "sft_synthesize_undocumented_spec", False))
     sft_enable_c2t = bool(getattr(args, "sft_enable_code_to_test", False))
     sft_enable_bugfix = bool(getattr(args, "sft_enable_semantic_bugfix", False))
+    sft_enable_mbti = bool(getattr(args, "sft_enable_mbti_to_impl", False))
+    sft_enable_cfg_mig = bool(getattr(args, "sft_enable_config_migration", False))
     sft_max_bugs_per_file = int(getattr(args, "sft_max_bugs_per_file", 2))
     sft_retry_empty = bool(getattr(args, "sft_retry_empty", False))
     raw_sft_mc_cache = getattr(args, "sft_mooncakes_cache_dir", None) or cpt_mooncakes_cache_dir
@@ -2275,6 +2664,35 @@ def run_full_harvest(args: argparse.Namespace) -> dict[str, Any]:
                         stats=mod_stats,
                     )
                 )
+            if sft_enable_mbti:
+                extra_recs.extend(
+                    build_mbti_to_impl_pairs(
+                        row,
+                        sft_bundle.impl_and_interface_files,
+                        pool=sft_pool,
+                        bridge=t_bridge,
+                        decontam_index=decontam_idx,
+                        max_sft_tokens=DEFAULT_MAX_SFT_TOKENS,
+                        max_mbti_tokens=DEFAULT_MAX_MBTI_TOKENS,
+                        rl_exclusive_clusters=rl_exclusive_clusters,
+                        stats=mod_stats,
+                    )
+                )
+            if sft_enable_cfg_mig:
+                legacy_cfgs = _collect_legacy_config_files_for_sft(mdir, dirty_set)
+                if legacy_cfgs:
+                    extra_recs.extend(
+                        build_config_migration_pairs(
+                            row,
+                            legacy_cfgs,
+                            pool=sft_pool,
+                            bridge=t_bridge,
+                            decontam_index=decontam_idx,
+                            max_sft_tokens=DEFAULT_MAX_SFT_TOKENS,
+                            rl_exclusive_clusters=rl_exclusive_clusters,
+                            stats=mod_stats,
+                        )
+                    )
             payload = {
                 "candidate_id": cid,
                 "records": [serialize_sft_record(sr) for sr in (*doc_recs, *rep_recs, *extra_recs)],
@@ -2373,11 +2791,25 @@ def run_full_harvest(args: argparse.Namespace) -> dict[str, Any]:
     s5_done = _load_checkpoint_jsonl(s5_ckpt_path)
     s5_lock = threading.Lock()
 
+    raw_rl_mc_cache = getattr(args, "rl_mooncakes_cache_dir", None) or cpt_mooncakes_cache_dir
+    rl_mooncakes_cache_dir = Path(raw_rl_mc_cache).resolve() if raw_rl_mc_cache else None
+    raw_rl_allowed = getattr(args, "rl_allowed_external_deps", None)
+    rl_allowed_external_deps = (
+        parse_allowed_external_deps_arg(raw_rl_allowed)
+        if raw_rl_allowed is not None
+        else cpt_allowed_external_deps
+    )
+    rl_enable_bugfix = bool(getattr(args, "rl_enable_bugfix", False))
+    rl_max_bugfix_per_cand = int(getattr(args, "rl_max_bugfix_tasks_per_candidate", 3))
+    rl_enable_two_bug = not bool(getattr(args, "rl_disable_two_bug_composition", False))
+
     rl_pool = SnippetSandboxPool(
         pool_dir=out_root / "rl_pool",
         bridge=main_bridge,
         pool_size=workers,
         test_timeout_sec=15.0,
+        mooncakes_cache_dir=rl_mooncakes_cache_dir,
+        allowed_external_deps=rl_allowed_external_deps,
     )
     admitted_rl_tasks: list[RlvrTaskRecord] = []
     seen_rl_sha: set[str] = set()
@@ -2388,6 +2820,11 @@ def run_full_harvest(args: argparse.Namespace) -> dict[str, Any]:
 
     def _add_rl_task_dedup(task: RlvrTaskRecord) -> None:
         nonlocal rl_dropped_dups
+        # Hard Redline: Bug-Fix RLVR tasks are strictly forbidden in frozen `rl_val`.
+        if task.data_source == RLVR_BUGFIX_DATA_SOURCE and task.rl_subsplit != "rl_train":
+            raise ValueError(
+                f"Invariant violation: Bug-Fix RLVR task {task.id!r} attempted to enter {task.rl_subsplit!r}"
+            )
         if task.sha256 in seen_rl_sha or task.id in seen_rl_id:
             rl_dropped_dups += 1
             return
@@ -2416,6 +2853,8 @@ def run_full_harvest(args: argparse.Namespace) -> dict[str, Any]:
         cid = str(r_row["candidate_id"])
         dirty_set = dirty_paths_by_cid.get(cid, set())
         t_bridge = _get_thread_bridge()
+        # Strict boundary: Bug-Fix RLVR is enabled ONLY for `rl_train` candidates (never `rl_val`).
+        allow_bugfix_here = rl_enable_bugfix and str(r_row.get("rl_subsplit") or "") == "rl_train"
         try:
             clean_cfiles = [
                 cf for cf in _collect_candidate_files(Path(info["dir"])) if cf.rel_path not in dirty_set
@@ -2428,6 +2867,10 @@ def run_full_harvest(args: argparse.Namespace) -> dict[str, Any]:
                 max_tasks_per_candidate=int(args.rl_max_tasks_per_candidate),
                 enable_multi_fn_fallback=not bool(getattr(args, "rl_disable_multi_fn_fallback", False)),
                 round_robin_by_file=not bool(getattr(args, "rl_no_round_robin", False)),
+                allowed_external_deps=rl_allowed_external_deps,
+                enable_bugfix_tasks=allow_bugfix_here,
+                max_bugfix_tasks_per_candidate=rl_max_bugfix_per_cand if allow_bugfix_here else 0,
+                enable_two_bug_composition=rl_enable_two_bug,
             )
             rej_counts = dict(Counter(rej.reason for rej in b_res.rejected))
             payload = {
@@ -2476,7 +2919,12 @@ def run_full_harvest(args: argparse.Namespace) -> dict[str, Any]:
 
     seam_checks: list[dict[str, Any]] = []
     with RlvrRewardVerifier(
-        config=RewardVerifierConfig(pool_size=min(4, workers), test_timeout_sec=15.0)
+        config=RewardVerifierConfig(
+            pool_size=min(4, workers),
+            test_timeout_sec=15.0,
+            mooncakes_cache_dir=rl_mooncakes_cache_dir,
+            allowed_external_deps=rl_allowed_external_deps,
+        )
     ) as verifier:
         for task in admitted_rl_tasks[:5]:
             gt = task.reward_model["ground_truth"]
@@ -2496,12 +2944,16 @@ def run_full_harvest(args: argparse.Namespace) -> dict[str, Any]:
             )
 
     rl_subsplits = Counter(t.rl_subsplit for t in admitted_rl_tasks)
+    rl_data_sources = Counter(t.data_source for t in admitted_rl_tasks)
     report["stage5_rlvr"] = {
         "elapsed_sec": round(time.perf_counter() - t_s5, 2),
         "rl_exclusive_modules_entered": len(rl_rows),
         "dropped_duplicate_sha256": rl_dropped_dups,
         "admitted_rlvr_tasks_total": len(admitted_rl_tasks),
         "admitted_by_subsplit": dict(rl_subsplits),
+        "admitted_by_data_source": dict(rl_data_sources),
+        "rl_enable_bugfix": rl_enable_bugfix,
+        "rl_mooncakes_cache_dir": str(rl_mooncakes_cache_dir) if rl_mooncakes_cache_dir else None,
         "rejection_reason_counts": dict(rl_reject_reasons.most_common(20)),
         "reward_server_seam_checks": seam_checks,
     }
@@ -2551,7 +3003,7 @@ def run_full_harvest(args: argparse.Namespace) -> dict[str, Any]:
 
     if staging_dir.exists():
         force_rmtree(staging_dir)
-    stage_huggingface_dataset(
+    staged_res = stage_huggingface_dataset(
         staging_dir,
         cpt_permissive=cpt_fin.cpt_permissive,
         cpt_docs_cc_by_sa=cpt_fin.cpt_docs_cc_by_sa,
@@ -2561,8 +3013,11 @@ def run_full_harvest(args: argparse.Namespace) -> dict[str, Any]:
         decontam_index=decontam_idx,
         external_reports_dir=reports_dir,
         config=HfStagingConfig(verify_after_write=True),
+        mooncakes_cache_dir=rl_mooncakes_cache_dir,
+        allowed_external_deps=rl_allowed_external_deps,
+        bridge=main_bridge,
     )
-    ver = verify_local_hf_staging(staging_dir)
+    ver = staged_res.verification or verify_local_hf_staging(staging_dir)
 
     pub_info: dict[str, Any] | None = None
     if args.hf_repo_id:
@@ -2580,6 +3035,16 @@ def run_full_harvest(args: argparse.Namespace) -> dict[str, Any]:
         "violations": list(prod_qa.violations),
         "polars_row_counts": ver.polars_row_counts,
         "hf_datasets_row_counts": ver.hf_row_counts,
+        "offline_mooncakes_bundle_path": (
+            str(staged_res.offline_mooncakes_bundle_path)
+            if staged_res.offline_mooncakes_bundle_path is not None
+            else None
+        ),
+        "offline_mooncakes_manifest_path": (
+            str(staged_res.offline_mooncakes_manifest_path)
+            if staged_res.offline_mooncakes_manifest_path is not None
+            else None
+        ),
         "publish_result": pub_info,
     }
     report["total_elapsed_sec"] = round(time.perf_counter() - t0, 2)

@@ -1,6 +1,6 @@
 """Stage 4 SFT dataset builder (`sft_permissive`) for MoonBit 1.0.
 
-Implements five compiler- and test-verified Supervised Fine-Tuning pipelines gated by
+Implements seven compiler- and test-verified Supervised Fine-Tuning pipelines gated by
 strict repository-cluster isolation (`cpt_cluster` only, disjoint from `rl_exclusive_clusters`)
 and permissive license checks:
   1. `docstring_to_code` — Parameter-preserving `.mbt` source signatures + docstrings
@@ -21,6 +21,12 @@ and permissive license checks:
   5. `semantic_bugfix` — Two-sided oracle semantic bug-fix pairs strictly from `cpt_cluster`
      via `MbtCoreBridge.mutate_logic_bug` (buggy code compiles & fails tests; reference
      compiles zero-warning & passes tests, `test_verified=True`).
+  6. `mbti_to_impl` — `.mbti` package interface-driven implementation pairs (canonical
+     parameter-erased `.mbti` inside ```` ```mbti ```` fence -> parameter-named,
+     zero-warning MoonBit 1.0 `.mbt` implementation).
+  7. `config_migration` — Legacy `moon.mod.json` / `moon.pkg.json` (including JSONC) ->
+     zero-warning MoonBit 1.0 `moon.mod` / `moon.pkg` DSL migration pairs verified via
+     `config_guard` + `moonbitlang/moon_config` + `moon check --deny-warn`.
 """
 
 from __future__ import annotations
@@ -41,7 +47,6 @@ from typing import Any, Iterable, Literal, Mapping, Protocol, Sequence, runtime_
 import httpx
 import pyarrow as pa
 import pyarrow.parquet as pq
-import yaml
 
 from mbcorpus._resources import get_config_path
 from mbcorpus.builders.cpt_builder import estimate_code_tokens
@@ -52,15 +57,19 @@ from mbcorpus.io_utils import (
     write_text_lf_nobom,
 )
 from mbcorpus.mbt_bridge import (
-    DEFAULT_MOONC_VERSION,
     MbtCoreBridge,
     detect_live_moonc_version,
-    find_moon_binaries,
 )
 from mbcorpus.quality.decontaminate import CandidateFileInput, HoldoutDecontamIndex
 from mbcorpus.quality.heuristics import _extract_snapshot_literals_in_test_body
 from mbcorpus.quality.split_router import RoutedCandidateRecord
-from mbcorpus.toolchain.config_migrator import has_dangerous_config_hooks
+from mbcorpus.toolchain.config_migrator import (
+    has_dangerous_config_hooks,
+    load_json_lenient,
+    migrate_moon_mod_json_text,
+    migrate_moon_pkg_json_text,
+    parse_supported_targets_expr,
+)
 from mbcorpus.toolchain.module_runner import ModuleWorkspaceRunner
 from mbcorpus.toolchain.snippet_pool import (
     CompilerDiagnostic,
@@ -81,6 +90,8 @@ VALID_SFT_TASK_TYPES: tuple[str, ...] = (
     "verified_translation",
     "code_to_test",
     "semantic_bugfix",
+    "mbti_to_impl",
+    "config_migration",
 )
 TEST_VERIFIED_REQUIRED_SFT_TASK_TYPES: tuple[str, ...] = (
     "verified_translation",
@@ -93,6 +104,8 @@ SftTaskType = Literal[
     "verified_translation",
     "code_to_test",
     "semantic_bugfix",
+    "mbti_to_impl",
+    "config_migration",
 ]
 
 DEFAULT_SOURCES_CONFIG: Path = get_config_path("sources.yaml")
@@ -131,6 +144,19 @@ SYSTEM_PROMPT_SEMANTIC_BUGFIX: str = (
     "You are an expert MoonBit 1.0 debugging engineer. Identify and fix the semantic logic "
     "bug in code that compiles cleanly but fails unit tests, returning zero-warning MoonBit 1.0 "
     "code that preserves the intended contract and passes all tests."
+)
+
+SYSTEM_PROMPT_MBTI_TO_IMPL: str = (
+    "You are an expert MoonBit 1.0 software engineer. Given a MoonBit `.mbti` package interface "
+    "declaration, write the clean, idiomatic MoonBit 1.0 `.mbt` implementation with explicit "
+    "descriptive parameter names so that it satisfies the interface and compiles with zero warnings "
+    "under `moon check --deny-warn`."
+)
+
+SYSTEM_PROMPT_CONFIG_MIGRATION: str = (
+    "You are an expert MoonBit 1.0 build configuration engineer. Migrate legacy JSON/JSONC "
+    "`moon.mod.json` or `moon.pkg.json` configuration files to modern, zero-warning MoonBit 1.0 "
+    "`moon.mod` or `moon.pkg` DSL syntax without dropping any configuration fields."
 )
 
 SFT_PERMISSIVE_ARROW_SCHEMA: pa.Schema = pa.schema(
@@ -1064,9 +1090,9 @@ def is_mechanical_getter_sft_record(
     *,
     max_lines: int = DEFAULT_MECHANICAL_GETTER_MAX_LINES,
 ) -> bool:
-    """Return `True` if an SFT `docstring_to_code` record implements a `<= max_lines` mechanical getter."""
+    """Return `True` if an SFT `docstring_to_code` or `mbti_to_impl` record implements a `<= max_lines` mechanical getter."""
     row = record.to_dict() if isinstance(record, SftRecord) else record
-    if str(row.get("task_type") or "") != "docstring_to_code":
+    if str(row.get("task_type") or "") not in ("docstring_to_code", "mbti_to_impl"):
         return False
     raw_msgs = row.get("messages") or []
     assistant_msgs = [
@@ -3945,6 +3971,733 @@ def build_semantic_bugfix_pairs(
     return records
 
 
+_MBTI_FENCE_RE = re.compile(
+    r"^[ \t]*(?P<fence>`{3,}|~{3,})[ \t]*mbti[ \t]*\n(?P<body>.*?)\n[ \t]*(?P=fence)[ \t]*$",
+    re.MULTILINE | re.DOTALL,
+)
+_MIGRATED_CONFIG_HEADER_RE = re.compile(
+    r"###\s+Migrated\s+`?(moon\.(?:mod|pkg))`?",
+    re.IGNORECASE,
+)
+_LEGACY_CONFIG_HEADER_RE = re.compile(
+    r"(moon\.(?:mod|pkg))\.json",
+    re.IGNORECASE,
+)
+_SUPPORTED_TARGETS_ASSIGN_RE = re.compile(
+    r'(?m)^\s*supported_targets\s*=\s*"([^"]+)"'
+)
+_SOURCE_DIR_ASSIGN_RE = re.compile(r'(?m)^\s*source\s*=\s*"([^"]+)"')
+_IMPORT_BLOCK_DSL_RE = re.compile(
+    r'(?ms)^[ \t]*import\s*\{(?P<body>.*?)\}(?P<suffix>[ \t]*for[ \t]*"(?:test|wbtest)")?[ \t]*\n?'
+)
+_DEPRECATED_CONFIG_SYNTAX_RE = re.compile(
+    r'(?:\boptions\s*\(\s*"is-main"|^\s*import\s+"(?:test|wbtest)"\s*\{|^\s*supported_targets\s*=\s*\[)',
+    re.MULTILINE,
+)
+
+_MIGRATABLE_MOON_MOD_JSON_KEYS: frozenset[str] = frozenset(
+    {
+        "name",
+        "version",
+        "readme",
+        "repository",
+        "license",
+        "description",
+        "source",
+        "preferred-target",
+        "preferred_target",
+        "supported-targets",
+        "supported_targets",
+        "keywords",
+        "deps",
+    }
+)
+_MIGRATABLE_MOON_PKG_JSON_KEYS: frozenset[str] = frozenset(
+    {
+        "import",
+        "test-import",
+        "wbtest-import",
+        "is-main",
+        "is_main",
+        "supported-targets",
+        "supported_targets",
+    }
+)
+
+
+def extract_mbti_code_blocks(markdown_text: str) -> list[str]:
+    """Extract all fenced ```mbti interface blocks from `markdown_text`."""
+    norm = _normalize_lf(markdown_text)
+    return [m.group("body").rstrip() + "\n" for m in _MBTI_FENCE_RE.finditer(norm) if m.group("body").strip()]
+
+
+def _normalize_symbol_callee(sym_name: str) -> tuple[str, str]:
+    cleaned = re.sub(r"^\s*\[[^\]]*\]\s*", "", sym_name.strip())
+    if "::" in cleaned:
+        raw_recv, raw_short = cleaned.split("::", 1)
+        recv = re.sub(r"\[[^\]]*\]", "", raw_recv).strip()
+        short = re.sub(r"\[[^\]]*\]", "", raw_short).strip()
+        return recv, short
+    return "", re.sub(r"\[[^\]]*\]", "", cleaned).strip()
+
+
+def _slice_mbti_for_mbt_file(
+    mbti_text: str,
+    *,
+    pub_fn_keys: set[str],
+    pub_type_names: set[str],
+    has_trait_impl: bool,
+    max_tokens: int = DEFAULT_MAX_MBTI_TOKENS,
+) -> tuple[str, int]:
+    """Slice a package `.mbti` file to the exact declarations implemented by a single `.mbt` file
+    plus 1-hop transitive type dependencies, bounded by `max_tokens`.
+
+    Returns `(rendered_mbti, matched_fn_block_count)`.
+    """
+    headers, blocks = _parse_mbti_top_level_blocks(mbti_text)
+    if not blocks or max_tokens <= 0:
+        return "", 0
+
+    selected_indices: set[int] = set()
+    matched_fn_blocks = 0
+    transitive_types: set[str] = set()
+
+    for idx, (blk_txt, declared, ref_types, is_type_decl) in enumerate(blocks):
+        first_line = blk_txt.splitlines()[0] if blk_txt else ""
+        if is_type_decl:
+            if declared & pub_type_names:
+                selected_indices.add(idx)
+                transitive_types.update(ref_types)
+            continue
+
+        m_fn = _SIG_CALLEE_RE.match(first_line)
+        if m_fn:
+            recv = (m_fn.group(1) or "").strip()
+            short = (m_fn.group(2) or "").strip()
+            fn_key = f"{recv}::{short}" if recv else short
+            if fn_key in pub_fn_keys:
+                selected_indices.add(idx)
+                matched_fn_blocks += 1
+                transitive_types.update(ref_types)
+            continue
+
+        m_impl = _MBTI_IMPL_DECL_RE.match(first_line)
+        if m_impl and has_trait_impl:
+            target_ty = (m_impl.group(2) or m_impl.group(1) or "").strip()
+            if target_ty and target_ty in pub_type_names:
+                selected_indices.add(idx)
+                transitive_types.update(ref_types)
+
+    if matched_fn_blocks == 0:
+        return "", 0
+
+    # Add 1-hop referenced type declarations from the same `.mbti` so the interface is self-contained
+    for idx, (_blk_txt, declared, _ref_types, is_type_decl) in enumerate(blocks):
+        if idx in selected_indices:
+            continue
+        if is_type_decl and (declared & transitive_types):
+            selected_indices.add(idx)
+
+    header_prefix = "\n".join(headers).strip()
+    selected_ordered = sorted(selected_indices)
+    body = "\n\n".join(blocks[i][0] for i in selected_ordered)
+    rendered = f"{header_prefix}\n\n{body}\n" if header_prefix else f"{body}\n"
+    if estimate_code_tokens(rendered) > max_tokens:
+        return "", 0
+    return rendered, matched_fn_blocks
+
+
+def _assistant_mbt_preserves_param_names(
+    code: str,
+    *,
+    bridge: MbtCoreBridge | None,
+) -> bool:
+    ana = _batch_analyze_sources([("impl.mbt", code)], bridge=bridge)[0]
+    if ana.get("has_parse_error"):
+        return False
+    fn_syms = [
+        s
+        for s in (ana.get("symbols") or ())
+        if isinstance(s, Mapping) and str(s.get("kind") or "") in ("fn", "method")
+    ]
+    if not fn_syms:
+        return False
+    for sym in fn_syms:
+        sig = _normalize_lf(str(sym.get("signature") or "")).strip()
+        if not sig or not signature_preserves_parameter_names(sig):
+            return False
+    return True
+
+
+def build_mbti_to_impl_pairs(
+    routed_candidate: RoutedCandidateRecord | Mapping[str, Any],
+    files: Sequence[CandidateFileInput] | Mapping[str, str] | Path,
+    *,
+    pool: SnippetSandboxPool,
+    bridge: MbtCoreBridge | None = None,
+    decontam_index: HoldoutDecontamIndex | None = None,
+    moonc_version: str | None = None,
+    max_sft_tokens: int = DEFAULT_MAX_SFT_TOKENS,
+    max_mbti_tokens: int = DEFAULT_MAX_MBTI_TOKENS,
+    min_code_lines: int = 5,
+    rl_exclusive_clusters: Iterable[str] | None = None,
+    stats: dict[str, int] | None = None,
+) -> list[SftRecord]:
+    """Pipeline F (`mbti_to_impl`): Build `.mbti` interface-driven implementation SFT pairs.
+
+    Pairs each clean, non-test `.mbt` implementation file with its exact matching slice of the
+    sibling `.mbti` package interface (rendered strictly inside a ```` ```mbti ```` fence),
+    enforcing zero-warning `moon check --deny-warn`, explicit parameter names in the `.mbt`
+    assistant implementation, Gate 4 antipattern hygiene, and strict `cpt_cluster` isolation.
+    """
+    provenance = validate_sft_routing_gate(
+        routed_candidate,
+        rl_exclusive_clusters=rl_exclusive_clusters,
+    )
+    active_bridge = bridge if bridge is not None else getattr(pool, "bridge", None)
+    active_moonc = moonc_version or detect_moonc_version()
+    cand_files = _coerce_candidate_files(files, bridge=active_bridge)
+
+    if decontam_index is not None:
+        if decontam_index.check_metadata_blocklist(module_name=provenance["source_repo"]):
+            return []
+
+    dir_to_mbti: dict[str, str] = {}
+    mbt_inputs: list[tuple[str, str]] = []
+    for cf in cand_files:
+        rel = cf.rel_path.replace("\\", "/")
+        low = rel.lower()
+        if low.endswith(".mbti"):
+            pkg_dir = rel.rsplit("/", 1)[0] if "/" in rel else ""
+            if pkg_dir not in dir_to_mbti or low.endswith("pkg.generated.mbti"):
+                dir_to_mbti[pkg_dir] = _normalize_lf(cf.content)
+        elif low.endswith(".mbt") and not _is_test_or_deprecated_path(rel):
+            if decontam_index is not None and decontam_index.audit_code_text(cf.content, rel_path=rel):
+                continue
+            mbt_inputs.append((rel, _normalize_lf(cf.content)))
+
+    if not dir_to_mbti or not mbt_inputs:
+        return []
+
+    analyses = _batch_analyze_sources(mbt_inputs, bridge=active_bridge)
+    pkg_file_entries: list[tuple[str, bytes, list[dict[str, Any]]]] = [
+        (rel_p, src_t.encode("utf-8"), list(ana.get("symbols") or []))
+        for (rel_p, src_t), ana in zip(mbt_inputs, analyses)
+        if not ana.get("has_parse_error")
+    ]
+
+    records: list[SftRecord] = []
+    seen_hashes: set[str] = set()
+
+    for (rel_path, src_text), ana in zip(mbt_inputs, analyses):
+        if ana.get("has_parse_error"):
+            continue
+        pkg_dir = rel_path.rsplit("/", 1)[0] if "/" in rel_path else ""
+        pkg_mbti = dir_to_mbti.get(pkg_dir, "")
+        if not pkg_mbti.strip():
+            continue
+
+        if has_cfg_attribute(src_text):
+            continue
+        if _TOP_TEST_DECL_RE.search(_strip_comments_and_strings_keep_layout(src_text)):
+            continue
+
+        symbols = list(ana.get("symbols") or [])
+        pub_fn_keys: set[str] = set()
+        pub_type_names: set[str] = set()
+        has_trait_impl = False
+        has_deprecated_or_erased_fn = False
+
+        for sym in symbols:
+            kind = str(sym.get("kind") or "")
+            if sym.get("is_deprecated", False):
+                has_deprecated_or_erased_fn = True
+                break
+            if kind in ("fn", "method"):
+                sig = _normalize_lf(str(sym.get("signature") or "")).strip()
+                if not sig or not signature_preserves_parameter_names(sig):
+                    has_deprecated_or_erased_fn = True
+                    break
+                if bool(sym.get("is_pub", False)):
+                    recv, short = _normalize_symbol_callee(str(sym.get("name") or ""))
+                    if short and short not in ("init", "main"):
+                        pub_fn_keys.add(f"{recv}::{short}" if recv else short)
+            elif kind in _CONTEXT_TYPE_KINDS and bool(sym.get("is_pub", False)):
+                tname = str(sym.get("name") or "").strip()
+                if tname:
+                    pub_type_names.add(tname)
+            elif kind in ("trait_impl", "extend"):
+                has_trait_impl = True
+
+        if has_deprecated_or_erased_fn or not pub_fn_keys:
+            continue
+
+        formatted_impl = _format_with_pool_safe(pool, src_text)
+        code_lines = [
+            ln for ln in formatted_impl.splitlines() if ln.strip() and not ln.lstrip().startswith("//")
+        ]
+        if len(code_lines) < min_code_lines:
+            continue
+
+        impl_scan = scan_sft_antipatterns(
+            formatted_impl,
+            filename=rel_path,
+            bridge=active_bridge,
+            allow_tests=False,
+            allow_abort=False,
+            check_internal_exposure=True,
+        )
+        if not impl_scan.passed:
+            continue
+
+        matched_mbti, matched_fn_count = _slice_mbti_for_mbt_file(
+            pkg_mbti,
+            pub_fn_keys=pub_fn_keys,
+            pub_type_names=pub_type_names,
+            has_trait_impl=has_trait_impl,
+            max_tokens=max_mbti_tokens,
+        )
+        if matched_fn_count < 1 or not matched_mbti.strip():
+            continue
+
+        if (
+            has_double_option_antipattern(matched_mbti)
+            or has_legacy_bang_call(matched_mbti)
+            or has_cfg_attribute(matched_mbti)
+            or _INTERNAL_PACKAGE_TYPE_RE.search(_strip_comments_and_strings_keep_layout(matched_mbti))
+        ):
+            continue
+
+        src_bytes = src_text.encode("utf-8")
+        context_code = _collect_package_context_declarations(
+            pkg_file_entries,
+            rel_path,
+            src_bytes,
+            symbols,
+            None,
+            formatted_impl,
+        )
+        if context_code:
+            ctx_scan = scan_sft_antipatterns(
+                context_code,
+                filename="context.mbt",
+                bridge=active_bridge,
+                allow_tests=False,
+                allow_abort=False,
+                check_internal_exposure=True,
+            )
+            if not ctx_scan.passed:
+                context_code = ""
+
+        compile_ok, _, _, _ = _run_pool_moon_check(
+            pool,
+            formatted_impl,
+            context_code=context_code,
+            deny_warn=True,
+        )
+        if not compile_ok and context_code:
+            upgraded_ctx = _upgrade_context_types_to_pub_all(context_code)
+            if upgraded_ctx != context_code:
+                compile_ok, _, _, _ = _run_pool_moon_check(
+                    pool,
+                    formatted_impl,
+                    context_code=upgraded_ctx,
+                    deny_warn=True,
+                )
+                if compile_ok:
+                    context_code = upgraded_ctx
+        if not compile_ok:
+            continue
+
+        prompt_sections: list[str] = [
+            "### Task\nImplement the MoonBit 1.0 source file satisfying the `.mbti` package interface below. "
+            "Use clear, descriptive parameter names in all function/method definitions and ensure the "
+            "implementation compiles with zero warnings under `moon check --deny-warn`."
+        ]
+        if context_code.strip():
+            prompt_sections.append(
+                f"### Context Declarations\n```moonbit\n{context_code.strip()}\n```"
+            )
+        prompt_sections.append(
+            f"### Package Interface (.mbti)\n```mbti\n{matched_mbti.strip()}\n```"
+        )
+        user_content = "\n\n".join(prompt_sections)
+        assistant_content = f"```moonbit\n{formatted_impl.strip()}\n```"
+
+        messages = [
+            {"role": "system", "content": SYSTEM_PROMPT_MBTI_TO_IMPL},
+            {"role": "user", "content": user_content},
+            {"role": "assistant", "content": assistant_content},
+        ]
+        if estimate_sft_messages_tokens(messages) > max_sft_tokens:
+            if stats is not None:
+                stats["dropped_over_max_tokens_count"] = (
+                    stats.get("dropped_over_max_tokens_count", 0) + 1
+                )
+            continue
+
+        if decontam_index is not None:
+            if any(
+                decontam_index.audit_code_text(m["content"], rel_path=f"mbti_{i}.mbt")
+                for i, m in enumerate(messages)
+                if m["role"] in ("user", "assistant")
+            ):
+                continue
+
+        rec = _make_sft_record(
+            task_type="mbti_to_impl",
+            provenance=provenance,
+            moonc_version=active_moonc,
+            messages=messages,
+            compile_verified=True,
+            test_verified=False,
+            id_salt=f"mbti:{rel_path}",
+        )
+        if rec.sha256 not in seen_hashes:
+            seen_hashes.add(rec.sha256)
+            records.append(rec)
+
+    return records
+
+
+def _strip_non_core_imports_for_isolated_check(target_filename: str, cfg_text: str) -> str:
+    """For isolated offline `moon check --frozen` validation of a migrated `moon.mod` or
+    `moon.pkg` (whose full syntax was already validated by `moonbitlang/moon_config`),
+    strip external non-core `import { ... }` entries that are not mounted in the temp workspace.
+    """
+    norm = _normalize_lf(cfg_text)
+    if target_filename == "moon.mod":
+        return _IMPORT_BLOCK_DSL_RE.sub("", norm)
+
+    def _filter_pkg_block(match: re.Match[str]) -> str:
+        body = match.group("body")
+        suffix = match.group("suffix") or ""
+        kept_lines = [
+            ln
+            for ln in body.splitlines()
+            if '"moonbitlang/core/' in ln
+        ]
+        if not kept_lines:
+            return ""
+        return "import {\n" + "\n".join(kept_lines) + "\n}" + suffix + "\n"
+
+    return _IMPORT_BLOCK_DSL_RE.sub(_filter_pkg_block, norm)
+
+
+def _select_config_check_target(cfg_text: str) -> str:
+    m_supp = _SUPPORTED_TARGETS_ASSIGN_RE.search(cfg_text)
+    if m_supp:
+        enabled, is_explicit = parse_supported_targets_expr(m_supp.group(1))
+        if is_explicit and enabled:
+            if "wasm" in enabled:
+                return "wasm"
+            for pref in ("wasm-gc", "js", "native"):
+                if pref in enabled:
+                    return pref
+            return enabled[0]
+    return "wasm"
+
+
+def _verify_migrated_config_with_toolchain(
+    target_filename: str,
+    migrated_text: str,
+    *,
+    pool: SnippetSandboxPool | Any,
+    bridge: MbtCoreBridge | None = None,
+) -> tuple[bool, str]:
+    """Verify a migrated MoonBit 1.0 `moon.mod` or `moon.pkg` via:
+      1. Static `config_guard` security & 1.0 DSL syntax checks (zero hooks, zero raw JSON, zero legacy directives),
+      2. Official `moonbitlang/moon_config` parser via `MbtCoreBridge.inspect_mod` / `inspect_pkg`, and
+      3. Live `moon check --frozen --no-mbti --deny-warn` in an ephemeral workspace (or `pool.check_config_snippet` hook).
+    """
+    if target_filename not in ("moon.mod", "moon.pkg"):
+        return False, f"invalid_target_config_filename:{target_filename}"
+
+    norm = _normalize_lf(migrated_text).strip()
+    if not norm:
+        return False, "empty_migrated_config"
+    if norm.startswith("{"):
+        return False, "legacy_json_output_not_migrated"
+    if _DEPRECATED_CONFIG_SYNTAX_RE.search(norm):
+        return False, "deprecated_config_directive"
+    if has_dangerous_config_hooks(target_filename, norm):
+        return False, "dangerous_config_hook"
+    if has_cfg_attribute(norm) or has_legacy_bang_call(norm) or has_double_option_antipattern(norm):
+        return False, "banned_syntax_in_config"
+
+    bridge_checked = False
+    if bridge is not None:
+        try:
+            rep = (
+                bridge.inspect_mod("moon.mod", norm + "\n")
+                if target_filename == "moon.mod"
+                else bridge.inspect_pkg("moon.pkg", norm + "\n")
+            )
+            bridge_checked = True
+            if rep.get("has_dangerous_hooks"):
+                return False, f"bridge_dangerous_hooks:{rep.get('dangerous_reasons')}"
+            if rep.get("is_legacy_json"):
+                return False, "bridge_reported_legacy_json"
+            if rep.get("parse_errors"):
+                return False, f"bridge_parse_errors:{rep.get('parse_errors')}"
+        except (FileNotFoundError, RuntimeError):
+            pass
+
+    check_cfg_mock = getattr(pool, "check_config_snippet", None)
+    if callable(check_cfg_mock):
+        res_mock = check_cfg_mock(target_filename, norm + "\n")
+        if isinstance(res_mock, tuple):
+            return bool(res_mock[0]), str(res_mock[1] if len(res_mock) > 1 else "")
+        return bool(res_mock), "" if res_mock else "mock_config_check_failed"
+
+    moon_bin = getattr(pool, "moon_bin", None)
+    if moon_bin is not None and Path(moon_bin).is_file():
+        chosen_target = _select_config_check_target(norm)
+        isolated_cfg = _strip_non_core_imports_for_isolated_check(target_filename, norm + "\n")
+        with tempfile.TemporaryDirectory(prefix="mbcorpus_cfg_sft_") as tmp_dir:
+            root = Path(tmp_dir)
+            if target_filename == "moon.mod":
+                write_text_lf_nobom(root / "moon.mod", isolated_cfg.strip() + "\n")
+                pkg_root = root
+                m_src = _SOURCE_DIR_ASSIGN_RE.search(isolated_cfg)
+                if m_src:
+                    raw_sub = m_src.group(1).strip().replace("\\", "/").lstrip("/")
+                    sub_parts = [pt for pt in raw_sub.split("/") if pt and pt != "."]
+                    if ".." in sub_parts:
+                        return False, "unsafe_source_path"
+                    if sub_parts:
+                        pkg_root = (root / Path(*sub_parts)).resolve()
+                        if root.resolve() not in pkg_root.parents:
+                            return False, "unsafe_source_path"
+                write_text_lf_nobom(pkg_root / "moon.pkg", "\n")
+                write_text_lf_nobom(pkg_root / "lib.mbt", "pub fn ok() -> Int {\n  1\n}\n")
+            else:
+                write_text_lf_nobom(
+                    root / "moon.mod",
+                    'name = "mbcorpus/cfgcheck"\nversion = "0.1.0"\n',
+                )
+                write_text_lf_nobom(root / "moon.pkg", isolated_cfg.strip() + "\n" if isolated_cfg.strip() else "\n")
+                is_exec = 'pkgtype(kind: "executable")' in isolated_cfg
+                if is_exec:
+                    write_text_lf_nobom(root / "main.mbt", "fn main {\n  ()\n}\n")
+                else:
+                    write_text_lf_nobom(root / "lib.mbt", "pub fn ok() -> Int {\n  1\n}\n")
+
+            chk = run_bounded_subprocess(
+                [
+                    str(moon_bin),
+                    "-C",
+                    str(root),
+                    "check",
+                    "--frozen",
+                    "--no-mbti",
+                    "--deny-warn",
+                    "--warn-list",
+                    "-unused_package",
+                    "--target",
+                    chosen_target,
+                ],
+                timeout_sec=float(getattr(pool, "compile_timeout_sec", 20.0)),
+                memory_limit_mb=int(getattr(pool, "memory_limit_mb", 1024)),
+                max_output_bytes=int(getattr(pool, "max_output_bytes", 1024 * 1024)),
+                scrub_sensitive_env=True,
+            )
+            if chk.returncode != 0 or chk.timed_out:
+                err_txt = (chk.stderr or chk.stdout or "moon_check_failed").strip()
+                return False, err_txt[:300]
+        return True, ""
+
+    if bridge_checked:
+        return True, ""
+    return False, "no_config_verifier_available"
+
+
+def _coerce_legacy_config_files(
+    files: Sequence[CandidateFileInput] | Mapping[str, str] | Path,
+) -> list[CandidateFileInput]:
+    if isinstance(files, Path):
+        mod_dir = files.resolve()
+        out: list[CandidateFileInput] = []
+        for fp in iter_project_files(mod_dir, filenames=("moon.mod.json", "moon.pkg.json")):
+            out.append(
+                CandidateFileInput(
+                    rel_path=fp.relative_to(mod_dir).as_posix(),
+                    content=_normalize_lf(read_text_bom_safe(fp)),
+                )
+            )
+        return out
+    if isinstance(files, Mapping):
+        return [
+            CandidateFileInput(rel_path=str(k).replace("\\", "/"), content=_normalize_lf(str(v)))
+            for k, v in sorted(files.items(), key=lambda kv: str(kv[0]))
+            if str(k).replace("\\", "/").rsplit("/", 1)[-1].lower() in ("moon.mod.json", "moon.pkg.json")
+        ]
+    out_seq: list[CandidateFileInput] = []
+    for item in files:
+        cf = (
+            item
+            if isinstance(item, CandidateFileInput)
+            else CandidateFileInput(rel_path=str(item["rel_path"]), content=_normalize_lf(str(item["content"])))
+        )
+        fname = cf.rel_path.replace("\\", "/").rsplit("/", 1)[-1].lower()
+        if fname in ("moon.mod.json", "moon.pkg.json"):
+            out_seq.append(cf)
+    return out_seq
+
+
+def _infer_config_migration_target_filename(user_text: str, assistant_text: str) -> str:
+    m_asst = _MIGRATED_CONFIG_HEADER_RE.search(assistant_text)
+    if m_asst:
+        return m_asst.group(1).lower()
+    m_usr = _LEGACY_CONFIG_HEADER_RE.search(user_text)
+    if m_usr:
+        return m_usr.group(1).lower()
+    return ""
+
+
+def build_config_migration_pairs(
+    routed_candidate: RoutedCandidateRecord | Mapping[str, Any],
+    files: Sequence[CandidateFileInput] | Mapping[str, str] | Path,
+    *,
+    pool: SnippetSandboxPool,
+    bridge: MbtCoreBridge | None = None,
+    decontam_index: HoldoutDecontamIndex | None = None,
+    moonc_version: str | None = None,
+    max_sft_tokens: int = DEFAULT_MAX_SFT_TOKENS,
+    rl_exclusive_clusters: Iterable[str] | None = None,
+    stats: dict[str, int] | None = None,
+) -> list[SftRecord]:
+    """Pipeline G (`config_migration`): Build `moon.mod.json` / `moon.pkg.json` -> MoonBit 1.0
+    `moon.mod` / `moon.pkg` configuration migration SFT pairs.
+
+    Enforces:
+      - Strict `cpt_cluster` + permissive license routing gate,
+      - Zero dangerous build hooks (`pre-build`, `rule`, `dev_build`, `scripts`, `native-stub`,
+        `cc*`, `link.native`, `foreign_library`) on both input JSON and migrated DSL,
+      - Strict semantic fidelity (skips configs containing unsupported/untranslated keys so
+        no user field is ever silently dropped),
+      - Official `moonbitlang/moon_config` parsing + live `moon check --frozen --no-mbti --deny-warn`.
+    """
+    provenance = validate_sft_routing_gate(
+        routed_candidate,
+        rl_exclusive_clusters=rl_exclusive_clusters,
+    )
+    active_bridge = bridge if bridge is not None else getattr(pool, "bridge", None)
+    active_moonc = moonc_version or detect_moonc_version()
+
+    if decontam_index is not None:
+        if decontam_index.check_metadata_blocklist(module_name=provenance["source_repo"]):
+            return []
+
+    cfg_files = _coerce_legacy_config_files(files)
+    if not cfg_files:
+        return []
+
+    records: list[SftRecord] = []
+    seen_hashes: set[str] = set()
+
+    for cf in cfg_files:
+        rel_posix = cf.rel_path.replace("\\", "/")
+        src_fname = rel_posix.rsplit("/", 1)[-1].lower()
+        raw_json = _normalize_lf(cf.content).strip()
+        if not raw_json:
+            continue
+        if has_dangerous_config_hooks(src_fname, raw_json):
+            continue
+
+        try:
+            parsed = load_json_lenient(raw_json)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(parsed, Mapping) or not parsed:
+            continue
+
+        raw_keys = {str(k) for k in parsed.keys()}
+        if src_fname == "moon.mod.json":
+            if not raw_keys.issubset(_MIGRATABLE_MOON_MOD_JSON_KEYS):
+                continue
+            mod_name = parsed.get("name")
+            if not isinstance(mod_name, str) or not mod_name.strip():
+                continue
+            if len(raw_keys - {"name"}) < 1:
+                continue
+            target_fname = "moon.mod"
+            try:
+                migrated = migrate_moon_mod_json_text(raw_json)
+            except (ValueError, json.JSONDecodeError):
+                continue
+        elif src_fname == "moon.pkg.json":
+            if not raw_keys.issubset(_MIGRATABLE_MOON_PKG_JSON_KEYS):
+                continue
+            target_fname = "moon.pkg"
+            try:
+                migrated = migrate_moon_pkg_json_text(raw_json)
+            except (ValueError, json.JSONDecodeError):
+                continue
+        else:
+            continue
+
+        migrated_clean = _normalize_lf(migrated).strip()
+        if not migrated_clean:
+            continue
+        if _INTERNAL_PACKAGE_TYPE_RE.search(_strip_comments_and_strings_keep_layout(migrated_clean)):
+            continue
+
+        ok, _err = _verify_migrated_config_with_toolchain(
+            target_fname,
+            migrated_clean + "\n",
+            pool=pool,
+            bridge=active_bridge,
+        )
+        if not ok:
+            continue
+
+        user_content = (
+            f"Migrate the legacy `{src_fname}` configuration below to valid, zero-warning "
+            f"MoonBit 1.0 `{target_fname}` syntax.\n\n"
+            f"### Legacy Config (`{src_fname}`)\n"
+            f"```json\n{raw_json}\n```"
+        )
+        assistant_content = (
+            f"### Migrated `{target_fname}`\n"
+            f"```moonbit\n{migrated_clean}\n```"
+        )
+        messages = [
+            {"role": "system", "content": SYSTEM_PROMPT_CONFIG_MIGRATION},
+            {"role": "user", "content": user_content},
+            {"role": "assistant", "content": assistant_content},
+        ]
+        if estimate_sft_messages_tokens(messages) > max_sft_tokens:
+            if stats is not None:
+                stats["dropped_over_max_tokens_count"] = (
+                    stats.get("dropped_over_max_tokens_count", 0) + 1
+                )
+            continue
+
+        if decontam_index is not None:
+            if any(
+                decontam_index.audit_code_text(m["content"], rel_path=f"cfg_{i}.mbt")
+                for i, m in enumerate(messages)
+                if m["role"] in ("user", "assistant")
+            ):
+                continue
+
+        rec = _make_sft_record(
+            task_type="config_migration",
+            provenance=provenance,
+            moonc_version=active_moonc,
+            messages=messages,
+            compile_verified=True,
+            test_verified=False,
+            id_salt=f"cfgmig:{rel_posix}",
+        )
+        if rec.sha256 not in seen_hashes:
+            seen_hashes.add(rec.sha256)
+            records.append(rec)
+
+    return records
+
+
 def verify_sft_records(
     records: Sequence[SftRecord | Mapping[str, Any]],
     pool: SnippetSandboxPool,
@@ -3958,7 +4711,8 @@ def verify_sft_records(
          assistant code blocks,
       3. Zero pre-1.0 `f!(...)` bang calls across all assistant MoonBit blocks, and
       4. 100% zero-warning compilation (`moon check --frozen --target wasm --deny-warn`) of
-         every fenced ```moonbit block in assistant messages.
+         every fenced ```moonbit block in assistant messages (or `config_guard` + `moon_config`
+         + `moon check --deny-warn` verification for `config_migration` records).
 
     Raises `AssertionError` immediately on any violation.
     """
@@ -4012,6 +4766,22 @@ def verify_sft_records(
         context_match = _CONTEXT_SECTION_RE.search(primary_user)
         context_code = context_match.group(1) if context_match else ""
 
+        if task_type == "mbti_to_impl":
+            mbti_blocks = extract_mbti_code_blocks(primary_user)
+            if not mbti_blocks:
+                raise AssertionError(
+                    f"mbti_to_impl record {rec_id} user prompt missing fenced ```mbti block"
+                )
+            for mb_blk in mbti_blocks:
+                if (
+                    has_double_option_antipattern(mb_blk)
+                    or has_legacy_bang_call(mb_blk)
+                    or has_cfg_attribute(mb_blk)
+                ):
+                    raise AssertionError(
+                        f"mbti_to_impl record {rec_id} prompt .mbti block contains banned syntax"
+                    )
+
         sig_match = _TARGET_SIG_SECTION_RE.search(primary_user)
         if sig_match:
             sig_txt = sig_match.group(1)
@@ -4027,7 +4797,7 @@ def verify_sft_records(
                 raise AssertionError(
                     f"Record {rec_id} prompt Target Signature contains forbidden #cfg attribute: {sig_txt!r}"
                 )
-            if task_type == "docstring_to_code" and not signature_preserves_parameter_names(sig_txt):
+            if task_type in ("docstring_to_code", "mbti_to_impl") and not signature_preserves_parameter_names(sig_txt):
                 raise AssertionError(
                     f"Record {rec_id} prompt Target Signature erased parameter names: {sig_txt!r}"
                 )
@@ -4064,6 +4834,27 @@ def verify_sft_records(
         if not assistant_blocks:
             raise AssertionError(f"Record {rec_id} assistant message contains 0 fenced MoonBit blocks")
 
+        if task_type == "config_migration":
+            target_cfg_name = _infer_config_migration_target_filename(
+                combined_user, "\n".join(checked_assistant_texts)
+            )
+            if target_cfg_name not in ("moon.mod", "moon.pkg"):
+                raise AssertionError(
+                    f"config_migration record {rec_id} missing target config name ('moon.mod' or 'moon.pkg')"
+                )
+            for b_idx, cfg_block in enumerate(assistant_blocks):
+                ok_cfg, err_cfg = _verify_migrated_config_with_toolchain(
+                    target_cfg_name,
+                    cfg_block,
+                    pool=pool,
+                    bridge=active_bridge,
+                )
+                if not ok_cfg:
+                    raise AssertionError(
+                        f"config_migration record {rec_id} block #{b_idx} failed verification: {err_cfg}"
+                    )
+            return task_type, len(assistant_blocks)
+
         allow_tests_in_block = task_type in ("compiler_repair", "code_to_test")
         for b_idx, code_block in enumerate(assistant_blocks):
             scan = scan_sft_antipatterns(
@@ -4084,6 +4875,12 @@ def verify_sft_records(
             if not scan.passed:
                 raise AssertionError(
                     f"Record {rec_id} block #{b_idx} failed Gate 4 scan: {list(scan.violations)}"
+                )
+            if task_type == "mbti_to_impl" and not _assistant_mbt_preserves_param_names(
+                code_block, bridge=active_bridge
+            ):
+                raise AssertionError(
+                    f"mbti_to_impl record {rec_id} block #{b_idx} assistant implementation must preserve explicit parameter names"
                 )
 
             block_has_tests = bool(
@@ -4177,14 +4974,17 @@ def build_sft_dataset(
     synthesize_spec_when_undocumented: bool = False,
     enable_code_to_test: bool = False,
     enable_semantic_bugfix: bool = False,
+    enable_mbti_to_impl: bool = False,
+    enable_config_migration: bool = False,
     max_bugs_per_file: int = 2,
     rl_exclusive_clusters: Iterable[str] | None = None,
     seed: int = 20261202,
     stats_out: dict[str, int] | None = None,
 ) -> list[SftRecord]:
     """End-to-end Stage 4 orchestrator combining `docstring_to_code`, `compiler_repair`,
-    optional `verified_translation`, optional `code_to_test`, and optional `semantic_bugfix`,
-    followed by mechanical getter ratio capping, `verify_sft_records`, and Zstd Parquet export.
+    optional `verified_translation`, optional `code_to_test`, optional `semantic_bugfix`,
+    optional `mbti_to_impl`, and optional `config_migration`, followed by mechanical getter
+    ratio capping, `verify_sft_records`, and Zstd Parquet export.
     """
     active_moonc = moonc_version or detect_moonc_version()
     all_records: list[SftRecord] = []
@@ -4220,6 +5020,35 @@ def build_sft_dataset(
             stats=hygiene_stats,
         )
         extra_recs: list[SftRecord] = []
+        if enable_mbti_to_impl:
+            extra_recs.extend(
+                build_mbti_to_impl_pairs(
+                    item.routing,
+                    item.files,
+                    pool=pool,
+                    bridge=bridge,
+                    decontam_index=decontam_index,
+                    moonc_version=active_moonc,
+                    max_sft_tokens=max_sft_tokens,
+                    max_mbti_tokens=max_mbti_tokens,
+                    rl_exclusive_clusters=rl_exclusive_clusters,
+                    stats=hygiene_stats,
+                )
+            )
+        if enable_config_migration:
+            extra_recs.extend(
+                build_config_migration_pairs(
+                    item.routing,
+                    item.files,
+                    pool=pool,
+                    bridge=bridge,
+                    decontam_index=decontam_index,
+                    moonc_version=active_moonc,
+                    max_sft_tokens=max_sft_tokens,
+                    rl_exclusive_clusters=rl_exclusive_clusters,
+                    stats=hygiene_stats,
+                )
+            )
         if enable_code_to_test or enable_semantic_bugfix:
             all_cf = _coerce_candidate_files(item.files, bridge=bridge)
             impl_cf = [cf for cf in all_cf if not cf.rel_path.lower().endswith(("_test.mbt", "_wbtest.mbt"))]

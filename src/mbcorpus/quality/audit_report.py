@@ -40,7 +40,6 @@ import pyarrow.parquet as pq
 
 from mbcorpus.builders.cpt_builder import (
     CptCorpusRecord,
-    DEFAULT_MOONC_VERSION,
     count_legacy_bang_calls,
 )
 from mbcorpus.mbt_bridge import detect_live_moonc_version
@@ -55,8 +54,12 @@ from mbcorpus.builders.sft_builder import (
     SftRecord,
     TEST_VERIFIED_REQUIRED_SFT_TASK_TYPES,
     VALID_SFT_TASK_TYPES,
+    _DEPRECATED_CONFIG_SYNTAX_RE,
+    _assistant_mbt_preserves_param_names,
+    _infer_config_migration_target_filename,
     _strip_comments_and_strings_keep_layout,
     estimate_sft_messages_tokens,
+    extract_mbti_code_blocks,
     extract_moonbit_code_blocks,
     has_cfg_attribute,
     has_double_option_antipattern,
@@ -76,6 +79,7 @@ from mbcorpus.quality.heuristics import (
     is_deprecated_mbt_filename,
 )
 from mbcorpus.rl_verifier.reward_server import _coerce_scaffold_files
+from mbcorpus.toolchain.config_migrator import has_dangerous_config_hooks
 
 CORE_SYNTAX_FEATURES: tuple[str, ...] = (
     "struct",
@@ -505,6 +509,11 @@ def _collect_syntax_views_sft(row: Mapping[str, Any]) -> tuple[list[str], list[s
     mbt_views: list[str] = []
     mbti_views: list[str] = []
 
+    if task_type == "config_migration":
+        # `moon.mod` / `moon.pkg` DSL files are audited for security & holdout decontam
+        # without distorting `.mbt` source syntax feature coverage counts.
+        return [], []
+
     if is_multiturn_compiler_repair(task_type, msgs):
         final_msg = msgs[-1]
         if str(final_msg.get("role") or "") == "assistant":
@@ -678,6 +687,7 @@ def _audit_sft_record_layer4(row: Mapping[str, Any]) -> dict[str, list[str]]:
         "erased_mbti_signature_in_prompt": [],
         "internal_exposure": [],
         "forbidden_cfg_attribute": [],
+        "invalid_config_migration": [],
     }
 
     user_texts = [
@@ -719,11 +729,20 @@ def _audit_sft_record_layer4(row: Mapping[str, Any]) -> dict[str, list[str]]:
             snippets_for_antipattern.append(sig_match.group("body"))
         if ctx_match:
             snippets_for_antipattern.append(ctx_match.group("body"))
+        mbti_prompt_blocks = (
+            extract_mbti_code_blocks(user_for_antipattern)
+            if task_type == "mbti_to_impl"
+            else []
+        )
+        if mbti_prompt_blocks:
+            snippets_for_antipattern.extend(mbti_prompt_blocks)
         if not snippets_for_antipattern and task_type not in (
             "compiler_repair",
             "verified_translation",
             "code_to_test",
             "semantic_bugfix",
+            "mbti_to_impl",
+            "config_migration",
         ):
             unfenced_prompt = _FENCED_BLOCK_ANY_RE.sub("", prompt_to_scan)
             if unfenced_prompt.strip():
@@ -741,10 +760,10 @@ def _audit_sft_record_layer4(row: Mapping[str, Any]) -> dict[str, list[str]]:
                 if rec_id not in issues["internal_exposure"]:
                     issues["internal_exposure"].append(rec_id)
 
-        # Hard-ban `#cfg(...)` across ALL SFT prompt MoonBit sections (including Context Declarations,
+        # Hard-ban `#cfg(...)` across ALL SFT prompt MoonBit / `.mbti` sections (including Context Declarations,
         # Target Signature, and `compiler_repair` Broken Code) without touching CPT records.
         cfg_prompt_snips: list[str] = list(
-            _extract_fenced_blocks_by_lang(combined_user, frozenset({"moonbit", "mbt"}))
+            _extract_fenced_blocks_by_lang(combined_user, frozenset({"moonbit", "mbt", "mbti"}))
         )
         full_sig_match = _TARGET_SIG_SECTION_RE.search(combined_user)
         full_ctx_match = _CONTEXT_DECL_SECTION_RE.search(combined_user)
@@ -752,7 +771,7 @@ def _audit_sft_record_layer4(row: Mapping[str, Any]) -> dict[str, list[str]]:
             cfg_prompt_snips.append(full_sig_match.group("body"))
         if full_ctx_match:
             cfg_prompt_snips.append(full_ctx_match.group("body"))
-        if not cfg_prompt_snips and task_type != "verified_translation":
+        if not cfg_prompt_snips and task_type not in ("verified_translation", "config_migration"):
             unfenced_all = _FENCED_BLOCK_ANY_RE.sub("", combined_user)
             if unfenced_all.strip():
                 cfg_prompt_snips.append(unfenced_all)
@@ -777,6 +796,15 @@ def _audit_sft_record_layer4(row: Mapping[str, Any]) -> dict[str, list[str]]:
             if not target_sig_candidates or any(
                 not signature_preserves_parameter_names(sig_cand)
                 for sig_cand in target_sig_candidates
+            ):
+                issues["erased_mbti_signature_in_prompt"].append(rec_id)
+        elif task_type == "mbti_to_impl":
+            # Contract boundary: canonical parameter-erased signatures inside ```mbti fences
+            # are expected for `mbti_to_impl`, while the ```mbti fence MUST be present and any
+            # explicit ```moonbit Target Signature section must still preserve parameter names.
+            if not mbti_prompt_blocks or (
+                sig_match is not None
+                and not signature_preserves_parameter_names(sig_match.group("body"))
             ):
                 issues["erased_mbti_signature_in_prompt"].append(rec_id)
 
@@ -823,6 +851,24 @@ def _audit_sft_record_layer4(row: Mapping[str, Any]) -> dict[str, list[str]]:
         if has_cfg_attribute(code_blk):
             if rec_id not in issues["forbidden_cfg_attribute"]:
                 issues["forbidden_cfg_attribute"].append(rec_id)
+        if task_type == "mbti_to_impl":
+            if not _assistant_mbt_preserves_param_names(code_blk, bridge=None):
+                if rec_id not in issues["erased_mbti_signature_in_prompt"]:
+                    issues["erased_mbti_signature_in_prompt"].append(rec_id)
+        elif task_type == "config_migration":
+            target_cfg = _infer_config_migration_target_filename(
+                combined_user, "\n".join(checked_assistant_texts)
+            )
+            norm_cfg = _normalize_lf(code_blk).strip()
+            if (
+                target_cfg not in ("moon.mod", "moon.pkg")
+                or not norm_cfg
+                or norm_cfg.startswith("{")
+                or _DEPRECATED_CONFIG_SYNTAX_RE.search(norm_cfg)
+                or has_dangerous_config_hooks(target_cfg, norm_cfg)
+            ):
+                if rec_id not in issues["invalid_config_migration"]:
+                    issues["invalid_config_migration"].append(rec_id)
 
     return issues
 
@@ -1545,6 +1591,7 @@ def build_quality_report(
         "erased_mbti_signature_in_prompt": [],
         "internal_exposure": [],
         "forbidden_cfg_attribute": [],
+        "invalid_config_migration": [],
     }
 
     for r in sft_rows:

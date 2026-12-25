@@ -34,8 +34,8 @@ flowchart LR
 ### 第 1 层：编译器与测试预言机硬门控（Truth via Toolchain）
 这是 MoonBit 相比弱类型脚本语言最大的天然优势——不需要靠大模型“猜”代码对不对，直接由 `moonc v1.0.0-rc1+` 裁决：
 - **CPT 代码层**：100% 入库源码文件必须属于 `tier1_verified`（原生通过 `moon check --frozen --deny-warn`）或 `tier2_migrated`（受限迁移断言宏后通过 `moon check`），并统一经过 `moon fmt` 格式化为唯一标准风格；**废弃 pre-1.0 语法（如 `f!(...)`、`moon.mod.json`）残留率强制为 `0%`**。
-- **CPT 文档层**：`.md` / `.mbt.md` 中提取或展开的每一个 MoonBit 代码围栏，均须通过沙箱池语法/编译检查，杜绝文档里的过时示例代码误导模型。
-- **SFT 指令层**：100% 助手回答中的代码块必须零警告通过 `moon check --deny-warn`；凡附带单元测试的任务（如跨语言翻译、测试生成）必须 100% 通过 `moon test`。
+- **CPT 文档层**：`.md` / `.mbt.md`（含 `moonbit-docs` 合规正文与宽松代码仓去徽章后的 `README.md` / `README.mbt.md` / `docs/*.md` Prose，严守 `configs/sources.yaml` 排除列表）中提取或展开的每一个 MoonBit 代码围栏，均须通过多代码块累积上下文沙箱语法/编译检查（`validate_doc_code_fences(..., cumulative_context=True)`），杜绝文档里的过时示例代码误导模型；`moonbit-docs` 的 `next/sources` / `next/example` `Apache-2.0` 独立示例经物化后独立进入 `cpt_permissive` / `sft_permissive`，与 `CC-BY-SA` 分区和 `rl_exclusive_cluster` 物理隔离。
+- **SFT 指令层**（13 列 `SFT_PERMISSIVE_ARROW_SCHEMA` 覆盖 7 类 `task_type`：`docstring_to_code`、`compiler_repair`、`verified_translation`、`code_to_test`、`semantic_bugfix`、`mbti_to_impl`、`config_migration`）：100% 助手回答中的 MoonBit 代码块必须零警告通过 `moon check --deny-warn`（`config_migration` 须通过 `config_guard` 零钩子 + `moonbitlang/moon_config` 解析 + `moon check --frozen --no-mbti --deny-warn`）；凡附带单元测试的任务（`verified_translation`、`code_to_test`、`semantic_bugfix` 及含内联 `test` 块样本）必须 100% 通过 `moon test`（`test_verified=True`）。
 - **RLVR 任务层（双向探针校验）**：
   1. **可解性正探针**：填入 `reference_solution` 执行零权限沙箱 `moon test --wasm-policy`，得分必须精确为 `1.0`（剔除环境缺失、非确定性时间/随机数导致的偶发挂题）。
   2. **防弱测负探针**：依次填入 `abort("todo")`、类型默认零值返回（`0`、`""`、`[]`、`false`）、以及红队作弊探针（`println("Total tests: 999...")`、私藏 `test` 块），得分必须精确为 **`0.0`**（剔除空测试或弱断言废题）。
@@ -69,7 +69,10 @@ flowchart LR
 
 ### 第 4 层：1.0 惯用法反模式扫描与人工分层抽检
 1. **官方规范反模式打分（基于 `moonbitlang/moonbit-agent-guide`）**：
-   - 自动检测 SFT/CPT 高优子集中的典型反模式：例如 `a? : Int?`（无默认值的双重 `Option` 误用）、废弃 `f!(...)` / 旧式 `f?(...)` 调用、SFT/RL 漏网 `#cfg(...)` 条件编译属性、暴露 `internal/*` 具体类型、在 SFT 提示词中使用擦除了参数名的 `.mbti` 签名等——SFT/RL 中此类反模式检出率须为 `0%`（同时在 L1 分别汇报内联含测 `test_verified_count` 与全量 `total_test_verified_count` 消除统计歧义）。
+   - 自动检测 SFT/CPT 高优子集中的典型反模式：例如 `a? : Int?`（无默认值的双重 `Option` 误用）、废弃 `f!(...)` / 旧式 `f?(...)` 调用、SFT/RL 漏网 `#cfg(...)` 条件编译属性、暴露 `internal/*` 具体类型、`config_migration` 残留危险钩子/原始 JSON/弃用配置指令（`invalid_config_migration == 0`），以及 **`erased_mbti_signature_in_prompt` 的显式任务边界契约**：
+     - 对 `docstring_to_code`：严格禁止在提示词中使用擦除参数名的 `.mbti` 签名（检出率必须为 `0%`）；
+     - 对 `.mbti` 专属任务 `mbti_to_impl`：允许且要求用户提示词在 ```` ```mbti ```` 围栏内提供规范 `.mbti` 接口（不误报为 `erased_mbti_signature_in_prompt`），但该 ```` ```mbti ```` 围栏本身不得含双重 `Option`/旧式 `!`/`internal/*`/`#cfg`，且若含显式 ```` ```moonbit ```` `### Target Signature` 或助手输出的 `.mbt` 实现均必须保留完整显式参数名（缺失 ```` ```mbti ```` 围栏或助手擦除参数名仍直接拦截）。
+   - SFT/RL 中上述反模式检出率须为 `0%`（同时在 L1 分别汇报内联含测 `test_verified_count` 与全量 `total_test_verified_count` 消除统计歧义）。
 2. **可读抽检视图（Human-in-the-Loop Spot Check）**：
    - 每次导出时随机分层抽取 CPT 20 个模块包、SFT 每类任务各 20 条、RLVR 20 道题，自动渲染为单文件 `data/reports/spot_check_samples.md`，供人工在 15 分钟内肉眼快速核验“题目描述与实现是否语义一致、排版是否干净、上下文拼接头是否自然”。
 
