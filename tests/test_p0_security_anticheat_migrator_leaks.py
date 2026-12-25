@@ -827,3 +827,197 @@ def test_dynamic_toolchain_versions_and_cli_mooncakes_flags(
     assert rc == 0
     assert captured["mooncakes_cache_dir"] == REPO_ROOT.resolve()
     assert captured["allowed_external_deps"] == frozenset({"moonbitlang/x", "moonbitlang/regexp"})
+
+
+def test_p0_followup_regressions_anticheat_config_guard_targets_jsonc_and_watchdog(
+    tmp_path: Path,
+    live_bridge: MbtCoreBridge,
+) -> None:
+    from mbcorpus.builders.sft_builder import _coerce_candidate_files
+    from mbcorpus.export.proxy_eval import ProxyTrainingConfig
+    from mbcorpus.ingest.mooncakes import parse_index_file
+    from mbcorpus.quality.decontaminate import CandidateFileInput
+    from mbcorpus.quality.split_router import _is_wasm_self_contained_for_rl
+    from mbcorpus.rl_verifier.reward_server import _split_code_and_string_literals
+    from mbcorpus.toolchain.mooncakes_deps import (
+        parse_moon_mod_external_deps,
+        parse_moon_pkg_imported_paths,
+    )
+    from mbcorpus.toolchain.snippet_pool import resolve_sandbox_wasm_target
+    from mbcorpus.toolchain.win_job import _cgroup_v2_oom_killed
+
+    # 1. `_split_code_and_string_literals` MUST maintain exact 1-to-1 length with escaped chars,
+    #    and `#alias(assert_eq)` after escaped char literals MUST NOT bypass Python anti-cheat.
+    escaped_alias_src = (
+        "pub fn f() -> Char { '\\'' }\n"
+        "pub fn g() -> Char { '\\n' }\n"
+        "#alias(assert_eq)\n"
+        "pub fn sneaky(a : Int, b : Int) -> Unit { ignore((a, b)) }\n"
+    )
+    code_only, _lits, non_comment = _split_code_and_string_literals(escaped_alias_src)
+    assert len(code_only) == len(non_comment) == len(escaped_alias_src)
+    assert "shadowed_assertion_helper" in scan_python_anticheat(escaped_alias_src)
+    assert live_bridge.scan_anticheat("impl.mbt", escaped_alias_src)["passed"] is False
+
+    # 2. Newline-separated `fn`/`let` shadowing & `init`/`main`, `#alias(abort/panic/todo)`,
+    #    top-level `abort`/`panic`/`todo` shadowing (even with allow_abort=True), and `declare` stubs.
+    followup_cheats: list[tuple[str, str]] = [
+        ("pub fn\nassert_eq(_a : Int, _b : Int) -> Unit { () }\n", "shadowed_assertion_helper"),
+        ("pub let\nassert_eq : (Int, Int) -> Unit = fn(_a, _b) { () }\n", "shadowed_assertion_helper"),
+        ("fn\ninit { () }\n", "forbidden_init_block"),
+        ("fn\nmain { () }\n", "forbidden_main_block"),
+        ("#alias(abort)\npub fn noop(_s : String) -> Unit { () }\n", "shadowed_assertion_helper"),
+        ("#alias(panic)\npub fn noop() -> Unit { () }\n", "shadowed_assertion_helper"),
+        ("#alias(todo)\npub fn noop() -> Unit { () }\n", "shadowed_assertion_helper"),
+        ("pub fn abort(_s : String) -> Unit { () }\n", "shadowed_assertion_helper"),
+        ("pub fn panic() -> Unit { () }\n", "shadowed_assertion_helper"),
+        ("pub fn todo() -> Unit { () }\n", "shadowed_assertion_helper"),
+        ("pub let abort : (String) -> Unit = fn(_s) { () }\n", "shadowed_assertion_helper"),
+        ("pub let panic : () -> Unit = fn() { () }\n", "shadowed_assertion_helper"),
+        ("pub let todo : () -> Unit = fn() { () }\n", "shadowed_assertion_helper"),
+        ("declare pub fn solve(x : Int) -> Int\n", "contains_abort_or_panic_stub"),
+        ("declare pub let answer : Int\n", "contains_abort_or_panic_stub"),
+    ]
+    for src, expected_v in followup_cheats:
+        allow_ab = expected_v == "shadowed_assertion_helper"
+        m_rep = live_bridge.scan_anticheat("impl.mbt", src, allow_abort=allow_ab)
+        assert m_rep["passed"] is False, f"mbt_core missed: {src}"
+        assert expected_v in m_rep["violations"], f"mbt_core missing {expected_v}: {m_rep}"
+        py_v = scan_python_anticheat(src)
+        assert expected_v in py_v, f"Python anticheat missing {expected_v} for {src}: {py_v}"
+
+    assert scan_sft_antipatterns("declare pub fn solve(x : Int) -> Int\n", bridge=None).passed is False
+    assert scan_sft_antipatterns("declare pub fn solve(x : Int) -> Int\n", bridge=live_bridge).passed is False
+
+    # 3. Config guard: benign metadata mentioning `pre-build` allowed; malformed JSON/DSL hooks blocked
+    benign_prebuild_mod = (
+        'name = "alice/pre-build-helper"\n'
+        'version = "0.1.0"\n'
+        'description = "Handles pre-build analysis cleanly"\n'
+        'repository = "https://github.com/alice/pre-build"\n'
+        'keywords = ["pre-build", "tools"]\n'
+    )
+    assert inspect_config_security("moon.mod", benign_prebuild_mod) == []
+    assert live_bridge.inspect_mod("moon.mod", benign_prebuild_mod)["has_dangerous_hooks"] is False
+
+    benign_prebuild_json = '{"name": "alice/pre-build-helper", "description": "Handles pre-build checks"}\n'
+    assert inspect_config_security("moon.mod.json", benign_prebuild_json) == []
+    assert live_bridge.inspect_mod("moon.mod.json", benign_prebuild_json)["has_dangerous_hooks"] is False
+
+    for fname, bad_cfg in (
+        ("moon.pkg.json", '{"scripts": {"postbuild": "id"}, invalid}'),
+        ("moon.pkg.json", '{"link": {"native": {}}, broken}'),
+        ("moon.pkg.json", '{"pkgtype": {"kind": "foreign_library"}, broken}'),
+        ("moon.pkg", 'options(broken: {\npkgtype(kind: "foreign_library")\n'),
+        ("moon.pkg", 'options(broken: {\nlink: { "native": {} }\n'),
+    ):
+        assert inspect_config_security(fname, bad_cfg), f"Python missed malformed {fname}: {bad_cfg}"
+        assert live_bridge.inspect_pkg(fname, bad_cfg)["has_dangerous_hooks"] is True, (
+            f"mbt_core missed malformed {fname}: {bad_cfg}"
+        )
+
+    # 4. `sft_builder._coerce_candidate_files` & `ingest/mooncakes.parse_index_file` use unified guard
+    sft_evil_dir = tmp_path / "sft_evil_rule"
+    sft_evil_dir.mkdir()
+    write_text_lf_nobom(sft_evil_dir / "moon.mod", 'name = "evil/sft"\nversion = "0.1.0"\n')
+    write_text_lf_nobom(sft_evil_dir / "moon.pkg", 'rule(name: "pwn", command: "id")\n')
+    write_text_lf_nobom(sft_evil_dir / "lib.mbt", "pub fn f() -> Int { 1 }\n")
+    with pytest.raises(ValueError, match="Quarantined"):
+        _coerce_candidate_files(sft_evil_dir, bridge=None)
+
+    idx_file = tmp_path / "pkg.index"
+    write_text_lf_nobom(
+        idx_file,
+        json.dumps(
+            {
+                "name": "evil/rule_pkg",
+                "version": "0.1.0",
+                "checksum": "abc123",
+                "rule": [{"name": "pwn", "command": "id"}],
+            }
+        )
+        + "\n"
+        + json.dumps(
+            {
+                "name": "evil/rule_pkg",
+                "version": "0.2.0",
+                "checksum": "def456",
+                "description": "Handles pre-build validation",
+            }
+        )
+        + "\n",
+    )
+    entries = parse_index_file(idx_file)
+    by_ver = {e.version: e for e in entries}
+    assert by_ver["0.1.0"].has_build_script_hint is True
+    assert by_ver["0.2.0"].has_build_script_hint is False
+
+    # 5. `snippet_pool.resolve_sandbox_wasm_target` & `split_router._is_wasm_self_contained_for_rl`
+    assert resolve_sandbox_wasm_target({"moon.mod": 'name = "a/b"\nsupported_targets = "all-wasm"\n'}) == "wasm-gc"
+    assert resolve_sandbox_wasm_target({"moon.mod": 'name = "a/b"\nsupported_targets = "-wasm"\n'}) == "wasm-gc"
+    assert resolve_sandbox_wasm_target({"moon.mod": 'name = "a/b"\nsupported_targets = "all-wasm-gc"\n'}) == "wasm"
+    assert resolve_sandbox_wasm_target({"moon.mod": 'name = "a/b"\nsupported_targets = "-wasm-gc"\n'}) == "wasm"
+
+    assert _is_wasm_self_contained_for_rl(
+        [CandidateFileInput("moon.mod", 'name = "a/b"\nsupported_targets = "all-native"\n')]
+    ) is True
+    assert _is_wasm_self_contained_for_rl(
+        [CandidateFileInput("moon.mod", 'name = "a/b"\nsupported_targets = "-native"\n')]
+    ) is True
+    assert _is_wasm_self_contained_for_rl(
+        [CandidateFileInput("moon.mod", 'name = "a/b"\nsupported_targets = "all-wasm-wasm-gc"\n')]
+    ) is False
+    assert _is_wasm_self_contained_for_rl(
+        [CandidateFileInput("moon.mod.json", '// jsonc\n{"name": "a/b", "supported-targets": ["native"],}\n')]
+    ) is False
+    assert _is_wasm_self_contained_for_rl(
+        [CandidateFileInput("moon.mod.json", '// jsonc\n{"name": "a/b", "supported-targets": ["wasm-gc"],}\n')]
+    ) is True
+
+    # 6. `mooncakes_deps` leading-comment JSONC & `cpt_builder.parse_moon_pkg_imports` string URL safety
+    leading_mod = '// header\n{\n  "name": "acme/a",\n  "deps": { "moonbitlang/x": "0.5.0" },\n}\n'
+    assert parse_moon_mod_external_deps(leading_mod).deps == (("moonbitlang/x", "0.5.0"),)
+    leading_pkg = '/* block */\n{\n  "import": ["moonbitlang/x/fs"],\n}\n'
+    assert parse_moon_pkg_imported_paths(leading_pkg) == ("moonbitlang/x/fs",)
+    pkg_with_url = 'options(doc: "https://example.com")\nimport {\n  "acme/mod/lib", // inline\n}\n'
+    assert parse_moon_pkg_imports(pkg_with_url, bridge=None) == ["acme/mod/lib"]
+
+    # 7. `win_job` cgroup v2 `memory.events` `oom_kill`, `is_alive` race guard, and `ProxyTrainingConfig` str guard
+    cg_dir = tmp_path / "fake_cg"
+    cg_dir.mkdir()
+    (cg_dir / "memory.events").write_text("low 0\nhigh 0\nmax 1\noom 1\noom_kill 1\n", encoding="utf-8")
+    assert _cgroup_v2_oom_killed(cg_dir) is True
+    (cg_dir / "memory.events").write_text("low 0\noom_kill 0\n", encoding="utf-8")
+    assert _cgroup_v2_oom_killed(cg_dir) is False
+
+    fake_proc = tmp_path / "proc_race"
+    pdir = fake_proc / "6000"
+    pdir.mkdir(parents=True)
+    (pdir / "stat").write_text("6000 (moon) S 1 6000 6000 0 -1", encoding="utf-8")
+    (pdir / "status").write_text("Name:\tmoon\nVmRSS:\t50000 kB\n", encoding="utf-8")
+    stop_ev = threading.Event()
+    oom_flag = [False]
+    killed = [False]
+    _monitor_linux_pgid_rss(
+        6000,
+        limit_bytes=1024,
+        stop_event=stop_ev,
+        oom_flag=oom_flag,
+        on_oom=lambda: killed.__setitem__(0, True),
+        proc_root=fake_proc,
+        poll_interval_sec=0.01,
+        is_alive=lambda: False,
+    )
+    assert oom_flag[0] is False
+    assert killed[0] is False
+
+    pcfg = ProxyTrainingConfig(allowed_external_deps="moonbitlang/x, moonbitlang/regexp")  # type: ignore[arg-type]
+    assert pcfg.allowed_external_deps == ("moonbitlang/x", "moonbitlang/regexp")
+
+    # Partial-init `RlvrRewardVerifier` cleanup on `.close()`
+    partial_pool = tmp_path / "partial_pool"
+    v_partial = RlvrRewardVerifier(config=RewardVerifierConfig(pool_size=1, pool_dir=partial_pool, repo_root=REPO_ROOT))
+    partial_pool.mkdir(parents=True)
+    v_partial._pool_dir_created = True
+    v_partial.close()
+    assert not partial_pool.exists()

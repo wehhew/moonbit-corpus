@@ -56,13 +56,29 @@ DANGEROUS_CONFIG_FLAG_SUBSTRINGS: tuple[str, ...] = (
     "pre-build",
 )
 
+_BENIGN_METADATA_KEYS: frozenset[str] = frozenset(
+    {
+        "name",
+        "version",
+        "description",
+        "readme",
+        "repository",
+        "homepage",
+        "license",
+        "keywords",
+        "source",
+        "author",
+        "authors",
+    }
+)
+
 
 def _normalize_lf(text: str) -> str:
     return text.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
 
 
-def strip_jsonc_comments_and_trailing_commas(raw_text: str) -> str:
-    """Strip `//` and `/* ... */` comments and trailing commas before `}` / `]` outside strings."""
+def strip_comments_outside_strings(raw_text: str) -> str:
+    """Strip `//` and `/* ... */` comments outside double-quoted strings, preserving line count."""
     norm = _normalize_lf(raw_text)
     n = len(norm)
     no_comments: list[str] = []
@@ -102,7 +118,12 @@ def strip_jsonc_comments_and_trailing_commas(raw_text: str) -> str:
         no_comments.append(ch)
         i += 1
 
-    stage1 = "".join(no_comments)
+    return "".join(no_comments)
+
+
+def strip_jsonc_comments_and_trailing_commas(raw_text: str) -> str:
+    """Strip `//` and `/* ... */` comments and trailing commas before `}` / `]` outside strings."""
+    stage1 = strip_comments_outside_strings(raw_text)
     m = len(stage1)
     out: list[str] = []
     j = 0
@@ -159,9 +180,14 @@ def load_json_lenient_or_none(raw_text: str) -> Any | None:
         return None
 
 
-def _is_suspicious_flag_str(text: str) -> bool:
+def _is_suspicious_flag_str(text: str, *, context_key: str = "") -> bool:
     low = text.lower()
-    return any(tok in low for tok in DANGEROUS_CONFIG_FLAG_SUBSTRINGS)
+    if "--moonbit-unstable-prebuild" in low:
+        return True
+    last_seg = context_key.rsplit(".", 1)[-1].lower() if context_key else ""
+    if last_seg in _BENIGN_METADATA_KEYS:
+        return False
+    return "pre-build" in low
 
 
 def _decode_dsl_string(raw_inner: str) -> str:
@@ -270,7 +296,7 @@ def _find_matching_token(
             depth -= 1
             if depth == 0:
                 return idx
-    return len(tokens) - 1
+    return len(tokens)
 
 
 def _scan_dsl_container_top_keys(
@@ -321,7 +347,7 @@ def inspect_config_security(filename: str, content: str) -> list[str]:
 
         def _walk_json(val: Any, path: str) -> None:
             if isinstance(val, str):
-                if _is_suspicious_flag_str(val):
+                if _is_suspicious_flag_str(val, context_key=path):
                     reasons.append(f"{filename}: suspicious prebuild flag at {path}: {val!r}")
             elif isinstance(val, Mapping):
                 for k, v in val.items():
@@ -349,34 +375,15 @@ def inspect_config_security(filename: str, content: str) -> list[str]:
 
     tokens = _tokenize_config_dsl(norm)
     n = len(tokens)
+    active_key = ""
+    list_depth = 0
     for i, (tk, tv) in enumerate(tokens):
-        if tk == "STRING" and _is_suspicious_flag_str(tv):
-            reasons.append(f"{filename}: suspicious flag string {tv!r}")
-            continue
+        next_is_assign = i + 1 < n and tokens[i + 1][0] in ("COLON", "EQ")
+        next_is_call = i + 1 < n and tokens[i + 1][0] == "LPAREN"
 
-        if tk == "IDENT" and i + 1 < n and tokens[i + 1][0] == "LPAREN":
+        if tk in ("IDENT", "STRING") and next_is_assign:
             tl = tv.lower()
-            if tl in DANGEROUS_CONFIG_HOOK_KEYS:
-                reasons.append(f"{filename}: dangerous directive {tv!r}")
-            elif tl == "pkgtype":
-                close_idx = _find_matching_token(tokens, i + 1, "LPAREN", "RPAREN")
-                for key_l, val_idx in _scan_dsl_container_top_keys(tokens, i + 1, close_idx):
-                    if (
-                        key_l == "kind"
-                        and val_idx < close_idx
-                        and tokens[val_idx][0] == "STRING"
-                        and tokens[val_idx][1].lower() == "foreign_library"
-                    ):
-                        reasons.append(f"{filename}: dangerous pkgtype foreign_library")
-            elif tl == "link":
-                close_idx = _find_matching_token(tokens, i + 1, "LPAREN", "RPAREN")
-                for key_l, _ in _scan_dsl_container_top_keys(tokens, i + 1, close_idx):
-                    if key_l == "native":
-                        reasons.append(f"{filename}: dangerous native link target in link.native")
-            continue
-
-        if tk in ("IDENT", "STRING") and i + 1 < n and tokens[i + 1][0] in ("COLON", "EQ"):
-            tl = tv.lower()
+            active_key = tl
             if tl in DANGEROUS_CONFIG_HOOK_KEYS:
                 reasons.append(f"{filename}: dangerous hook key {tv!r}")
             elif tl == "link" and i + 2 < n and tokens[i + 2][0] in ("LBRACE", "LPAREN"):
@@ -398,6 +405,45 @@ def inspect_config_security(filename: str, content: str) -> list[str]:
                         and tokens[val_idx][1].lower() == "foreign_library"
                     ):
                         reasons.append(f"{filename}: dangerous pkgtype foreign_library")
+            continue
+
+        if tk == "IDENT" and next_is_call:
+            tl = tv.lower()
+            active_key = tl
+            if tl in DANGEROUS_CONFIG_HOOK_KEYS:
+                reasons.append(f"{filename}: dangerous directive {tv!r}")
+            elif tl == "pkgtype":
+                close_idx = _find_matching_token(tokens, i + 1, "LPAREN", "RPAREN")
+                for key_l, val_idx in _scan_dsl_container_top_keys(tokens, i + 1, close_idx):
+                    if (
+                        key_l == "kind"
+                        and val_idx < close_idx
+                        and tokens[val_idx][0] == "STRING"
+                        and tokens[val_idx][1].lower() == "foreign_library"
+                    ):
+                        reasons.append(f"{filename}: dangerous pkgtype foreign_library")
+            elif tl == "link":
+                close_idx = _find_matching_token(tokens, i + 1, "LPAREN", "RPAREN")
+                for key_l, _ in _scan_dsl_container_top_keys(tokens, i + 1, close_idx):
+                    if key_l == "native":
+                        reasons.append(f"{filename}: dangerous native link target in link.native")
+            continue
+
+        if tk == "LBRACKET":
+            list_depth += 1
+        elif tk == "RBRACKET":
+            list_depth = max(0, list_depth - 1)
+            if list_depth == 0:
+                active_key = ""
+        elif tk == "COMMA" and list_depth == 0:
+            active_key = ""
+        elif tk in ("RBRACE", "RPAREN"):
+            active_key = ""
+        elif tk == "STRING":
+            if _is_suspicious_flag_str(tv, context_key=active_key):
+                reasons.append(f"{filename}: suspicious flag string {tv!r}")
+            if list_depth == 0:
+                active_key = ""
 
     return reasons
 
@@ -665,5 +711,6 @@ __all__ = [
     "normalize_supported_targets_expr",
     "parse_supported_targets_expr",
     "sanitize_moon_mod_text",
+    "strip_comments_outside_strings",
     "strip_jsonc_comments_and_trailing_commas",
 ]

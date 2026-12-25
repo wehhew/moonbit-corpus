@@ -60,6 +60,7 @@ from mbcorpus.mbt_bridge import (
 from mbcorpus.quality.decontaminate import CandidateFileInput, HoldoutDecontamIndex
 from mbcorpus.quality.heuristics import _extract_snapshot_literals_in_test_body
 from mbcorpus.quality.split_router import RoutedCandidateRecord
+from mbcorpus.toolchain.config_migrator import has_dangerous_config_hooks
 from mbcorpus.toolchain.module_runner import ModuleWorkspaceRunner
 from mbcorpus.toolchain.snippet_pool import (
     CompilerDiagnostic,
@@ -216,6 +217,7 @@ _ABORT_OR_TODO_STUB_RE = re.compile(
     r"|(?:\.\s*todo|\btodo)\s*[!(]"
     r"|@[A-Za-z0-9_/-]+\s*\.\s*todo\b"
     r"|(?<!\.)\.\.\.(?!\.)"
+    r"|\bdeclare\s+(?:pub(?:\([^)]*\))?\s+)?(?:fn|let|const|impl)\b"
     r"|\|>\s*(?:@[A-Za-z0-9_/-]+\.)?(?:abort|panic|todo)\b"
     r"|(?<![.\w])(?:@[A-Za-z0-9_/-]+\.)?(?:abort|panic)\b(?!\s*[:~=]))"
 )
@@ -1589,11 +1591,15 @@ def _coerce_candidate_files(
             mod_dir, filenames=("moon.mod", "moon.mod.json", "moon.pkg", "moon.pkg.json")
         ):
             cfg_txt = read_text_bom_safe(cfg_path)
-            if "pre-build" in cfg_txt or "postadd" in cfg_txt or "moonbit-unstable-prebuild" in cfg_txt:
+            if has_dangerous_config_hooks(cfg_path.name, cfg_txt):
                 raise ValueError(f"Quarantined dangerous build hook in {cfg_path}")
-            if bridge is not None and cfg_path.name in ("moon.mod", "moon.mod.json"):
+            if bridge is not None:
                 try:
-                    rep = bridge.inspect_mod(cfg_path.name, cfg_txt)
+                    rep = (
+                        bridge.inspect_mod(cfg_path.name, cfg_txt)
+                        if cfg_path.name in ("moon.mod", "moon.mod.json")
+                        else bridge.inspect_pkg(cfg_path.name, cfg_txt)
+                    )
                     if rep.get("has_dangerous_hooks"):
                         raise ValueError(f"Quarantined dangerous module config in {cfg_path}")
                 except (FileNotFoundError, RuntimeError):

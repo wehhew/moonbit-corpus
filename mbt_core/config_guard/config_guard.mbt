@@ -71,9 +71,41 @@ fn is_dangerous_key(key : String) -> Bool {
 }
 
 ///|
-fn is_suspicious_flag_string(s : String) -> Bool {
+fn last_context_segment(context_key : String) -> String {
+  match context_key.rev_find(".") {
+    Some(idx) => context_key[idx + 1:].to_owned().to_lower()
+    None => context_key.to_lower()
+  }
+}
+
+///|
+fn is_benign_metadata_key(key : String) -> Bool {
+  match key.to_lower() {
+    "name"
+    | "version"
+    | "description"
+    | "readme"
+    | "repository"
+    | "homepage"
+    | "license"
+    | "keywords"
+    | "source"
+    | "author"
+    | "authors" => true
+    _ => false
+  }
+}
+
+///|
+fn is_suspicious_flag_string(s : String, context_key~ : String = "") -> Bool {
   let low = s.to_lower()
-  low.contains("--moonbit-unstable-prebuild") || low.contains("pre-build")
+  if low.contains("--moonbit-unstable-prebuild") {
+    return true
+  }
+  if is_benign_metadata_key(last_context_segment(context_key)) {
+    return false
+  }
+  low.contains("pre-build")
 }
 
 ///|
@@ -120,7 +152,7 @@ fn scan_expr_dangers(
 ) -> Unit {
   match expr {
     String(str~, ..) =>
-      if is_suspicious_flag_string(str) {
+      if is_suspicious_flag_string(str, context_key~) {
         reasons.push("suspicious flag in \{context_key}: \{str}")
       }
     Array(items~, ..) =>
@@ -175,7 +207,7 @@ fn scan_json_dangers(
 ) -> Unit {
   match j {
     String(s) =>
-      if is_suspicious_flag_string(s) {
+      if is_suspicious_flag_string(s, context_key~) {
         reasons.push("suspicious prebuild flag in \{context_key}: \{s}")
       }
     Array(items) =>
@@ -322,12 +354,34 @@ fn is_ident_cont_char(ch : Char) -> Bool {
 }
 
 ///|
-fn scan_raw_dsl_dangers(content : String, reasons : Array[String]) -> Unit {
+#derive(Eq)
+priv enum RawTokKind {
+  Ident
+  Str
+  LParen
+  RParen
+  LBrace
+  RBrace
+  LBracket
+  RBracket
+  Colon
+  Eq
+  Comma
+  Other
+}
+
+///|
+fn tokenize_raw_config(content : String) -> Array[(RawTokKind, String)] {
+  let tokens : Array[(RawTokKind, String)] = []
   let chars = content.to_array()
   let n = chars.length()
   let mut i = 0
   while i < n {
     let ch = chars[i]
+    if ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' {
+      i += 1
+      continue
+    }
     if ch == '/' && i + 1 < n && chars[i + 1] == '/' {
       i += 2
       while i < n && chars[i] != '\n' {
@@ -362,18 +416,52 @@ fn scan_raw_dsl_dangers(content : String, reasons : Array[String]) -> Unit {
         }
         i += 1
       }
-      let s = sb.to_string()
-      if is_suspicious_flag_string(s) {
-        reasons.push("suspicious flag in unparsed DSL string: \{s}")
-      }
-      let mut k = i
-      while k < n &&
-        (chars[k] == ' ' || chars[k] == '\t' || chars[k] == '\r' || chars[k] == '\n') {
-        k += 1
-      }
-      if k < n && (chars[k] == ':' || chars[k] == '=') && is_dangerous_key(s) {
-        reasons.push("dangerous raw key '\{s}' in unparsed DSL")
-      }
+      tokens.push((Str, sb.to_string()))
+      continue
+    }
+    if ch == '(' {
+      tokens.push((LParen, "("))
+      i += 1
+      continue
+    }
+    if ch == ')' {
+      tokens.push((RParen, ")"))
+      i += 1
+      continue
+    }
+    if ch == '{' {
+      tokens.push((LBrace, "{"))
+      i += 1
+      continue
+    }
+    if ch == '}' {
+      tokens.push((RBrace, "}"))
+      i += 1
+      continue
+    }
+    if ch == '[' {
+      tokens.push((LBracket, "["))
+      i += 1
+      continue
+    }
+    if ch == ']' {
+      tokens.push((RBracket, "]"))
+      i += 1
+      continue
+    }
+    if ch == ':' {
+      tokens.push((Colon, ":"))
+      i += 1
+      continue
+    }
+    if ch == '=' {
+      tokens.push((Eq, "="))
+      i += 1
+      continue
+    }
+    if ch == ',' {
+      tokens.push((Comma, ","))
+      i += 1
       continue
     }
     if is_ident_start_char(ch) {
@@ -382,20 +470,136 @@ fn scan_raw_dsl_dangers(content : String, reasons : Array[String]) -> Unit {
         sb.write_char(chars[i])
         i += 1
       }
-      let ident = sb.to_string()
-      let mut k = i
-      while k < n &&
-        (chars[k] == ' ' || chars[k] == '\t' || chars[k] == '\r' || chars[k] == '\n') {
-        k += 1
+      tokens.push((Ident, sb.to_string()))
+      continue
+    }
+    tokens.push((Other, ch.to_string()))
+    i += 1
+  }
+  tokens
+}
+
+///|
+fn find_raw_matching_end(
+  tokens : Array[(RawTokKind, String)],
+  open_idx : Int,
+  open_kind : RawTokKind,
+  close_kind : RawTokKind,
+) -> Int {
+  let mut depth = 0
+  let n = tokens.length()
+  for idx in open_idx..<n {
+    let k = tokens[idx].0
+    if k == open_kind {
+      depth += 1
+    } else if k == close_kind {
+      depth -= 1
+      if depth == 0 {
+        return idx
       }
-      if k < n &&
-        (chars[k] == ':' || chars[k] == '=' || chars[k] == '(') &&
-        is_dangerous_key(ident) {
-        reasons.push("dangerous raw directive '\{ident}' in unparsed DSL")
+    }
+  }
+  n
+}
+
+///|
+fn scan_raw_container_dangers(
+  tokens : Array[(RawTokKind, String)],
+  open_idx : Int,
+  close_idx : Int,
+  container_kind : String,
+  reasons : Array[String],
+) -> Unit {
+  let mut depth = 0
+  let mut j = open_idx + 1
+  while j < close_idx {
+    let (tk, tv) = tokens[j]
+    if tk == LParen || tk == LBrace || tk == LBracket {
+      depth += 1
+    } else if tk == RParen || tk == RBrace || tk == RBracket {
+      if depth > 0 {
+        depth -= 1
+      }
+    } else if depth == 0 &&
+      (tk == Ident || tk == Str) &&
+      j + 1 < close_idx &&
+      (tokens[j + 1].0 == Colon || tokens[j + 1].0 == Eq) {
+      let kl = tv.to_lower()
+      if container_kind == "link" && kl == "native" {
+        reasons.push("dangerous raw native link target in unparsed config")
+      } else if container_kind == "pkgtype" &&
+        kl == "kind" &&
+        j + 2 < close_idx &&
+        tokens[j + 2].0 == Str &&
+        tokens[j + 2].1.to_lower() == "foreign_library" {
+        reasons.push("dangerous raw pkgtype foreign_library in unparsed config")
+      }
+    }
+    j += 1
+  }
+}
+
+///|
+fn scan_raw_dsl_dangers(content : String, reasons : Array[String]) -> Unit {
+  let tokens = tokenize_raw_config(content)
+  let n = tokens.length()
+  let mut active_key = ""
+  let mut list_depth = 0
+  for i in 0..<n {
+    let (tk, tv) = tokens[i]
+    let next_is_assign = i + 1 < n &&
+      (tokens[i + 1].0 == Colon || tokens[i + 1].0 == Eq)
+    let next_is_call = i + 1 < n && tokens[i + 1].0 == LParen
+
+    if (tk == Ident || tk == Str) && next_is_assign {
+      let tl = tv.to_lower()
+      active_key = tl
+      if is_dangerous_key(tv) {
+        reasons.push("dangerous raw key '\{tv}' in unparsed config")
+      } else if (tl == "link" || tl == "pkgtype") &&
+        i + 2 < n &&
+        (tokens[i + 2].0 == LBrace || tokens[i + 2].0 == LParen) {
+        let ok = tokens[i + 2].0
+        let ck = if ok == LBrace { RBrace } else { RParen }
+        let end_idx = find_raw_matching_end(tokens, i + 2, ok, ck)
+        scan_raw_container_dangers(tokens, i + 2, end_idx, tl, reasons)
       }
       continue
     }
-    i += 1
+
+    if tk == Ident && next_is_call {
+      let tl = tv.to_lower()
+      active_key = tl
+      if is_dangerous_key(tv) {
+        reasons.push("dangerous raw directive '\{tv}' in unparsed config")
+      } else if tl == "link" || tl == "pkgtype" {
+        let end_idx = find_raw_matching_end(tokens, i + 1, LParen, RParen)
+        scan_raw_container_dangers(tokens, i + 1, end_idx, tl, reasons)
+      }
+      continue
+    }
+
+    if tk == LBracket {
+      list_depth += 1
+    } else if tk == RBracket {
+      if list_depth > 0 {
+        list_depth -= 1
+      }
+      if list_depth == 0 {
+        active_key = ""
+      }
+    } else if tk == Comma && list_depth == 0 {
+      active_key = ""
+    } else if tk == RBrace || tk == RParen {
+      active_key = ""
+    } else if tk == Str {
+      if is_suspicious_flag_string(tv, context_key=active_key) {
+        reasons.push("suspicious flag in unparsed config string: \{tv}")
+      }
+      if list_depth == 0 {
+        active_key = ""
+      }
+    }
   }
 }
 
@@ -467,9 +671,7 @@ pub fn inspect_module_config(
     match parsed {
       Err(err) => {
         errors.push(err.to_string())
-        if is_suspicious_flag_string(content) {
-          reasons.push("suspicious prebuild flag in malformed JSON")
-        }
+        scan_raw_dsl_dangers(content, reasons)
       }
       Ok(jval) =>
         match jval {
@@ -660,9 +862,7 @@ pub fn inspect_package_config(
     match parsed {
       Err(err) => {
         errors.push(err.to_string())
-        if is_suspicious_flag_string(content) {
-          reasons.push("suspicious prebuild flag in malformed JSON")
-        }
+        scan_raw_dsl_dangers(content, reasons)
       }
       Ok(jval) =>
         match jval {

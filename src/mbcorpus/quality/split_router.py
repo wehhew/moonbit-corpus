@@ -46,6 +46,11 @@ from mbcorpus.quality.decontaminate import (
     tokenize_moonbit_for_decontam,
 )
 from mbcorpus.quality.license_gate import evaluate_spdx_expression, load_license_policy
+from mbcorpus.toolchain.config_migrator import (
+    load_json_lenient_or_none,
+    parse_supported_targets_expr,
+    strip_comments_outside_strings,
+)
 from mbcorpus.toolchain.mooncakes_deps import (
     OfflineDepMetadata,
     is_safe_dep_module_name,
@@ -788,12 +793,26 @@ def _is_wasm_self_contained_for_rl(
             if parsed.invalid_specs:
                 return False
             direct_ext_deps.extend(parsed.module_names)
-            scrubbed = re.sub(r"(?m)//[^\n]*", "", f.content)
+            scrubbed = strip_comments_outside_strings(f.content)
             m_sup = _MOD_SUPP_TARGETS_RE.search(scrubbed)
             if m_sup:
-                sup_val = m_sup.group(1).lower()
-                if not re.search(r"(?<!-)\bwasm(?:[-_]gc)?\b", sup_val):
+                enabled_t, is_explicit = parse_supported_targets_expr(m_sup.group(1))
+                if is_explicit and not any(t in ("wasm", "wasm-gc") for t in enabled_t):
                     return False
+            else:
+                m_sup_arr = re.search(
+                    r"(?ms)^[ \t]*supported[_-]targets[ \t]*=[ \t]*\[([^\]]*)\]",
+                    scrubbed,
+                )
+                if m_sup_arr:
+                    arr_items = [
+                        s.strip()
+                        for s in re.findall(r'"([^"\r\n]+)"', m_sup_arr.group(1))
+                        if s.strip()
+                    ]
+                    enabled_t, is_explicit = parse_supported_targets_expr(arr_items)
+                    if is_explicit and not any(t in ("wasm", "wasm-gc") for t in enabled_t):
+                        return False
             m_pref = _MOD_PREF_TARGET_RE.search(scrubbed)
             if m_pref and m_pref.group(1).strip().lower() in _NON_WASM_TARGETS:
                 return False
@@ -803,22 +822,21 @@ def _is_wasm_self_contained_for_rl(
             if parsed_j.invalid_specs:
                 return False
             direct_ext_deps.extend(parsed_j.module_names)
-            try:
-                obj = json.loads(f.content)
-            except json.JSONDecodeError:
-                continue
+            obj = load_json_lenient_or_none(f.content)
             if not isinstance(obj, Mapping):
                 continue
             opts = obj.get("options") if isinstance(obj.get("options"), Mapping) else {}
-            sup_j = str(
-                obj.get("supported-targets")
-                or obj.get("supported_targets")
-                or opts.get("supported-targets")
-                or opts.get("supported_targets")
-                or ""
-            ).lower()
-            if sup_j and not re.search(r"(?<!-)\bwasm(?:[-_]gc)?\b", sup_j):
-                return False
+            sup_j_raw = obj.get("supported-targets")
+            if sup_j_raw is None:
+                sup_j_raw = obj.get("supported_targets")
+            if sup_j_raw is None:
+                sup_j_raw = opts.get("supported-targets")
+            if sup_j_raw is None:
+                sup_j_raw = opts.get("supported_targets")
+            if sup_j_raw is not None:
+                enabled_j, is_explicit_j = parse_supported_targets_expr(sup_j_raw)
+                if is_explicit_j and not any(t in ("wasm", "wasm-gc") for t in enabled_j):
+                    return False
             pref_j = str(
                 obj.get("preferred-target")
                 or obj.get("preferred_target")

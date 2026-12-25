@@ -1844,10 +1844,15 @@ class ProxyTrainingConfig:
                 Path(str(self.mooncakes_cache_dir)),
             )
         if self.allowed_external_deps is not None and not isinstance(self.allowed_external_deps, tuple):
+            raw_allowed = (
+                self.allowed_external_deps.split(",")
+                if isinstance(self.allowed_external_deps, str)
+                else self.allowed_external_deps
+            )
             object.__setattr__(
                 self,
                 "allowed_external_deps",
-                tuple(str(d).strip() for d in self.allowed_external_deps if str(d).strip()),
+                tuple(str(d).strip() for d in raw_allowed if str(d).strip()),
             )
         if self.merged_cache_dir is not None and not isinstance(self.merged_cache_dir, Path):
             object.__setattr__(

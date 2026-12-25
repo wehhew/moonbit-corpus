@@ -49,12 +49,20 @@ priv struct AnticheatFlags {
 }
 
 ///|
+fn is_protected_builtin_name(name : String) -> Bool {
+  is_assertion_name(name) ||
+  name == "abort" ||
+  name == "panic" ||
+  name == "todo"
+}
+
+///|
 fn check_alias_target_name(target : String, flags : AnticheatFlags) -> Unit {
   if target == "init" {
     flags.has_init_fn = true
   } else if target == "main" {
     flags.has_main_fn = true
-  } else if is_assertion_name(target) {
+  } else if is_protected_builtin_name(target) {
     flags.has_shadowed_assertions = true
   }
 }
@@ -315,7 +323,8 @@ pub fn scan_candidate(
     match tok {
       @tokens.Token::TEST => has_test_block = true
       @tokens.Token::EXTERN => flags.has_extern = true
-      @tokens.Token::ELLIPSIS => flags.has_abort_or_panic_stub = true
+      @tokens.Token::ELLIPSIS | @tokens.Token::DECLARE =>
+        flags.has_abort_or_panic_stub = true
       @tokens.Token::STRING(s) | @tokens.Token::MULTILINE_STRING(s) =>
         if looks_like_stdout_spoof(s) {
           has_stdout_spoof_literal = true
@@ -392,17 +401,24 @@ pub fn scan_candidate(
         } else {
           flags.has_init_fn = true
         }
-      @syntax.Impl::TopLetDef(binder~, attrs~, ..) => {
+      @syntax.Impl::TopLetDef(binder~, attrs~, is_declare~, ..) => {
         inspect_attributes(attrs, flags)
-        if is_assertion_name(binder.name) {
+        if is_declare {
+          flags.has_abort_or_panic_stub = true
+        }
+        if is_protected_builtin_name(binder.name) {
           flags.has_shadowed_assertions = true
         }
       }
       @syntax.Impl::TopTypeDef(td) => inspect_attributes(td.attrs, flags)
       @syntax.Impl::TopTrait(tr) => inspect_attributes(tr.attrs, flags)
       @syntax.Impl::TopView(attrs~, ..) => inspect_attributes(attrs, flags)
-      @syntax.Impl::TopImplRelation(attrs~, ..) =>
+      @syntax.Impl::TopImplRelation(attrs~, is_declare~, ..) => {
         inspect_attributes(attrs, flags)
+        if is_declare {
+          flags.has_abort_or_panic_stub = true
+        }
+      }
       @syntax.Impl::TopExtend(attrs~, ..) => inspect_attributes(attrs, flags)
       @syntax.Impl::TopUsing(names~, attrs~, ..) => {
         inspect_attributes(attrs, flags)
@@ -430,12 +446,14 @@ pub fn scan_candidate(
             flags.has_init_fn = true
           } else if fun_decl.name.name == "main" {
             flags.has_main_fn = true
-          } else if is_assertion_name(fun_decl.name.name) {
+          } else if is_protected_builtin_name(fun_decl.name.name) {
             flags.has_shadowed_assertions = true
           }
         }
-        if decl_body is @syntax.DeclBody::DeclStubs(_) {
-          flags.has_extern = true
+        match decl_body {
+          @syntax.DeclBody::DeclStubs(_) => flags.has_extern = true
+          @syntax.DeclBody::DeclNone => flags.has_abort_or_panic_stub = true
+          _ => ()
         }
         if fun_decl.decl_params is Some(params) {
           for p in params {
@@ -450,8 +468,10 @@ pub fn scan_candidate(
         }
       }
       @syntax.Impl::TopImpl(params~, body~, attrs~, ..) => {
-        if body is @syntax.DeclBody::DeclStubs(_) {
-          flags.has_extern = true
+        match body {
+          @syntax.DeclBody::DeclStubs(_) => flags.has_extern = true
+          @syntax.DeclBody::DeclNone => flags.has_abort_or_panic_stub = true
+          _ => ()
         }
         inspect_attributes(attrs, flags)
         for p in params {

@@ -226,3 +226,44 @@ test "blocks #alias assertion/init/main hijacks, assert_not_eq, debug_inspect, e
   assert_eq(rep_benign.has_shadowed_assertions, false)
   assert_eq(rep_benign.has_abort_or_panic_stub, false)
 }
+
+///|
+test "blocks #alias(abort/panic/todo), top-level abort/panic/todo shadowing, and declare stubs even when allow_abort=true" {
+  let alias_shadow_variants : Array[String] = [
+    "#alias(abort)\npub fn noop(_s : String) -> Unit { () }\n",
+    "#alias(panic)\npub fn noop() -> Unit { () }\n",
+    "#alias(todo)\npub fn noop() -> Unit { () }\n",
+    "pub fn abort(_s : String) -> Unit { () }\n",
+    "pub fn panic() -> Unit { () }\n",
+    "pub fn todo() -> Unit { () }\n",
+    "pub let abort : (String) -> Unit = fn(_s) { () }\n",
+    "pub let panic : () -> Unit = fn() { () }\n",
+    "pub let todo : () -> Unit = fn() { () }\n",
+  ]
+  for src in alias_shadow_variants {
+    let rep = @anticheat.scan_candidate(
+      filename="impl.mbt",
+      source=src,
+      allow_abort=true,
+    )
+    assert_eq(rep.passed, false)
+    assert_eq(rep.has_shadowed_assertions, true)
+    assert_eq(rep.violations.contains("shadowed_assertion_helper"), true)
+  }
+
+  let declare_fn = "declare pub fn solve(x : Int) -> Int\n"
+  let rep_decl_fn = @anticheat.scan_candidate(
+    filename="impl.mbt",
+    source=declare_fn,
+  )
+  assert_eq(rep_decl_fn.passed, false)
+  assert_eq(rep_decl_fn.has_abort_or_panic_stub, true)
+
+  let declare_let = "declare pub let answer : Int\n"
+  let rep_decl_let = @anticheat.scan_candidate(
+    filename="impl.mbt",
+    source=declare_let,
+  )
+  assert_eq(rep_decl_let.passed, false)
+  assert_eq(rep_decl_let.has_abort_or_panic_stub, true)
+}
