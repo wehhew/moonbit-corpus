@@ -528,8 +528,8 @@ def test_cpt_tier2_uses_shared_syntax_upgrader_and_preserves_show_consumers(
     assert "assert_eq!" not in res_c.normalized_files["lib.mbt"]
 
     # Case D: Multi-file legacy module with cross-file custom `struct Set` + `derive(Show, Eq)`
-    # and NO `Show` consumer. Fallback 2a must keep `#derive(Debug, Eq)` while reverting only
-    # the colliding `Set::new()` constructor rewrite.
+    # (on both `Set` and a separate `Tag` in `lib.mbt`) and NO `Show` consumer. Fallback 2a must
+    # keep `#derive(Debug, Eq)` while reverting only the colliding `Set::new()` constructor rewrite.
     mod_d = tmp_path / "tier2_custom_set_multifile_keep_debug"
     mod_d.mkdir()
     write_text_lf_nobom(mod_d / "moon.mod.json", '{"name": "acme/t2d", "version": "0.1.0"}\n')
@@ -548,7 +548,12 @@ def test_cpt_tier2_uses_shared_syntax_upgrader_and_preserves_show_consumers(
     write_text_lf_nobom(
         mod_d / "lib.mbt",
         (
+            "pub(all) struct Tag {\n"
+            "  id : Int32\n"
+            "} derive(Show, Eq)\n\n"
             "pub fn empty_bits() -> Int {\n"
+            "  let t : Tag = { id: 0 }\n"
+            "  ignore(t)\n"
             "  Set::new().bits\n"
             "}\n\n"
             'test "custom_set_debug" {\n'
@@ -561,6 +566,8 @@ def test_cpt_tier2_uses_shared_syntax_upgrader_and_preserves_show_consumers(
     assert res_d.quality_tier == "tier2_migrated"
     assert "#derive(Debug, Eq)" in res_d.normalized_files["set.mbt"]
     assert "#derive(Show" not in res_d.normalized_files["set.mbt"]
+    assert "#derive(Debug, Eq)" in res_d.normalized_files["lib.mbt"]
+    assert "#derive(Show" not in res_d.normalized_files["lib.mbt"]
     assert "pub fn Set::new()" in res_d.normalized_files["set.mbt"]
     assert "Set::new().bits" in res_d.normalized_files["lib.mbt"]
     assert "assert_eq!" not in res_d.normalized_files["lib.mbt"]
@@ -602,6 +609,40 @@ def test_cpt_tier2_uses_shared_syntax_upgrader_and_preserves_show_consumers(
     assert "Set::new()" in res_e.normalized_files["lib.mbt"]
     assert "inspect!" not in res_e.normalized_files["lib.mbt"]
 
+    # Verify real MoonBit 1.0 `enumview` (non-generic & generic) and `extenum` fixtures parse
+    # cleanly under `moonbitlang/parser@0.4.11` and do not have their local constructors corrupted.
+    valid_views_src = (
+        "pub enumview Set {\n"
+        "  A\n"
+        "} for Int with view(self) {\n"
+        "  ignore(self)\n"
+        "  A\n"
+        "}\n\n"
+        "pub enumview[T : Eq] Map {\n"
+        "  Empty\n"
+        "  Cons(T, ArrayView[T])\n"
+        "} for ArrayView[T] with map_view(self) {\n"
+        "  match self {\n"
+        "    [] => Empty\n"
+        "    [h, .. t] => Cons(h, t)\n"
+        "  }\n"
+        "}\n\n"
+        "pub extenum HashSet\n"
+        "extenum HashSet += {\n"
+        "  One\n"
+        "}\n"
+        "declare pub extenum Bytes\n\n"
+        "pub fn use_all(n : Int) -> Unit {\n"
+        "  ignore((Set::new(), Map::new(capacity=2), HashSet::new(), Bytes::new(n)))\n"
+        "}\n"
+    )
+    ana_views = live_bridge.analyze_source("valid_views.mbt", valid_views_src)
+    assert ana_views["has_parse_error"] is False
+    rep_views = upgrade_mbt_source_with_report(valid_views_src)
+    assert rep_views.upgraded_source == valid_views_src
+    assert rep_views.changed is False
+    assert rep_views.upgraded_constructors is False
+
 
 def test_cpt_tier2_fallback_sequence_preserves_debug_and_avoids_redundant_checks(
     tmp_path: Path,
@@ -619,8 +660,9 @@ def test_cpt_tier2_fallback_sequence_preserves_debug_and_avoids_redundant_checks
         return mod_dir
 
     class _RecordingRunner:
-        def __init__(self, predicate: Any) -> None:
+        def __init__(self, predicate: Any, *, quarantine_on: Any = None) -> None:
             self._predicate = predicate
+            self._quarantine_on = quarantine_on
             self.seen_states: list[tuple[bool, bool]] = []
 
         def format_module(self, _mod_dir: Path) -> None:
@@ -633,6 +675,12 @@ def test_cpt_tier2_fallback_sequence_preserves_debug_and_avoids_redundant_checks
             has_debug = "#derive(Debug" in set_txt
             rewrote_ctor = "Set([])" in lib_txt
             self.seen_states.append((has_debug, rewrote_ctor))
+            if self._quarantine_on is not None and self._quarantine_on(has_debug, rewrote_ctor):
+                return SimpleNamespace(
+                    passed=False,
+                    quarantined=True,
+                    quarantine_reasons=("mock_hook",),
+                )
             return SimpleNamespace(
                 passed=bool(self._predicate(has_debug, rewrote_ctor)),
                 quarantined=False,
@@ -681,6 +729,30 @@ def test_cpt_tier2_fallback_sequence_preserves_debug_and_avoids_redundant_checks
     assert res3.rejection_reason == "compiler_check_failed"
     assert r3.seen_states == [(False, True), (False, False)]
 
+    # 4. Only `derive(Show)` upgraded (NO constructors): must run Fallback 1 only, skipping 2a & 2b
+    lib_no_ctor = "pub fn const_zero() -> Int { 0 }\n"
+    r4 = _RecordingRunner(lambda _has_debug, _rewrote_ctor: False)
+    res4 = classify_and_normalize_module(
+        _build_mod("seq_show_only_fail", set_with_show, lib_no_ctor),
+        runner=r4,
+    )
+    assert res4.accepted is False
+    assert res4.rejection_reason == "compiler_check_failed"
+    assert r4.seen_states == [(True, False), (False, False)]
+
+    # 5. Quarantine during Fallback 2a must immediately stop and NOT run Fallback 2b
+    r5 = _RecordingRunner(
+        lambda _has_debug, _rewrote_ctor: False,
+        quarantine_on=lambda has_debug, rewrote_ctor: has_debug and (not rewrote_ctor),
+    )
+    res5 = classify_and_normalize_module(
+        _build_mod("seq_quarantine_2a", set_with_show, lib_using_set),
+        runner=r5,
+    )
+    assert res5.accepted is False
+    assert res5.rejection_reason == "quarantined_build_script"
+    assert r5.seen_states == [(True, True), (False, True), (True, False)]
+
 
 def test_syntax_upgrader_preserves_fn_defs_local_types_and_handles_complex_derives_and_puns() -> None:
     # 1. Function definitions (`fn ... Type::new(`) and locally declared custom types MUST NOT be corrupted
@@ -698,9 +770,13 @@ def test_syntax_upgrader_preserves_fn_defs_local_types_and_handles_complex_deriv
     assert rep_defs.upgraded_source == fn_defs
     assert rep_defs.changed is False
 
-    # 1b. Locally declared `enumview` / `extenum` shadowing stdlib types MUST NOT be rewritten
+    # 1b. Locally declared `enumview` (non-generic, generic, multiline), `extenum` (base, extend,
+    #     declare), `trait`, `typealias ... as Alias`, and comment-prefixed decls MUST NOT be rewritten
     enumview_set = (
         "pub enumview Set {\n"
+        "  A\n"
+        "} for Int with view(self) {\n"
+        "  ignore(self)\n"
         "  A\n"
         "}\n"
         "pub fn use_enumview_set() -> Unit {\n"
@@ -712,28 +788,74 @@ def test_syntax_upgrader_preserves_fn_defs_local_types_and_handles_complex_deriv
     assert rep_ev.changed is False
     assert rep_ev.upgraded_constructors is False
 
-    extenum_types = (
-        "pub extenum Set {\n"
-        "  A\n"
+    # Generic `enumview[T]` (both attached and spaced/multiline) puts `[...]` BEFORE type name
+    generic_enumviews = (
+        "pub enumview[T] Set {\n"
+        "  A(T)\n"
+        "} for Array[T] with view(self) {\n"
+        "  A(self[0])\n"
         "}\n"
-        "pub(all) enumview Map {\n"
-        "  B\n"
+        "pub(all) enumview [T : Eq] Map {\n"
+        "  B(T)\n"
+        "} for Array[T] with map_view(self) {\n"
+        "  B(self[0])\n"
         "}\n"
-        "declare pub extenum Bytes {\n"
-        "  C\n"
+        "pub enumview[\n"
+        "  T,\n"
+        "] HashSet {\n"
+        "  C(T)\n"
+        "} for Array[T] with hs_view(self) {\n"
+        "  C(self[0])\n"
         "}\n"
-        "pub fn use_custom_views(n : Int) -> Unit {\n"
-        "  ignore((Set::new(), Map::new(capacity=2), Bytes::new(n)))\n"
+        "pub fn use_generic_views() -> Unit {\n"
+        "  ignore((Set::new(), Map::new(capacity=2), HashSet::new()))\n"
         "}\n"
     )
-    rep_ext = upgrade_mbt_source_with_report(extenum_types)
-    assert rep_ext.upgraded_source == extenum_types
+    rep_gev = upgrade_mbt_source_with_report(generic_enumviews)
+    assert rep_gev.upgraded_source == generic_enumviews
+    assert rep_gev.changed is False
+    assert rep_gev.upgraded_constructors is False
+
+    # Real MoonBit 1.0 `extenum` forms (base, `+=` local extension, `declare`), shorthand,
+    # local `trait`, pre-1.0 `typealias ... as Alias`, and comment-prefixed declarations
+    extenum_and_friends = (
+        "pub extenum Set\n"
+        "extenum Set += {\n"
+        "  A\n"
+        "}\n"
+        "declare pub extenum Bytes\n"
+        "pub trait Map {\n"
+        "  new() -> Self\n"
+        "}\n"
+        "pub typealias @custom.MyHashMap as HashMap\n"
+        "/* local */ pub enumview HashSet { A }\n"
+        "pub fn use_custom_views(n : Int) -> Unit {\n"
+        "  ignore((Set::new(), Map::new(), HashMap::new(), HashSet::new(), Bytes::new(n)))\n"
+        "}\n"
+    )
+    rep_ext = upgrade_mbt_source_with_report(extenum_and_friends)
+    assert rep_ext.upgraded_source == extenum_and_friends
     assert rep_ext.changed is False
     assert rep_ext.upgraded_constructors is False
 
-    # Qualified `@set.Set::new()` is still upgraded even when local `enumview Set` exists
+    # Foreign `extenum @other.Set += { A }` and `typealias Array as MyArray` MUST NOT block stdlib upgrades
+    non_shadowing = (
+        "extenum @other.Set += {\n"
+        "  A\n"
+        "}\n"
+        "pub typealias Array as MyArray\n"
+        "pub fn still_stdlib() -> Unit {\n"
+        "  ignore((Set::new(), Array::new()))\n"
+        "}\n"
+    )
+    rep_non_shadow = upgrade_mbt_source_with_report(non_shadowing)
+    assert rep_non_shadow.changed is True
+    assert "Set([])" in rep_non_shadow.upgraded_source
+    assert "Array(capacity=0)" in rep_non_shadow.upgraded_source
+
+    # Qualified `@set.Set::new()` is still upgraded even when local `enumview[T] Set` exists
     mixed_ev = (
-        "pub enumview Set { A }\n"
+        "pub enumview[T] Set { A(T) } for Array[T] with view(self) { A(self[0]) }\n"
         "pub fn mixed() -> Unit {\n"
         "  ignore((Set::new(), @set.Set::new()))\n"
         "}\n"
@@ -746,15 +868,17 @@ def test_syntax_upgrader_preserves_fn_defs_local_types_and_handles_complex_deriv
     # Commented-out `enumview`/`extenum` must NOT falsely block stdlib constructor upgrades
     decoy_ev = (
         "// pub enumview Set { A }\n"
-        "/* pub extenum Map { B } */\n"
+        "// pub enumview[T] HashSet { A(T) }\n"
+        "/* pub extenum Map */\n"
         "pub fn real_stdlib() -> Unit {\n"
-        "  ignore((Set::new(), Map::new()))\n"
+        "  ignore((Set::new(), Map::new(), HashSet::new()))\n"
         "}\n"
     )
     rep_decoy_ev = upgrade_mbt_source_with_report(decoy_ev)
     assert rep_decoy_ev.changed is True
     assert "Set([])" in rep_decoy_ev.upgraded_source
     assert "Map([])" in rep_decoy_ev.upgraded_source
+    assert "HashSet([])" in rep_decoy_ev.upgraded_source
 
     # 2. Multiline generic struct header, newline before `derive`, multiline tuple struct,
     #    comment line between `}` and `derive`, and inline comment inside `derive(...)`

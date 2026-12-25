@@ -374,13 +374,78 @@ def _find_matching_delim_masked(
 
 _LOCAL_TYPE_DECL_RE = re.compile(
     r"(?m)^[ \t]*(?:pub(?:\([^)\n]*\))?[ \t]+|priv[ \t]+|extern[ \t]+|declare[ \t]+)*"
-    r"(?:struct|enum|enumview|extenum|suberror|type|typealias)[ \t]+([A-Z][A-Za-z0-9_]*)\b"
+    r"(?:struct|enum|enumview(?:[ \t]*\[[^\]\n]*\])?|extenum|suberror|type|typealias|trait|traitalias)"
+    r"[ \t]+([A-Z][A-Za-z0-9_]*)\b"
 )
 
+_UPPER_IDENT_RE = re.compile(r"([A-Z][A-Za-z0-9_]*)\b")
+_ALIAS_AS_TARGET_RE = re.compile(r"\bas[ \t]+([A-Z][A-Za-z0-9_]*)\b")
 
-def _find_locally_declared_types_masked(masked: str) -> set[str]:
-    """Return top-level type names declared in `masked` (to avoid rewriting shadowed user types)."""
-    return {m.group(1) for m in _LOCAL_TYPE_DECL_RE.finditer(masked)}
+
+def _find_locally_declared_types_masked(
+    masked: str,
+    ph_re: re.Pattern[str] | None = None,
+) -> set[str]:
+    """Return top-level type/trait names declared in `masked` (to avoid rewriting shadowed user types).
+
+    Handles `struct`, `enum`, `enumview` (including generic `enumview[T] Name` with type params
+    before the name and multiline `[...]`), `extenum` (local `extenum Set` / `extenum Set += { ... }`
+    without blocking foreign `extenum @pkg.Set += { ... }`), `suberror`, `type`, `trait`,
+    `typealias`/`traitalias` (both `Alias = Target` and pre-1.0 `Target as Alias`), and masked
+    comment placeholders before or between declaration keywords.
+    """
+    ws_ph = rf"(?:[ \t]|{ph_re.pattern})" if ph_re is not None else r"[ \t]"
+    decl_prefix_re = re.compile(
+        rf"(?m)^{ws_ph}*"
+        rf"(?:(?:pub(?:\([^)\n]*\))?|priv|extern|declare){ws_ph}+)*"
+        r"(?P<kw>struct|enum|enumview|extenum|suberror|type|typealias|trait|traitalias)\b"
+    )
+    names: set[str] = set()
+    n = len(masked)
+
+    def _skip_fwd(pos: int, *, allow_newline: bool) -> int:
+        if ph_re is not None:
+            return _skip_ws_and_placeholders_fwd(
+                masked, pos, ph_re, allow_newline=allow_newline
+            )
+        ws = " \t\r\n" if allow_newline else " \t"
+        while pos < n and masked[pos] in ws:
+            pos += 1
+        return pos
+
+    for m in decl_prefix_re.finditer(masked):
+        kw = m.group("kw")
+        scan = _skip_fwd(m.end(), allow_newline=False)
+        if kw == "enumview":
+            if scan < n and masked[scan] == "[":
+                close_br = _find_matching_delim_masked(masked, scan, "[", "]")
+                if close_br == -1:
+                    continue
+                scan = _skip_fwd(close_br + 1, allow_newline=True)
+            elif scan == m.end():
+                continue
+        elif scan == m.end():
+            continue
+
+        if kw in ("typealias", "traitalias"):
+            nl = masked.find("\n", scan)
+            line_tail = masked[scan : n if nl == -1 else nl]
+            if ph_re is not None:
+                line_tail = ph_re.sub(" ", line_tail)
+            as_matches = _ALIAS_AS_TARGET_RE.findall(line_tail)
+            if as_matches:
+                names.update(as_matches)
+            else:
+                m_name = _UPPER_IDENT_RE.match(line_tail.lstrip(" \t"))
+                if m_name:
+                    names.add(m_name.group(1))
+            continue
+
+        m_name = _UPPER_IDENT_RE.match(masked, scan)
+        if m_name:
+            names.add(m_name.group(1))
+
+    return names
 
 
 def _skip_ws_and_placeholders_back(
@@ -730,7 +795,7 @@ def upgrade_mbt_source_with_report(
     # 3. Upgrade deprecated 1.0 stdlib constructors (never mutating `fn ... Type::new(` defs
     #    or locally declared user types with the same name)
     if upgrade_constructors:
-        local_types = _find_locally_declared_types_masked(masked)
+        local_types = _find_locally_declared_types_masked(masked, ph_re)
         ctor_rules: tuple[tuple[str, str, str | None, str, str], ...] = (
             (
                 "array_new",
