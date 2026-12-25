@@ -14,6 +14,7 @@ from mbcorpus.toolchain.config_migrator import (
 )
 from mbcorpus.toolchain.snippet_pool import SnippetEvalResult, SnippetSandboxPool
 from mbcorpus.toolchain.syntax_upgrader import (
+    SyntaxUpgradeResult,
     upgrade_mbt_source_for_1_0 as _shared_upgrade_mbt_source_for_1_0,
     upgrade_mbt_source_with_report as _shared_upgrade_mbt_source_with_report,
 )
@@ -52,12 +53,13 @@ class SafeSyntaxMigrator:
             upgrade_legacy_assertions=upgrade_legacy_assertions,
         )
 
-    def migrate_source_text(
+    def migrate_source_text_with_report(
         self,
         source: str,
         *,
         upgrade_derive_show: bool = False,
-    ) -> tuple[str, bool, list[str]]:
+        upgrade_constructors: bool = True,
+    ) -> tuple[str, bool, list[str], SyntaxUpgradeResult]:
         clean = source.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
         res = self.bridge.migrate_assertions(clean)
         after_macros = str(res["migrated_source"])
@@ -65,12 +67,28 @@ class SafeSyntaxMigrator:
             after_macros,
             upgrade_derive_show=upgrade_derive_show,
             upgrade_legacy_assertions=False,
+            upgrade_constructors=upgrade_constructors,
         )
         return (
             up.upgraded_source,
             bool(res["changed"] or up.changed),
             list(res.get("replaced_macros", [])),
+            up,
         )
+
+    def migrate_source_text(
+        self,
+        source: str,
+        *,
+        upgrade_derive_show: bool = False,
+        upgrade_constructors: bool = True,
+    ) -> tuple[str, bool, list[str]]:
+        migrated, changed, macros, _ = self.migrate_source_text_with_report(
+            source,
+            upgrade_derive_show=upgrade_derive_show,
+            upgrade_constructors=upgrade_constructors,
+        )
+        return migrated, changed, macros
 
     @staticmethod
     def sanitize_moon_mod_text(mod_text: str) -> str:

@@ -205,6 +205,7 @@ class SyntaxUpgradeResult:
     applied_rules: tuple[str, ...] = ()
     replaced_macros: tuple[str, ...] = ()
     upgraded_derive_show: bool = False
+    upgraded_constructors: bool = False
 
 
 def _normalize_lf(text: str) -> str:
@@ -309,7 +310,12 @@ def _mask_non_code_segments(source: str) -> tuple[str, list[str], str]:
             continue
 
         # Byte-prefixed string/char literals `b"..."` / `b'...'`
-        if ch == "b" and i + 1 < n and source[i + 1] in ('"', "'"):
+        if (
+            ch == "b"
+            and (i == 0 or not (source[i - 1].isalnum() or source[i - 1] == "_"))
+            and i + 1 < n
+            and source[i + 1] in ('"', "'")
+        ):
             if source[i + 1] == '"':
                 end = _scan_double_quoted_string_end(source, i + 1)
             else:
@@ -346,19 +352,103 @@ def _unmask_non_code_segments(masked: str, saved: list[str], sentinel: str) -> s
     return pat.sub(lambda m: saved[int(m.group(1))], masked)
 
 
-def _find_matching_brace_masked(text: str, open_idx: int) -> int:
-    """Locate matching `}` for `text[open_idx] == '{'` on already-masked code."""
+def _find_matching_delim_masked(
+    text: str,
+    open_idx: int,
+    open_ch: str,
+    close_ch: str,
+) -> int:
+    """Locate matching closing delimiter for `text[open_idx] == open_ch` on masked code."""
     depth = 0
     n = len(text)
     for i in range(open_idx, n):
         ch = text[i]
-        if ch == "{":
+        if ch == open_ch:
             depth += 1
-        elif ch == "}":
+        elif ch == close_ch:
             depth -= 1
             if depth == 0:
                 return i
     return -1
+
+
+_LOCAL_TYPE_DECL_RE = re.compile(
+    r"(?m)^[ \t]*(?:pub(?:\([^)\n]*\))?[ \t]+|priv[ \t]+|extern[ \t]+|declare[ \t]+)*"
+    r"(?:struct|enum|suberror|type|typealias)[ \t]+([A-Z][A-Za-z0-9_]*)\b"
+)
+
+
+def _find_locally_declared_types_masked(masked: str) -> set[str]:
+    """Return top-level type names declared in `masked` (to avoid rewriting shadowed user types)."""
+    return {m.group(1) for m in _LOCAL_TYPE_DECL_RE.finditer(masked)}
+
+
+def _skip_ws_and_placeholders_back(
+    masked: str,
+    pos: int,
+    sentinel: str,
+) -> int:
+    """Move `pos` backwards past whitespace and masked comment placeholders."""
+    while pos > 0:
+        if masked[pos - 1] in " \t\r\n":
+            pos -= 1
+            continue
+        if masked[pos - 1] == "\ue001":
+            s_idx = masked.rfind(sentinel, 0, pos)
+            if s_idx != -1 and masked[s_idx + len(sentinel) : pos - 1].isdigit():
+                pos = s_idx
+                continue
+        break
+    return pos
+
+
+def _is_fn_decl_target_masked(
+    masked: str,
+    match_start: int,
+    sentinel: str,
+) -> bool:
+    """Return True if `masked[match_start:]` is the name in a `fn ... Type::new(` declaration."""
+    pos = _skip_ws_and_placeholders_back(masked, match_start, sentinel)
+    # Handle generic parameter list `fn[T : Eq] Type::new(...)`
+    if pos > 0 and masked[pos - 1] == "]":
+        depth = 0
+        j = pos - 1
+        while j >= 0:
+            if masked[j] == "]":
+                depth += 1
+            elif masked[j] == "[":
+                depth -= 1
+                if depth == 0:
+                    pos = _skip_ws_and_placeholders_back(masked, j, sentinel)
+                    break
+            j -= 1
+    if pos >= 2 and masked[pos - 2 : pos] == "fn":
+        before = pos - 3
+        if before < 0 or not (masked[before].isalnum() or masked[before] == "_"):
+            return True
+    return False
+
+
+def _skip_ws_and_placeholders_fwd(
+    masked: str,
+    pos: int,
+    ph_re: re.Pattern[str],
+    *,
+    allow_newline: bool = True,
+) -> int:
+    """Advance `pos` past whitespace and masked comment placeholders."""
+    n = len(masked)
+    ws = " \t\r\n" if allow_newline else " \t"
+    while pos < n:
+        if masked[pos] in ws:
+            pos += 1
+            continue
+        m_ph = ph_re.match(masked, pos)
+        if m_ph:
+            pos = m_ph.end()
+            continue
+        break
+    return pos
 
 
 def normalize_derive_trait_list(
@@ -384,8 +474,16 @@ def normalize_derive_trait_list(
     return ", ".join(out)
 
 
-def _rewrite_bytes_new_calls_masked(masked: str) -> tuple[str, bool]:
+def _rewrite_bytes_new_calls_masked(
+    masked: str,
+    *,
+    local_types: set[str],
+    sentinel: str,
+) -> tuple[str, bool]:
     """Upgrade single-argument `Bytes::new(len)` -> `Bytes::make(len, b'\\x00')` on masked code."""
+    if "Bytes" in local_types:
+        return masked, False
+
     pieces: list[str] = []
     cursor = 0
     changed = False
@@ -394,12 +492,15 @@ def _rewrite_bytes_new_calls_masked(masked: str) -> tuple[str, bool]:
     for m in _BYTES_NEW_CALL_RE.finditer(masked):
         if m.start() < cursor:
             continue
+        if _is_fn_decl_target_masked(masked, m.start(), sentinel):
+            continue
         open_p = m.end() - 1
         p_dep = 0
         b_dep = 0
         c_dep = 0
         close_p = -1
-        has_top_comma = False
+        top_commas: list[int] = []
+        has_top_colon = False
         for i in range(open_p, n):
             ch = masked[i]
             if ch == "(":
@@ -417,13 +518,27 @@ def _rewrite_bytes_new_calls_masked(masked: str) -> tuple[str, bool]:
                 c_dep += 1
             elif ch == "}" and c_dep > 0:
                 c_dep -= 1
-            elif ch == "," and p_dep == 1 and b_dep == 0 and c_dep == 0:
-                has_top_comma = True
-        if close_p == -1 or has_top_comma:
+            elif p_dep == 1 and b_dep == 0 and c_dep == 0:
+                if ch == ",":
+                    top_commas.append(i)
+                elif ch == ":" and not (
+                    (i + 1 < n and masked[i + 1] == ":") or (i > open_p and masked[i - 1] == ":")
+                ):
+                    has_top_colon = True
+        if close_p == -1 or has_top_colon:
             continue
-        arg = masked[open_p + 1 : close_p].strip()
-        if not arg:
+        # Allow a single argument with optional trailing comma (`Bytes::new(n,)`), skip >=2 args
+        arg_parts: list[str] = []
+        seg_start = open_p + 1
+        for c_pos in top_commas:
+            arg_parts.append(masked[seg_start:c_pos].strip())
+            seg_start = c_pos + 1
+        tail_part = masked[seg_start:close_p].strip()
+        if tail_part:
+            arg_parts.append(tail_part)
+        if len(arg_parts) != 1 or not arg_parts[0]:
             continue
+        arg = arg_parts[0]
         pieces.append(masked[cursor : m.start()])
         pieces.append(f"Bytes::make({arg}, b'\\x00')")
         cursor = close_p + 1
@@ -440,20 +555,22 @@ def upgrade_mbt_source_with_report(
     *,
     upgrade_derive_show: bool = True,
     upgrade_legacy_assertions: bool = True,
+    upgrade_constructors: bool = True,
 ) -> SyntaxUpgradeResult:
     """Apply deterministic MoonBit pre-1.0 -> 1.0 syntax upgrades safely outside comments/strings:
 
-    1. Trailing `} derive(...)` and single-line `type/struct/enum/suberror ... derive(...)` ->
-       prefix `#derive(...)` (`[0027]`).
+    1. Trailing `} derive(...)`, multiline/tuple type `derive(...)`, and single-line
+       `type/struct/enum/suberror ... derive(...)` -> prefix `#derive(...)` (`[0027]`).
     2. Optional `Show` -> `Debug` inside `#derive(...)` / `derive(...)` (`[0027]`, deduplicated
        when `Debug` or `@debug.Debug` is already present).
-    3. Deprecated MoonBit 1.0 stdlib constructors (`[0020]`):
+    3. Deprecated MoonBit 1.0 stdlib constructors (`[0020]`) — skipping `fn ... Type::new(`
+       declarations and locally shadowed custom types:
        - `Array::new()` -> `Array(capacity=0)`
-       - `Array::new(capacity=...)` / `Array::new(size_hint=...)` -> `Array(capacity=...)`
-       - `StringBuilder::new(size_hint=...)` / `StringBuilder(size_hint=...)` ->
+       - `Array::new(capacity=...)` / `Array::new(size_hint=...)` / `size_hint~` / `capacity~`
+       - `StringBuilder::new(size_hint=...)` / `StringBuilder(size_hint=...)` / `size_hint~` ->
          `StringBuilder(capacity=...)`
        - `StringBuilder::new(...)` -> `StringBuilder(...)`
-       - `Map::new()` -> `Map([])`, `Map::new(capacity=...)` -> `Map([], capacity=...)`
+       - `Map::new()` -> `Map([])`, `Map::new(capacity=...)` / `capacity~`
        - `HashMap::new(...)` -> `HashMap([], ...)` (preserving `@hashmap.` if present)
        - `HashSet::new(...)` -> `HashSet([], ...)` (preserving `@hashset.` if present)
        - `Set::new(...)` -> `Set([], ...)` (preserving `@set.` if present)
@@ -464,24 +581,32 @@ def upgrade_mbt_source_with_report(
     norm = _normalize_lf(source)
     masked, saved, sentinel = _mask_non_code_segments(norm)
     ph_tail_re = re.escape(sentinel) + r"\d+\ue001"
+    ph_re = re.compile(ph_tail_re)
 
     applied: list[str] = []
     replaced_macros: list[str] = []
     upgraded_derive_show = False
+    upgraded_constructors = False
 
     def _record(rule: str) -> None:
         if rule not in applied:
             applied.append(rule)
 
+    def _clean_derive_traits(raw_list: str) -> str | None:
+        cleaned = ph_re.sub(" ", raw_list)
+        if not re.fullmatch(r"[A-Za-z0-9_@.,:\s]+", cleaned):
+            return None
+        return cleaned
+
     # 1. Upgrade `Show` -> `Debug` inside any `#derive(...)` or `derive(...)` clause
     if upgrade_derive_show and "derive" in masked:
         def _sub_derive_show(m: re.Match[str]) -> str:
             nonlocal upgraded_derive_show
-            raw_list = m.group(2)
-            if not re.fullmatch(r"[A-Za-z0-9_@.,:\s]+", raw_list):
+            cleaned = _clean_derive_traits(m.group(2))
+            if cleaned is None:
                 return m.group(0)
-            norm_list = normalize_derive_trait_list(raw_list, upgrade_show_to_debug=True)
-            if norm_list != normalize_derive_trait_list(raw_list, upgrade_show_to_debug=False):
+            norm_list = normalize_derive_trait_list(cleaned, upgrade_show_to_debug=True)
+            if norm_list != normalize_derive_trait_list(cleaned, upgrade_show_to_debug=False):
                 upgraded_derive_show = True
                 _record("derive_show_to_debug")
                 return f"{m.group(1)}({norm_list})"
@@ -493,17 +618,21 @@ def upgrade_mbt_source_with_report(
             masked,
         )
 
-    # 2. Rewrite trailing `} derive(...)` / single-line `... derive(...)` on top-level type decls
+    # 2. Rewrite trailing `derive(...)` on top-level type decls (single-line, multiline header,
+    #    tuple struct, newline-separated `derive`, and comments between `}`/`)` and `derive`)
     if "derive" in masked:
         pieces: list[str] = []
         cursor = 0
         n = len(masked)
         trailing_derive_re = re.compile(
-            rf"([ \t]*derive[ \t]*\(([^()]*)\))((?:[ \t]*(?:{ph_tail_re})|[ \t])*)(?=\n|$)"
+            rf"(?P<between>(?:[ \t\n]|{ph_tail_re})*)derive[ \t]*\((?P<traits>[^()]*)\)"
+            rf"(?P<after>(?:[ \t]*(?:{ph_tail_re})|[ \t])*)(?=\n|$)"
         )
         single_line_split_re = re.compile(
             rf"^(?P<code>.*?)(?P<trailing>(?:[ \t]*(?:{ph_tail_re}))*[ \t]*)$"
         )
+        ident_re = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+
         for m in _TOP_TYPE_DECL_START_RE.finditer(masked):
             if m.start() < cursor:
                 continue
@@ -513,130 +642,284 @@ def upgrade_mbt_source_with_report(
             if decl_nl == -1:
                 decl_nl = n
 
-            header_slice = masked[m.end() : decl_nl]
-            rel_brace = header_slice.find("{")
-            if rel_brace != -1:
-                open_b = m.end() + rel_brace
-                close_b = _find_matching_brace_masked(masked, open_b)
-                if close_b != -1:
-                    m_tr = trailing_derive_re.match(masked, close_b + 1)
-                    if m_tr:
-                        raw_tr = m_tr.group(2)
+            # Locate type name + optional generic `[...]` + optional `{...}` or `(...)` body
+            scan = _skip_ws_and_placeholders_fwd(masked, m.end(), ph_re, allow_newline=False)
+            m_name = ident_re.match(masked, scan)
+            body_end = -1
+            if m_name:
+                scan = _skip_ws_and_placeholders_fwd(
+                    masked, m_name.end(), ph_re, allow_newline=False
+                )
+                if scan < n and masked[scan] == "[":
+                    close_br = _find_matching_delim_masked(masked, scan, "[", "]")
+                    if close_br != -1:
+                        scan = _skip_ws_and_placeholders_fwd(
+                            masked, close_br + 1, ph_re, allow_newline=True
+                        )
+                if scan < n and masked[scan] == "{":
+                    close_b = _find_matching_delim_masked(masked, scan, "{", "}")
+                    if close_b != -1:
+                        body_end = close_b + 1
+                elif scan < n and masked[scan] == "(":
+                    close_p = _find_matching_delim_masked(masked, scan, "(", ")")
+                    if close_p != -1:
+                        body_end = close_p + 1
+                elif scan < n and masked[scan] == "=":
+                    # Type alias `type Alias = ...`: never has trailing derive
+                    continue
+
+            if body_end != -1:
+                m_tr = trailing_derive_re.match(masked, body_end)
+                if m_tr:
+                    cleaned_tr = _clean_derive_traits(m_tr.group("traits"))
+                    if cleaned_tr is not None:
                         norm_tr = normalize_derive_trait_list(
-                            raw_tr,
+                            cleaned_tr,
                             upgrade_show_to_debug=upgrade_derive_show,
                         )
-                        if upgrade_derive_show and norm_tr != normalize_derive_trait_list(
-                            raw_tr, upgrade_show_to_debug=False
-                        ):
-                            upgraded_derive_show = True
-                        trailing_comment = m_tr.group(3)
-                        pieces.append(masked[cursor:line_start])
-                        pieces.append(
-                            f"{indent}#derive({norm_tr})\n{masked[line_start : close_b + 1]}{trailing_comment}"
-                        )
-                        cursor = m_tr.end()
-                        _record("trailing_derive_to_attr")
-                        continue
+                        if norm_tr:
+                            if upgrade_derive_show and norm_tr != normalize_derive_trait_list(
+                                cleaned_tr, upgrade_show_to_debug=False
+                            ):
+                                upgraded_derive_show = True
+                                _record("derive_show_to_debug")
+                            between = m_tr.group("between")
+                            between_kept = between.rstrip(" \t\n") if sentinel in between else ""
+                            after = m_tr.group("after")
+                            pieces.append(masked[cursor:line_start])
+                            pieces.append(
+                                f"{indent}#derive({norm_tr})\n"
+                                f"{masked[line_start:body_end]}{between_kept}{after}"
+                            )
+                            cursor = m_tr.end()
+                            _record("trailing_derive_to_attr")
+                            continue
             else:
+                # Single-line bodyless declaration (e.g. `pub suberror Boom Int derive(Show)`)
                 decl_line = masked[line_start:decl_nl]
                 m_split = single_line_split_re.match(decl_line)
                 code_part = m_split.group("code") if m_split else decl_line
                 trailing_part = m_split.group("trailing") if m_split else ""
                 m_sl = re.search(r"[ \t]+derive[ \t]*\(([^()\n]*)\)[ \t]*$", code_part)
                 if m_sl:
-                    raw_tr = m_sl.group(1)
-                    norm_tr = normalize_derive_trait_list(
-                        raw_tr,
-                        upgrade_show_to_debug=upgrade_derive_show,
-                    )
-                    if upgrade_derive_show and norm_tr != normalize_derive_trait_list(
-                        raw_tr, upgrade_show_to_debug=False
-                    ):
-                        upgraded_derive_show = True
-                    clean_decl = code_part[: m_sl.start()].rstrip()
-                    if trailing_part.strip():
-                        clean_decl = f"{clean_decl}  {trailing_part.strip()}"
-                    pieces.append(masked[cursor:line_start])
-                    pieces.append(f"{indent}#derive({norm_tr})\n{clean_decl}")
-                    cursor = decl_nl
-                    _record("trailing_derive_to_attr")
-                    continue
+                    cleaned_tr = _clean_derive_traits(m_sl.group(1))
+                    if cleaned_tr is not None:
+                        norm_tr = normalize_derive_trait_list(
+                            cleaned_tr,
+                            upgrade_show_to_debug=upgrade_derive_show,
+                        )
+                        if norm_tr:
+                            if upgrade_derive_show and norm_tr != normalize_derive_trait_list(
+                                cleaned_tr, upgrade_show_to_debug=False
+                            ):
+                                upgraded_derive_show = True
+                                _record("derive_show_to_debug")
+                            clean_decl = code_part[: m_sl.start()].rstrip()
+                            if trailing_part.strip():
+                                clean_decl = f"{clean_decl}  {trailing_part.strip()}"
+                            pieces.append(masked[cursor:line_start])
+                            pieces.append(f"{indent}#derive({norm_tr})\n{clean_decl}")
+                            cursor = decl_nl
+                            _record("trailing_derive_to_attr")
+                            continue
 
         if cursor > 0:
             pieces.append(masked[cursor:])
             masked = "".join(pieces)
 
-    # 3. Upgrade deprecated 1.0 stdlib constructors
-    ctor_rules: tuple[tuple[str, str, str], ...] = (
-        ("array_new", r"(?<!\.)\bArray::new[ \t]*\([ \t]*\)", "Array(capacity=0)"),
-        (
-            "array_new",
-            r"(?<!\.)\bArray::new[ \t]*\(\s*(?:capacity|size_hint)[ \t]*=",
-            "Array(capacity=",
-        ),
-        (
-            "string_builder_new",
-            r"(?<!\.)\bStringBuilder::new[ \t]*\(\s*size_hint[ \t]*=",
-            "StringBuilder(capacity=",
-        ),
-        (
-            "string_builder_new",
-            r"(?<!\.)\bStringBuilder::new[ \t]*\(",
-            "StringBuilder(",
-        ),
-        (
-            "string_builder_size_hint",
-            r"(?<!\.)\bStringBuilder[ \t]*\(\s*size_hint[ \t]*=",
-            "StringBuilder(capacity=",
-        ),
-        ("map_new", r"(?<!\.)\bMap::new[ \t]*\([ \t]*\)", "Map([])"),
-        (
-            "map_new",
-            r"(?<!\.)\bMap::new[ \t]*\(\s*capacity[ \t]*=",
-            "Map([], capacity=",
-        ),
-        (
-            "hashmap_new",
-            r"(?:(?<!\.)|(?<=@hashmap\.))\bHashMap::new[ \t]*\([ \t]*\)",
-            "HashMap([])",
-        ),
-        (
-            "hashmap_new",
-            r"(?:(?<!\.)|(?<=@hashmap\.))\bHashMap::new[ \t]*\(\s*capacity[ \t]*=",
-            "HashMap([], capacity=",
-        ),
-        (
-            "hashset_new",
-            r"(?:(?<!\.)|(?<=@hashset\.))\bHashSet::new[ \t]*\([ \t]*\)",
-            "HashSet([])",
-        ),
-        (
-            "hashset_new",
-            r"(?:(?<!\.)|(?<=@hashset\.))\bHashSet::new[ \t]*\(\s*capacity[ \t]*=",
-            "HashSet([], capacity=",
-        ),
-        (
-            "set_new",
-            r"(?:(?<!\.)|(?<=@set\.))\bSet::new[ \t]*\([ \t]*\)",
-            "Set([])",
-        ),
-        (
-            "set_new",
-            r"(?:(?<!\.)|(?<=@set\.))\bSet::new[ \t]*\(\s*capacity[ \t]*=",
-            "Set([], capacity=",
-        ),
-    )
-    for rule_name, pattern, repl in ctor_rules:
-        updated, cnt = re.subn(pattern, repl, masked)
-        if cnt > 0:
-            masked = updated
-            _record(rule_name)
+    # 3. Upgrade deprecated 1.0 stdlib constructors (never mutating `fn ... Type::new(` defs
+    #    or locally declared user types with the same name)
+    if upgrade_constructors:
+        local_types = _find_locally_declared_types_masked(masked)
+        ctor_rules: tuple[tuple[str, str, str | None, str, str], ...] = (
+            (
+                "array_new",
+                "Array",
+                None,
+                r"(?<!\.)\bArray::new[ \t]*\([ \t]*\)",
+                "Array(capacity=0)",
+            ),
+            (
+                "array_new",
+                "Array",
+                None,
+                r"(?<!\.)\bArray::new[ \t]*\(\s*size_hint~(?=[ \t]*[,)])",
+                "Array(capacity=size_hint",
+            ),
+            (
+                "array_new",
+                "Array",
+                None,
+                r"(?<!\.)\bArray::new[ \t]*\(\s*capacity~(?=[ \t]*[,)])",
+                "Array(capacity~",
+            ),
+            (
+                "array_new",
+                "Array",
+                None,
+                r"(?<!\.)\bArray::new[ \t]*\(\s*(?:capacity|size_hint)[ \t]*=",
+                "Array(capacity=",
+            ),
+            (
+                "string_builder_new",
+                "StringBuilder",
+                None,
+                r"(?<!\.)\bStringBuilder::new[ \t]*\(\s*size_hint~(?=[ \t]*[,)])",
+                "StringBuilder(capacity=size_hint",
+            ),
+            (
+                "string_builder_new",
+                "StringBuilder",
+                None,
+                r"(?<!\.)\bStringBuilder::new[ \t]*\(\s*size_hint[ \t]*=",
+                "StringBuilder(capacity=",
+            ),
+            (
+                "string_builder_new",
+                "StringBuilder",
+                None,
+                r"(?<!\.)\bStringBuilder::new[ \t]*\(",
+                "StringBuilder(",
+            ),
+            (
+                "string_builder_size_hint",
+                "StringBuilder",
+                None,
+                r"(?<!\.)\bStringBuilder[ \t]*\(\s*size_hint~(?=[ \t]*[,)])",
+                "StringBuilder(capacity=size_hint",
+            ),
+            (
+                "string_builder_size_hint",
+                "StringBuilder",
+                None,
+                r"(?<!\.)\bStringBuilder[ \t]*\(\s*size_hint[ \t]*=",
+                "StringBuilder(capacity=",
+            ),
+            (
+                "map_new",
+                "Map",
+                None,
+                r"(?<!\.)\bMap::new[ \t]*\([ \t]*\)",
+                "Map([])",
+            ),
+            (
+                "map_new",
+                "Map",
+                None,
+                r"(?<!\.)\bMap::new[ \t]*\(\s*capacity~(?=[ \t]*[,)])",
+                "Map([], capacity~",
+            ),
+            (
+                "map_new",
+                "Map",
+                None,
+                r"(?<!\.)\bMap::new[ \t]*\(\s*capacity[ \t]*=",
+                "Map([], capacity=",
+            ),
+            (
+                "hashmap_new",
+                "HashMap",
+                "@hashmap.",
+                r"(?:(?<!\.)|(?<=@hashmap\.))\bHashMap::new[ \t]*\([ \t]*\)",
+                "HashMap([])",
+            ),
+            (
+                "hashmap_new",
+                "HashMap",
+                "@hashmap.",
+                r"(?:(?<!\.)|(?<=@hashmap\.))\bHashMap::new[ \t]*\(\s*capacity~(?=[ \t]*[,)])",
+                "HashMap([], capacity~",
+            ),
+            (
+                "hashmap_new",
+                "HashMap",
+                "@hashmap.",
+                r"(?:(?<!\.)|(?<=@hashmap\.))\bHashMap::new[ \t]*\(\s*capacity[ \t]*=",
+                "HashMap([], capacity=",
+            ),
+            (
+                "hashset_new",
+                "HashSet",
+                "@hashset.",
+                r"(?:(?<!\.)|(?<=@hashset\.))\bHashSet::new[ \t]*\([ \t]*\)",
+                "HashSet([])",
+            ),
+            (
+                "hashset_new",
+                "HashSet",
+                "@hashset.",
+                r"(?:(?<!\.)|(?<=@hashset\.))\bHashSet::new[ \t]*\(\s*capacity~(?=[ \t]*[,)])",
+                "HashSet([], capacity~",
+            ),
+            (
+                "hashset_new",
+                "HashSet",
+                "@hashset.",
+                r"(?:(?<!\.)|(?<=@hashset\.))\bHashSet::new[ \t]*\(\s*capacity[ \t]*=",
+                "HashSet([], capacity=",
+            ),
+            (
+                "set_new",
+                "Set",
+                "@set.",
+                r"(?:(?<!\.)|(?<=@set\.))\bSet::new[ \t]*\([ \t]*\)",
+                "Set([])",
+            ),
+            (
+                "set_new",
+                "Set",
+                "@set.",
+                r"(?:(?<!\.)|(?<=@set\.))\bSet::new[ \t]*\(\s*capacity~(?=[ \t]*[,)])",
+                "Set([], capacity~",
+            ),
+            (
+                "set_new",
+                "Set",
+                "@set.",
+                r"(?:(?<!\.)|(?<=@set\.))\bSet::new[ \t]*\(\s*capacity[ \t]*=",
+                "Set([], capacity=",
+            ),
+        )
+        for rule_name, type_name, allow_pkg_prefix, pattern, repl in ctor_rules:
+            rule_changed = False
 
-    if "Bytes::new" in masked:
-        masked, bytes_changed = _rewrite_bytes_new_calls_masked(masked)
-        if bytes_changed:
-            _record("bytes_new")
+            def _sub_ctor(
+                m: re.Match[str],
+                *,
+                _src: str = masked,
+                _tname: str = type_name,
+                _pkg: str | None = allow_pkg_prefix,
+                _repl: str = repl,
+            ) -> str:
+                nonlocal rule_changed
+                is_qualified = bool(
+                    _pkg is not None
+                    and m.start() >= len(_pkg)
+                    and _src[m.start() - len(_pkg) : m.start()] == _pkg
+                )
+                if not is_qualified:
+                    if _tname in local_types:
+                        return m.group(0)
+                    if _is_fn_decl_target_masked(_src, m.start(), sentinel):
+                        return m.group(0)
+                rule_changed = True
+                return _repl
+
+            updated = re.sub(pattern, _sub_ctor, masked)
+            if rule_changed:
+                masked = updated
+                upgraded_constructors = True
+                _record(rule_name)
+
+        if "Bytes::new" in masked:
+            masked, bytes_changed = _rewrite_bytes_new_calls_masked(
+                masked,
+                local_types=local_types,
+                sentinel=sentinel,
+            )
+            if bytes_changed:
+                upgraded_constructors = True
+                _record("bytes_new")
 
     # 4. Optional legacy assertion bang macros (`assert_eq!`, `assert_not_eq!`, `inspect!`, etc.)
     if upgrade_legacy_assertions and "!" in masked:
@@ -655,6 +938,7 @@ def upgrade_mbt_source_with_report(
         applied_rules=tuple(applied),
         replaced_macros=tuple(replaced_macros),
         upgraded_derive_show=upgraded_derive_show,
+        upgraded_constructors=upgraded_constructors,
     )
 
 
@@ -663,12 +947,14 @@ def upgrade_mbt_source_for_1_0(
     *,
     upgrade_derive_show: bool = True,
     upgrade_legacy_assertions: bool = True,
+    upgrade_constructors: bool = True,
 ) -> str:
     """Return deterministically upgraded MoonBit 1.0 source text (comment/string safe)."""
     return upgrade_mbt_source_with_report(
         source,
         upgrade_derive_show=upgrade_derive_show,
         upgrade_legacy_assertions=upgrade_legacy_assertions,
+        upgrade_constructors=upgrade_constructors,
     ).upgraded_source
 
 

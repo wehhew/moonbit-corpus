@@ -131,6 +131,76 @@ fn clean_docstring(doc : @syntax.DocString) -> String {
 }
 
 ///|
+fn extract_let_header_slice(raw_decl : String) -> String {
+  let mut depth_paren = 0
+  let mut depth_brack = 0
+  let mut depth_brace = 0
+  let mut in_str = false
+  let mut in_char = false
+  let mut in_line_comment = false
+  let mut escaped = false
+  let chars = raw_decl.to_array()
+  let n = chars.length()
+  let mut cut_u16 = raw_decl.length()
+  let mut u16_pos = 0
+  for i in 0..<n {
+    let ch = chars[i]
+    let step = if ch.to_int() > 0xFFFF { 2 } else { 1 }
+    if in_line_comment {
+      if ch == '\n' {
+        in_line_comment = false
+      }
+    } else if in_str {
+      if escaped {
+        escaped = false
+      } else if ch == '\\' {
+        escaped = true
+      } else if ch == '"' {
+        in_str = false
+      }
+    } else if in_char {
+      if escaped {
+        escaped = false
+      } else if ch == '\\' {
+        escaped = true
+      } else if ch == '\'' || ch == '\n' {
+        in_char = false
+      }
+    } else if ch == '/' && i + 1 < n && chars[i + 1] == '/' {
+      in_line_comment = true
+    } else if ch == '"' {
+      in_str = true
+    } else if ch == '\'' {
+      in_char = true
+    } else if ch == '(' {
+      depth_paren += 1
+    } else if ch == ')' && depth_paren > 0 {
+      depth_paren -= 1
+    } else if ch == '[' {
+      depth_brack += 1
+    } else if ch == ']' && depth_brack > 0 {
+      depth_brack -= 1
+    } else if ch == '{' {
+      depth_brace += 1
+    } else if ch == '}' && depth_brace > 0 {
+      depth_brace -= 1
+    } else if depth_paren == 0 &&
+      depth_brack == 0 &&
+      depth_brace == 0 &&
+      ch == '=' {
+      let next_is_op = i + 1 < n &&
+        (chars[i + 1] == '=' || chars[i + 1] == '>' || chars[i + 1] == '~')
+      if !next_is_op {
+        cut_u16 = u16_pos
+        break
+      }
+    }
+    u16_pos += step
+  }
+  raw_decl[:cut_u16].trim(chars=" \t\r\n").to_owned()
+}
+
+///|
 fn extract_header_slice(raw_decl : String) -> String {
   let mut depth_paren = 0
   let mut depth_brack = 0
@@ -355,10 +425,45 @@ fn is_token_for_in_header(
         if p_dep == 0 && b_dep == 0 {
           return true
         }
-      @tokens.Token::EQUAL
-      | @tokens.Token::SEMI(_)
-      | @tokens.Token::LBRACE
-      | @tokens.Token::EOF =>
+      @tokens.Token::LBRACE =>
+        if p_dep == 0 && b_dep == 0 {
+          // Handle struct destructuring patterns like `for { a, b } in xs` and `for i, { a, b } in xs`:
+          // if the matching `}` is followed by `in`, `,`, `as`, or `:`, it is a pattern rather than the loop body.
+          let mut k = j + 1
+          let mut c_dep = 1
+          while k < n && c_dep > 0 {
+            match toks[k].0 {
+              @tokens.Token::LBRACE => c_dep += 1
+              @tokens.Token::RBRACE => c_dep -= 1
+              @tokens.Token::EOF => break
+              _ => ()
+            }
+            k += 1
+          }
+          if c_dep != 0 {
+            return false
+          }
+          let mut after = k
+          while after < n &&
+            (
+              toks[after].0 is @tokens.Token::NEWLINE ||
+              toks[after].0 is @tokens.Token::COMMENT(_)
+            ) {
+            after += 1
+          }
+          if after < n &&
+            (
+              toks[after].0 is @tokens.Token::IN ||
+              toks[after].0 is @tokens.Token::COMMA ||
+              toks[after].0 is @tokens.Token::AS ||
+              toks[after].0 is @tokens.Token::COLON
+            ) {
+            j = after
+            continue
+          }
+          return false
+        }
+      @tokens.Token::EQUAL | @tokens.Token::SEMI(_) | @tokens.Token::EOF =>
         if p_dep == 0 && b_dep == 0 {
           return false
         }
@@ -1090,10 +1195,7 @@ pub fn analyze_source(filename~ : String, source~ : String) -> SourceAnalysis {
         let sig = if is_declare {
           raw_decl
         } else {
-          match raw_decl.find("=") {
-            Some(eq_idx) => raw_decl[:eq_idx].trim(chars=" \t\r\n").to_owned()
-            None => raw_decl
-          }
+          extract_let_header_slice(raw_decl)
         }
         symbols.push({
           kind,

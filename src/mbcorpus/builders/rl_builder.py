@@ -62,6 +62,9 @@ from mbcorpus.toolchain.config_migrator import (
     migrate_moon_pkg_json_text as _shared_migrate_moon_pkg_json_text,
 )
 from mbcorpus.toolchain.syntax_upgrader import (
+    MOONBIT_1_0_BUILTIN_TYPES,
+    MOONBIT_1_0_KEYWORDS,
+    MOONBIT_LEGACY_ASSERTION_MACROS,
     normalize_derive_trait_list as _shared_normalize_derive_trait_list,
     upgrade_mbt_source_for_1_0 as _shared_upgrade_mbt_source_for_1_0,
 )
@@ -119,103 +122,24 @@ _FORBIDDEN_STAGE_LOCKS: frozenset[str] = frozenset(
 )
 _VALID_RL_SUBSPLITS: frozenset[str] = frozenset({"rl_train", "rl_val"})
 
-_PRELUDE_AND_ASSERTION_NAMES: frozenset[str] = frozenset(
-    {
-        "assert_eq",
-        "assert_not_eq",
-        "assert_ne",
-        "assert_true",
-        "assert_false",
-        "inspect",
-        "json_inspect",
-        "debug_inspect",
-        "fail",
-        "abort",
-        "panic",
-        "ignore",
-        "println",
-        "print",
-        "not",
-        "physical_equal",
-        "Some",
-        "None",
-        "Ok",
-        "Err",
-        "Int",
-        "Int16",
-        "Int32",
-        "Int64",
-        "UInt",
-        "UInt16",
-        "UInt64",
-        "Float",
-        "Double",
-        "Bool",
-        "Char",
-        "Byte",
-        "Bytes",
-        "String",
-        "StringView",
-        "BytesView",
-        "Array",
-        "ArrayView",
-        "FixedArray",
-        "ReadOnlyArray",
-        "Map",
-        "Option",
-        "Result",
-        "Unit",
-        "Error",
-        "Failure",
-        "Json",
-        "Show",
-        "Eq",
-        "Compare",
-        "Hash",
-        "Default",
-    }
+_PRELUDE_AND_ASSERTION_NAMES: frozenset[str] = (
+    MOONBIT_1_0_BUILTIN_TYPES
+    | MOONBIT_LEGACY_ASSERTION_MACROS
+    | frozenset(
+        {
+            "abort",
+            "panic",
+            "ignore",
+            "println",
+            "print",
+            "not",
+            "physical_equal",
+            "Failure",
+        }
+    )
 )
 
-_MOONBIT_KEYWORDS: frozenset[str] = frozenset(
-    {
-        "fn",
-        "pub",
-        "priv",
-        "let",
-        "const",
-        "mut",
-        "struct",
-        "enum",
-        "type",
-        "suberror",
-        "trait",
-        "impl",
-        "for",
-        "in",
-        "while",
-        "loop",
-        "break",
-        "continue",
-        "return",
-        "if",
-        "else",
-        "match",
-        "is",
-        "guard",
-        "try",
-        "catch",
-        "raise",
-        "noraise",
-        "async",
-        "test",
-        "using",
-        "with",
-        "as",
-        "true",
-        "false",
-        "extern",
-    }
-)
+_MOONBIT_KEYWORDS: frozenset[str] = MOONBIT_1_0_KEYWORDS
 
 _MOON_MOD_NAME_RE = re.compile(r'(?m)^[ \t]*name[ \t]*=[ \t]*"([^"\r\n]+)"')
 _MOON_MOD_JSON_NAME_RE = re.compile(r'"name"\s*:\s*"([^"\r\n]+)"')
@@ -1847,20 +1771,26 @@ def default_constant_expr_for_type(
 
     primitives: dict[str, tuple[str, str | None]] = {
         "Int": ("0", "1"),
+        "Int8": ("(0 : Int8)", "(1 : Int8)"),
         "Int32": ("0", "1"),
         "@int.T": ("0", "1"),
         "Int64": ("0L", "1L"),
         "@int64.T": ("0L", "1L"),
         "Int16": ("(0 : Int16)", "(1 : Int16)"),
         "UInt": ("0U", "1U"),
+        "UInt8": ("(0 : UInt8)", "(1 : UInt8)"),
+        "UInt32": ("0U", "1U"),
         "@uint.T": ("0U", "1U"),
         "UInt64": ("0UL", "1UL"),
         "@uint64.T": ("0UL", "1UL"),
         "UInt16": ("(0 : UInt16)", "(1 : UInt16)"),
         "Float": ("0.0", "1.0"),
+        "Float32": ("(0.0 : Float32)", "(1.0 : Float32)"),
         "@float.T": ("0.0", "1.0"),
         "Double": ("0.0", "1.0"),
+        "Float64": ("0.0", "1.0"),
         "@double.T": ("0.0", "1.0"),
+        "BigInt": ("0N", "1N"),
         "Bool": ("false", "true"),
         "String": ('""', '"a"'),
         "StringView": ('""[:]', '"a"[:]'),

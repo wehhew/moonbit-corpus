@@ -936,34 +936,31 @@ def classify_and_normalize_module(
         replaced_macros: list[str] = []
         pre_upgrade_mbt_sources: dict[Path, str] = {}
         any_derive_show_upgraded = False
+        any_constructors_upgraded = False
 
         for mbt_fp in iter_project_files(work_dir, suffixes=(".mbt",)):
             raw_src = read_text_bom_safe(mbt_fp)
             pre_upgrade_mbt_sources[mbt_fp] = raw_src
             if active_migrator is not None:
-                mig_src, changed, macs = active_migrator.migrate_source_text(
+                mig_src, changed, macs, up_res = active_migrator.migrate_source_text_with_report(
                     raw_src,
                     upgrade_derive_show=True,
+                    upgrade_constructors=True,
                 )
-                if "Show" in raw_src and "derive" in raw_src:
-                    probe_up = upgrade_mbt_source_with_report(
-                        raw_src,
-                        upgrade_derive_show=True,
-                        upgrade_legacy_assertions=False,
-                    )
-                    if probe_up.upgraded_derive_show:
-                        any_derive_show_upgraded = True
             else:
                 after_macs, changed_m, macs = migrate_assertion_macros_python(raw_src)
                 up_res = upgrade_mbt_source_with_report(
                     after_macs,
                     upgrade_derive_show=True,
                     upgrade_legacy_assertions=False,
+                    upgrade_constructors=True,
                 )
                 mig_src = up_res.upgraded_source
                 changed = bool(changed_m or up_res.changed)
-                if up_res.upgraded_derive_show:
-                    any_derive_show_upgraded = True
+            if up_res.upgraded_derive_show:
+                any_derive_show_upgraded = True
+            if up_res.upgraded_constructors:
+                any_constructors_upgraded = True
             if changed:
                 write_text_lf_nobom(mbt_fp, mig_src)
                 replaced_macros.extend(macs)
@@ -995,29 +992,50 @@ def classify_and_normalize_module(
                     quarantine_reasons=dep_dangers,
                 )
 
+        def _reapply_tier2_mbt_sources(
+            *,
+            upgrade_derive_show: bool,
+            upgrade_constructors: bool,
+        ) -> bool:
+            for mbt_fp, orig_src in pre_upgrade_mbt_sources.items():
+                if active_migrator is not None:
+                    mig_fb, _, _ = active_migrator.migrate_source_text(
+                        orig_src,
+                        upgrade_derive_show=upgrade_derive_show,
+                        upgrade_constructors=upgrade_constructors,
+                    )
+                else:
+                    after_macs, _, _ = migrate_assertion_macros_python(orig_src)
+                    mig_fb = upgrade_mbt_source_with_report(
+                        after_macs,
+                        upgrade_derive_show=upgrade_derive_show,
+                        upgrade_legacy_assertions=False,
+                        upgrade_constructors=upgrade_constructors,
+                    ).upgraded_source
+                write_text_lf_nobom(mbt_fp, mig_fb)
+            _try_run_moon_fmt(work_dir, active_runner)
+            fb_clean_ok, _ = _verify_zero_legacy_in_dir(work_dir, active_bridge)
+            return fb_clean_ok
+
         try:
             t2_res = active_runner.check_module(work_dir, deny_warn=False, frozen=True)
-            # If upgrading `derive(Show)` -> `derive(Debug)` broke a `Show` consumer
-            # (e.g., `inspect(x)` / `"\{x}"` / `Show::to_string`), retry once preserving `Show`
+            # Fallback 1: If upgrading `derive(Show)` -> `derive(Debug)` broke a `Show` consumer
+            # (e.g., `inspect(x)` / `"\{x}"` / `Show::to_string`), retry preserving `Show`
             # while still keeping trailing-derive and deprecated constructor upgrades.
             if not t2_res.passed and not t2_res.quarantined and any_derive_show_upgraded:
-                for mbt_fp, orig_src in pre_upgrade_mbt_sources.items():
-                    if active_migrator is not None:
-                        mig_fb, _, _ = active_migrator.migrate_source_text(
-                            orig_src,
-                            upgrade_derive_show=False,
-                        )
-                    else:
-                        after_macs, _, _ = migrate_assertion_macros_python(orig_src)
-                        mig_fb = upgrade_mbt_source_with_report(
-                            after_macs,
-                            upgrade_derive_show=False,
-                            upgrade_legacy_assertions=False,
-                        ).upgraded_source
-                    write_text_lf_nobom(mbt_fp, mig_fb)
-                _try_run_moon_fmt(work_dir, active_runner)
-                fb_clean_ok, _ = _verify_zero_legacy_in_dir(work_dir, active_bridge)
-                if fb_clean_ok:
+                if _reapply_tier2_mbt_sources(
+                    upgrade_derive_show=False,
+                    upgrade_constructors=True,
+                ):
+                    t2_res = active_runner.check_module(work_dir, deny_warn=False, frozen=True)
+            # Fallback 2: If constructor rewrites collided with a cross-file user-defined type
+            # (e.g. `struct Set` in `set.mbt` + `Set::new()` in `lib.mbt`), retry without
+            # constructor rewrites while still preserving assertion-macro & `#derive` upgrades.
+            if not t2_res.passed and not t2_res.quarantined and any_constructors_upgraded:
+                if _reapply_tier2_mbt_sources(
+                    upgrade_derive_show=False,
+                    upgrade_constructors=False,
+                ):
                     t2_res = active_runner.check_module(work_dir, deny_warn=False, frozen=True)
         finally:
             if mounted_offline_deps:

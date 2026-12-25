@@ -118,11 +118,13 @@ _CANONICAL_TYPE_ALIASES: dict[str, str] = {
     "Error": "Error",
     "Json": "Json",
     "BigInt": "BigInt",
+    "Ref": "Ref",
     "Debug": "Debug",
     "Show": "Show",
     "Eq": "Eq",
     "Compare": "Compare",
     "Hash": "Hash",
+    "Default": "Default",
     "ToJson": "ToJson",
     "FromJson": "FromJson",
     "Logger": "Logger",
@@ -130,6 +132,7 @@ _CANONICAL_TYPE_ALIASES: dict[str, str] = {
     "None": "None",
     "Ok": "Ok",
     "Err": "Err",
+    "Self": "Self",
 }
 
 _MOONBIT_KEYWORDS: frozenset[str] = MOONBIT_1_0_KEYWORDS
