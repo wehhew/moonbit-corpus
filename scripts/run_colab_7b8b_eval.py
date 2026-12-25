@@ -40,8 +40,12 @@ from mbcorpus.export.proxy_eval import (  # noqa: E402
     render_baseline_summary_markdown,
     render_multi_model_comparison_markdown,
 )
-from mbcorpus.io_utils import read_jsonl, write_text_lf_nobom  # noqa: E402
+from mbcorpus.io_utils import read_jsonl, read_text_bom_safe, sha256_file, write_text_lf_nobom  # noqa: E402
 from mbcorpus.mbt_bridge import MbtCoreBridge, find_moon_binaries  # noqa: E402
+from mbcorpus.toolchain.mooncakes_deps import (  # noqa: E402
+    OFFLINE_BUNDLE_FILENAME,
+    OFFLINE_MANIFEST_FILENAME,
+)
 
 DEFAULT_MODELS: tuple[str, ...] = (
     "ByteDance-Seed/Seed-Coder-8B-Base",
@@ -53,22 +57,55 @@ def _model_slug(model_id: str) -> str:
     return re.sub(r"[^A-Za-z0-9._-]+", "__", model_id.strip()).strip("_")
 
 
+def _is_hf_staging_cache_complete(target: Path) -> bool:
+    """Return True iff `target` contains Parquet splits, `reports/quality_report.json`,
+    `rl_verifiable/rl_manifest.json`, and any referenced offline `.mooncakes` bundle + manifest.
+    """
+    required_dirs = (
+        target / "cpt_permissive",
+        target / "sft_permissive",
+        target / "rl_verifiable",
+    )
+    if not all(d.is_dir() and any(d.rglob("*.parquet")) for d in required_dirs):
+        return False
+    if not (target / "reports" / "quality_report.json").is_file():
+        return False
+    rl_manifest_p = target / "rl_verifiable" / "rl_manifest.json"
+    if not rl_manifest_p.is_file():
+        return False
+    try:
+        manifest_obj = json.loads(read_text_bom_safe(rl_manifest_p))
+    except (OSError, json.JSONDecodeError):
+        return False
+    if not isinstance(manifest_obj, dict):
+        return False
+    bundle_meta = manifest_obj.get("offline_mooncakes_bundle")
+    if isinstance(bundle_meta, dict):
+        bundle_name = str(bundle_meta.get("bundle_file") or OFFLINE_BUNDLE_FILENAME).strip()
+        manifest_name = str(bundle_meta.get("manifest_file") or OFFLINE_MANIFEST_FILENAME).strip()
+        bundle_p = target / "rl_verifiable" / bundle_name
+        bundle_man_p = target / "rl_verifiable" / manifest_name
+        if not bundle_p.is_file() or not bundle_man_p.is_file():
+            return False
+        expected_sha = str(bundle_meta.get("bundle_sha256") or "").strip().lower()
+        if expected_sha and sha256_file(bundle_p).lower() != expected_sha:
+            return False
+    return True
+
+
 def download_hf_corpus_staging(
     repo_id: str,
     staging_dir: Path,
     *,
     token: str | None = None,
 ) -> Path:
-    """Download the 4-config Parquet splits of `repo_id` into `staging_dir` if not already staged."""
+    """Download the 4-config Parquet splits, QA report, and offline `.mooncakes` RLVR bundle
+    of `repo_id` into `staging_dir` if not already completely staged.
+    """
     from huggingface_hub import snapshot_download
 
     target = Path(staging_dir).resolve()
-    required = (
-        target / "cpt_permissive",
-        target / "sft_permissive",
-        target / "rl_verifiable",
-    )
-    if all(d.is_dir() and any(d.rglob("*.parquet")) for d in required):
+    if _is_hf_staging_cache_complete(target):
         return target
 
     target.mkdir(parents=True, exist_ok=True)
@@ -81,7 +118,10 @@ def download_hf_corpus_staging(
             "cpt_docs_cc_by_sa/*.parquet",
             "sft_permissive/*.parquet",
             "rl_verifiable/*.parquet",
-            "quality_report.json",
+            "rl_verifiable/rl_manifest.json",
+            f"rl_verifiable/{OFFLINE_BUNDLE_FILENAME}",
+            f"rl_verifiable/{OFFLINE_MANIFEST_FILENAME}",
+            "reports/quality_report.json",
         ],
         token=token or os.environ.get("HF_TOKEN") or None,
     )

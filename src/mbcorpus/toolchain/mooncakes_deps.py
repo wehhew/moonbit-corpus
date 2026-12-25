@@ -42,6 +42,12 @@ from mbcorpus.io_utils import (
     write_text_lf_nobom,
 )
 from mbcorpus.mbt_bridge import MbtCoreBridge
+from mbcorpus.toolchain.config_migrator import (
+    DANGEROUS_CONFIG_FLAG_SUBSTRINGS,
+    DANGEROUS_CONFIG_HOOK_KEYS,
+    has_dangerous_config_hooks,
+    load_json_lenient_or_none,
+)
 
 if TYPE_CHECKING:
     from mbcorpus.quality.decontaminate import HoldoutDecontamIndex
@@ -75,12 +81,7 @@ _MOD_REPO_RE = re.compile(r'(?m)^[ \t]*repository[ \t]*=[ \t]*"([^"\r\n]+)"')
 _MOD_SOURCE_RE = re.compile(r'(?m)^[ \t]*source[ \t]*=[ \t]*"([^"\r\n]+)"')
 _EXTERN_C_RE = re.compile(r'\bextern\s+"(?:C|c)"')
 _DANGEROUS_HOOK_TOKENS: tuple[str, ...] = (
-    "pre-build",
-    "pre_build",
-    "prebuild",
-    "postadd",
-    "post-add",
-    "--moonbit-unstable-prebuild",
+    tuple(sorted(DANGEROUS_CONFIG_HOOK_KEYS)) + DANGEROUS_CONFIG_FLAG_SUBSTRINGS
 )
 _BUNDLE_EXCLUDED_DIR_NAMES: frozenset[str] = frozenset(
     set(EXCLUDED_DIRS) | {".github", ".vscode"}
@@ -136,10 +137,7 @@ def parse_moon_mod_external_deps(mod_text: str) -> ParsedModDeps:
 
     stripped = norm.lstrip()
     if stripped.startswith("{"):
-        try:
-            obj = json.loads(norm)
-        except json.JSONDecodeError:
-            obj = None
+        obj = load_json_lenient_or_none(norm)
         if isinstance(obj, Mapping) and isinstance(obj.get("deps"), Mapping):
             for k, v in obj["deps"].items():
                 mod_raw = str(k).strip()
@@ -193,10 +191,7 @@ def parse_moon_pkg_imported_paths(pkg_text: str) -> tuple[str, ...]:
     paths: list[str] = []
     seen: set[str] = set()
     if norm.lstrip().startswith("{"):
-        try:
-            obj = json.loads(norm)
-        except json.JSONDecodeError:
-            obj = None
+        obj = load_json_lenient_or_none(norm)
         if isinstance(obj, Mapping):
             for key in ("import", "test-import", "wbtest-import"):
                 arr = obj.get(key)
@@ -702,29 +697,7 @@ def sync_worker_mooncakes_mount(
 
 
 def _has_config_hook_text(filename: str, content: str) -> bool:
-    low = content.lower()
-    if any(tok in low for tok in _DANGEROUS_HOOK_TOKENS):
-        return True
-    if filename.lower().endswith(".json"):
-        try:
-            parsed = json.loads(content)
-        except json.JSONDecodeError:
-            return True
-
-        def _walk(node: Any) -> bool:
-            if isinstance(node, str):
-                s_low = node.lower()
-                return any(tok in s_low for tok in _DANGEROUS_HOOK_TOKENS)
-            if isinstance(node, list):
-                return any(_walk(x) for x in node)
-            if isinstance(node, Mapping):
-                for k, v in node.items():
-                    if any(tok in str(k).lower() for tok in _DANGEROUS_HOOK_TOKENS) or _walk(v):
-                        return True
-            return False
-
-        return _walk(parsed)
-    return False
+    return has_dangerous_config_hooks(filename, content)
 
 
 def audit_dep_dir_hooks_and_extern_c(

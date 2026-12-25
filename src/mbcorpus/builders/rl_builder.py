@@ -26,6 +26,7 @@ Builds verifiable reinforcement learning (`rl_verifiable`) tasks strictly from
 from __future__ import annotations
 
 from dataclasses import dataclass
+import json
 from pathlib import Path
 import re
 import shutil
@@ -49,7 +50,17 @@ from mbcorpus.builders.sft_builder import (
     has_cfg_attribute,
     has_legacy_bang_call,
 )
-from mbcorpus.mbt_bridge import MbtCoreBridge, find_moon_binaries
+from mbcorpus.mbt_bridge import (
+    DEFAULT_MOONC_VERSION,
+    MbtCoreBridge,
+    detect_live_moonc_version,
+    find_moon_binaries,
+)
+from mbcorpus.toolchain.config_migrator import (
+    has_dangerous_config_hooks,
+    load_json_lenient_or_none,
+    migrate_moon_pkg_json_text as _shared_migrate_moon_pkg_json_text,
+)
 from mbcorpus.quality.decontaminate import CandidateFileInput
 from mbcorpus.quality.split_router import RoutedCandidateRecord
 from mbcorpus.toolchain.mooncakes_deps import (
@@ -66,7 +77,6 @@ VALID_RLVR_DATA_SOURCES: frozenset[str] = frozenset(
 )
 RLVR_EVAL_TEST_FILENAME: str = "rl_eval_test.mbt"
 DEFAULT_TARGET_FILE: str = "impl.mbt"
-DEFAULT_MOONC_VERSION: str = "v1.0.0-rc1+3c0520448"
 DEFAULT_SOURCES_CONFIG: Path = get_config_path("sources.yaml")
 DEFAULT_SANDBOX_MOD: str = 'name = "sandbox/eval"\nversion = "0.1.0"\n'
 MAX_RLVR_PROMPT_TOKENS: int = 3072
@@ -108,11 +118,13 @@ _VALID_RL_SUBSPLITS: frozenset[str] = frozenset({"rl_train", "rl_val"})
 _PRELUDE_AND_ASSERTION_NAMES: frozenset[str] = frozenset(
     {
         "assert_eq",
+        "assert_not_eq",
         "assert_ne",
         "assert_true",
         "assert_false",
         "inspect",
         "json_inspect",
+        "debug_inspect",
         "fail",
         "abort",
         "panic",
@@ -218,9 +230,16 @@ _DANGEROUS_HOOK_RE = re.compile(
     r"(?i)(?:\bpre[-_]?build\b|\bpost[-_]?add\b|--moonbit-unstable-prebuild)"
 )
 _ASSERTION_STMT_START_RE = re.compile(
-    r"^[ \t]*(?:assert_eq|assert_ne|assert_not_eq|assert_true|assert_false|inspect|json_inspect)\s*\("
+    r"^[ \t]*(?:assert_eq|assert_ne|assert_not_eq|assert_true|assert_false|inspect|json_inspect|debug_inspect)\s*\("
 )
-_ABORT_OR_PANIC_RE = re.compile(r"\b(?:abort|panic)\s*[!(]|\.\s*todo\s*\(")
+_ABORT_OR_PANIC_RE = re.compile(
+    r"(?:\b(?:abort|panic)\s*[!(]"
+    r"|(?:\.\s*todo|\btodo)\s*[!(]"
+    r"|@[A-Za-z0-9_/-]+\s*\.\s*todo\b"
+    r"|(?<!\.)\.\.\.(?!\.)"
+    r"|\|>\s*(?:@[A-Za-z0-9_/-]+\.)?(?:abort|panic|todo)\b"
+    r"|(?<![.\w])(?:@[A-Za-z0-9_/-]+\.)?(?:abort|panic)\b(?!\s*[:~=]))"
+)
 
 RLVR_TASK_ARROW_SCHEMA = pa.schema(
     [
@@ -409,51 +428,8 @@ _upgrade_deprecated_derive_debug = _upgrade_mbt_for_rc1
 
 
 def _load_json_lenient(raw_text: str) -> Any:
-    """Parse JSON while tolerating legacy single-line `//` comments and trailing commas."""
-    import json
-
-    norm = _normalize_lf(raw_text).strip()
-    if not norm:
-        return None
-    try:
-        return json.loads(norm)
-    except json.JSONDecodeError:
-        pass
-    # Strip `//` comments outside string literals, then trailing commas before `}` / `]`
-    cleaned_chars: list[str] = []
-    in_str = False
-    escaped = False
-    i = 0
-    n = len(norm)
-    while i < n:
-        ch = norm[i]
-        if in_str:
-            cleaned_chars.append(ch)
-            if escaped:
-                escaped = False
-            elif ch == "\\":
-                escaped = True
-            elif ch == '"':
-                in_str = False
-            i += 1
-            continue
-        if ch == '"':
-            in_str = True
-            cleaned_chars.append(ch)
-            i += 1
-            continue
-        if ch == "/" and i + 1 < n and norm[i + 1] == "/":
-            nl = norm.find("\n", i + 2)
-            i = n if nl == -1 else nl
-            continue
-        cleaned_chars.append(ch)
-        i += 1
-    no_comments = "".join(cleaned_chars)
-    no_trailing = re.sub(r",([ \t\r\n]*[}\]])", r"\1", no_comments)
-    try:
-        return json.loads(no_trailing)
-    except json.JSONDecodeError:
-        return None
+    """Parse JSON while tolerating legacy `//` / `/* */` comments and trailing commas."""
+    return load_json_lenient_or_none(raw_text)
 
 
 _RL_MOON_MOD_STRIP_META_KEYS: str = (
@@ -594,42 +570,17 @@ def _migrate_moon_mod_json(
     return _sanitize_rl_moon_mod("\n".join(mod_lines) + "\n")
 
 
-def _format_pkg_import_entries(raw_imports: Any) -> list[str]:
-    if not isinstance(raw_imports, list) or not raw_imports:
-        return []
-    items: list[str] = []
-    for entry in raw_imports:
-        if isinstance(entry, str) and entry.strip():
-            items.append(f'  "{entry.strip()}",')
-        elif isinstance(entry, Mapping) and isinstance(entry.get("path"), str):
-            p = entry["path"].strip()
-            alias = str(entry.get("alias") or "").strip().lstrip("@")
-            if p and alias:
-                # MoonBit 1.0 `moon.pkg` alias syntax is `"pkg/path" @alias,` (no `as` keyword).
-                items.append(f'  "{p}" @{alias},')
-            elif p:
-                items.append(f'  "{p}",')
-    return items
-
-
 def _migrate_moon_pkg_json_imports(pkg_json_text: str) -> str:
     """Convert legacy `moon.pkg.json` (`import`, `test-import`, `wbtest-import`) into MoonBit 1.0 `moon.pkg`."""
-    obj = _load_json_lenient(pkg_json_text)
-    if not isinstance(obj, Mapping):
+    try:
+        return _shared_migrate_moon_pkg_json_text(
+            pkg_json_text,
+            include_pkgtype=False,
+            include_supported_targets=False,
+            empty_return="",
+        )
+    except (ValueError, json.JSONDecodeError):
         return ""
-    blocks: list[str] = []
-    main_items = _format_pkg_import_entries(obj.get("import"))
-    if main_items:
-        blocks.append("import {\n" + "\n".join(main_items) + "\n}")
-    test_items = _format_pkg_import_entries(obj.get("test-import"))
-    if test_items:
-        blocks.append('import {\n' + "\n".join(test_items) + '\n} for "test"')
-    wbtest_items = _format_pkg_import_entries(obj.get("wbtest-import"))
-    if wbtest_items:
-        blocks.append('import {\n' + "\n".join(wbtest_items) + '\n} for "wbtest"')
-    if not blocks:
-        return ""
-    return "\n\n".join(blocks) + "\n"
 
 
 def _load_configured_moonc_version() -> str:
@@ -645,37 +596,8 @@ def _load_configured_moonc_version() -> str:
 
 
 def detect_moonc_version(fallback: str | None = None) -> str:
-    """Query `moonc -v` once for provenance metadata, falling back to `configs/sources.yaml`."""
-    global _CACHED_MOONC_VERSION
-    if _CACHED_MOONC_VERSION:
-        return _CACHED_MOONC_VERSION
-
-    effective_fallback = fallback or _load_configured_moonc_version()
-    try:
-        moon_bin, _ = find_moon_binaries()
-    except FileNotFoundError:
-        return effective_fallback
-
-    moonc_str = shutil.which("moonc")
-    moonc_bin = (
-        Path(moonc_str)
-        if moonc_str
-        else (
-            moon_bin.parent
-            / ("moonc.exe" if (moon_bin.parent / "moonc.exe").exists() else "moonc")
-        )
-    )
-    if moonc_bin.exists():
-        res = run_bounded_subprocess([str(moonc_bin), "-v"], timeout_sec=5.0)
-        if res.returncode == 0 and res.stdout.strip():
-            ver = res.stdout.strip().splitlines()[0].strip()
-            if ver.startswith("moonc "):
-                ver = ver[len("moonc ") :].strip()
-            ver = ver.split(" (", 1)[0].strip()
-            if ver:
-                _CACHED_MOONC_VERSION = ver
-                return ver
-    return effective_fallback
+    """Query live `moon version --all` / `moonc -v` once, falling back to `configs/sources.yaml`."""
+    return detect_live_moonc_version(sources_yaml=DEFAULT_SOURCES_CONFIG, fallback=fallback)
 
 
 @dataclass(frozen=True)
@@ -4948,7 +4870,7 @@ def _check_config_hooks_safe(
         if rel.rsplit("/", 1)[-1] in ("moon.mod", "moon.mod.json", "moon.pkg", "moon.pkg.json")
     ]
     for rel, content in cfg_items:
-        if _DANGEROUS_HOOK_RE.search(content):
+        if has_dangerous_config_hooks(rel, content):
             return False, f"quarantined_build_script:{rel}"
         if bridge is not None:
             fname = rel.rsplit("/", 1)[-1]

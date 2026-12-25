@@ -47,7 +47,7 @@ from mbcorpus.builders.rl_builder import (
 )
 from mbcorpus.builders.sft_builder import SFT_PERMISSIVE_ARROW_SCHEMA, SftRecord
 from mbcorpus.io_utils import force_rmtree, read_text_bom_safe, sha256_file, write_text_lf_nobom
-from mbcorpus.mbt_bridge import MbtCoreBridge
+from mbcorpus.mbt_bridge import MbtCoreBridge, detect_live_moonc_version
 from mbcorpus.quality.audit_report import (
     QualityAuditConfig,
     QualityAuditReport,
@@ -954,7 +954,7 @@ def stage_huggingface_dataset(
         "stage": "rl",
         "data_source": RLVR_DATA_SOURCE,
         "task_counts_by_data_source": dict(sorted(rl_ds_counts.items())),
-        "moonc_version": quality_report.moonc_version or DEFAULT_MOONC_VERSION,
+        "moonc_version": quality_report.moonc_version or detect_live_moonc_version(),
         "arrow_scaffold_representation": "list<struct<key: string, value: string>>",
         "total_tasks": len(rl_hf_rows),
         "exclusive_cluster_count": len(rl_clusters_sorted),
@@ -1378,6 +1378,8 @@ def export_and_publish_hf_dataset(
     api: HfApi | Any = None,
     token: str | None = None,
     allow_public_without_proxy: bool = False,
+    mooncakes_cache_dir: Path | None = None,
+    allowed_external_deps: Iterable[str] | None = None,
 ) -> dict[str, Any]:
     """Unified CLI/orchestration entrypoint: optionally stages from `parquet_dir` into
     `staging_dir`, verifies all local shards & static QA gates, and publishes (or dry-runs)
@@ -1399,6 +1401,8 @@ def export_and_publish_hf_dataset(
             rl_verifiable=raw_root / "rl_verifiable",
             proxy_report=loaded_proxy,
             external_reports_dir=external_reports_dir,
+            mooncakes_cache_dir=mooncakes_cache_dir,
+            allowed_external_deps=allowed_external_deps,
         )
 
     clean_repo = (repo_id or "").strip()

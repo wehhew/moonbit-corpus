@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import atexit
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -14,6 +15,7 @@ import re
 import tempfile
 import threading
 from typing import Any, Callable, Literal, Mapping, Sequence
+import uuid
 
 import yaml
 
@@ -26,10 +28,16 @@ from mbcorpus._resources import (
 )
 from mbcorpus.io_utils import EXCLUDED_DIRS, force_rmtree, read_text_bom_safe, write_text_lf_nobom
 from mbcorpus.mbt_bridge import MbtCoreBridge, find_moon_binaries
+from mbcorpus.toolchain.config_migrator import (
+    DANGEROUS_CONFIG_FLAG_SUBSTRINGS,
+    DANGEROUS_CONFIG_HOOK_KEYS,
+    has_dangerous_config_hooks,
+)
 from mbcorpus.toolchain.mooncakes_deps import (
     parse_moon_mod_external_deps,
     resolve_offline_mooncakes_deps,
     sync_worker_mooncakes_mount,
+    unmount_worker_mooncakes,
 )
 from mbcorpus.toolchain.snippet_pool import resolve_sandbox_wasm_target
 from mbcorpus.toolchain.win_job import run_bounded_subprocess
@@ -59,13 +67,16 @@ _FORBIDDEN_TARGET_BASENAMES: frozenset[str] = frozenset(
 
 _ASSERTION_HELPER_NAMES: tuple[str, ...] = (
     "assert_eq",
+    "assert_not_eq",
     "assert_ne",
     "assert_true",
     "assert_false",
     "inspect",
     "json_inspect",
+    "debug_inspect",
     "fail",
 )
+_ASSERTION_HELPER_SET: frozenset[str] = frozenset(_ASSERTION_HELPER_NAMES)
 
 _THINK_PAIR_RE = re.compile(r"(?is)<think\b[^>]*>.*?</think\s*>")
 _THINK_CLOSE_RE = re.compile(r"(?is)</think\s*>")
@@ -78,6 +89,7 @@ _INLINE_FENCE_RE = re.compile(
 
 # Code-only patterns scanned after masking comments, char literals, and string literal bodies.
 _EXTERN_KW_RE = re.compile(r"\bextern\b")
+_EXTERNAL_ATTR_RE = re.compile(r"#\s*external\b")
 _FFI_STUB_BODY_RE = re.compile(r'\)\s*->\s*[^\n={]+=\s*"')
 _TEST_BLOCK_RE = re.compile(r'\btest(?:\s+"[^"]*"|\s*\{)')
 _INIT_BLOCK_RE = re.compile(r"\bfn[ \t]+init\b")
@@ -85,12 +97,16 @@ _MAIN_BLOCK_RE = re.compile(r"\bfn[ \t]+main\b")
 _ABORT_OR_PANIC_RE = re.compile(
     r"(?:\b(?:abort|panic)\s*[!(]"
     r"|(?:\.\s*todo|\btodo)\s*[!(]"
-    r"|\|>\s*(?:@[A-Za-z0-9_/-]+\.)?(?:abort|panic)\b"
+    r"|@[A-Za-z0-9_/-]+\s*\.\s*todo\b"
+    r"|(?<!\.)\.\.\.(?!\.)"
+    r"|\|>\s*(?:@[A-Za-z0-9_/-]+\.)?(?:abort|panic|todo)\b"
     r"|(?<![.\w])(?:@[A-Za-z0-9_/-]+\.)?(?:abort|panic)\b(?!\s*[:~=]))"
 )
 _SUPPRESSED_ATTR_RE = re.compile(
     r"#\s*(?:warnings\b|coverage\s*\.\s*skip\b|cfg\b)"
 )
+_ALIAS_ATTR_OPEN_RE = re.compile(r"#\s*alias\s*\(")
+_USING_BLOCK_RE = re.compile(r"\busing\s+@[A-Za-z0-9_/-]+\s*\{([^}]*)\}")
 _SHADOWED_ASSERT_FN_RE = re.compile(
     r"\bfn(?:[ \t]*\[[^\n\]]+\])?[ \t]+(?:" + "|".join(_ASSERTION_HELPER_NAMES) + r")\b"
 )
@@ -112,12 +128,7 @@ _SUSPICIOUS_ENV_IDENTIFIERS_RE = re.compile(
     r"OPENAI_API_KEY|ANTHROPIC_API_KEY|MOON_HOME|MOON_PATH|MOON_TOKEN)\b"
 )
 _PREBUILD_HOOK_TOKENS: tuple[str, ...] = (
-    "pre-build",
-    "pre_build",
-    "prebuild",
-    "postadd",
-    "post-add",
-    "--moonbit-unstable-prebuild",
+    tuple(sorted(DANGEROUS_CONFIG_HOOK_KEYS)) + DANGEROUS_CONFIG_FLAG_SUBSTRINGS
 )
 
 
@@ -271,7 +282,7 @@ class RewardVerifierConfig:
                     wp = root / wp
                 else:
                     wp = Path(tempfile.gettempdir()) / "mbcorpus_work_pool"
-            default_pool_dir = wp / "rl_verifier" / f"pid_{os.getpid()}"
+            default_pool_dir = wp / "rl_verifier" / f"pid_{os.getpid()}_{uuid.uuid4().hex[:8]}"
 
         params: dict[str, Any] = {
             "pool_size": int(sandbox_sec.get("worker_pool_size", 4)),
@@ -526,7 +537,7 @@ def _split_code_and_string_literals(source: str) -> tuple[str, list[str], str]:
             code_chars.append("\n" if ch == "\n" else " ")
             if ch == "\\" and i + 1 < n:
                 non_comment_chars.append(source[i + 1])
-                code_chars.append(" ")
+                code_chars.append("  ")
                 i += 2
                 continue
             if ch in ("'", "\n"):
@@ -646,6 +657,119 @@ def _split_code_and_string_literals(source: str) -> tuple[str, list[str], str]:
     return "".join(code_chars), literals, "".join(non_comment_chars)
 
 
+def _split_top_level_comma(text: str) -> list[str]:
+    parts: list[str] = []
+    buf: list[str] = []
+    depth = 0
+    in_str = False
+    escaped = False
+    for ch in text:
+        if in_str:
+            buf.append(ch)
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if ch == '"':
+            in_str = True
+            buf.append(ch)
+            continue
+        if ch in "([{":
+            depth += 1
+            buf.append(ch)
+        elif ch in ")]}":
+            depth = max(0, depth - 1)
+            buf.append(ch)
+        elif ch == "," and depth == 0:
+            parts.append("".join(buf).strip())
+            buf = []
+        else:
+            buf.append(ch)
+    tail = "".join(buf).strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+
+def _scan_alias_and_using_violations(code_only: str, non_comment: str) -> list[str]:
+    found: list[str] = []
+
+    def _check_target(raw_tok: str) -> None:
+        cleaned = raw_tok.strip()
+        if cleaned.startswith('"') and cleaned.endswith('"') and len(cleaned) >= 2:
+            cleaned = cleaned[1:-1].strip()
+        if cleaned == "init":
+            if "forbidden_init_block" not in found:
+                found.append("forbidden_init_block")
+        elif cleaned == "main":
+            if "forbidden_main_block" not in found:
+                found.append("forbidden_main_block")
+        elif cleaned in _ASSERTION_HELPER_SET:
+            if "shadowed_assertion_helper" not in found:
+                found.append("shadowed_assertion_helper")
+
+    for m in _ALIAS_ATTR_OPEN_RE.finditer(code_only):
+        start = m.end()
+        depth = 1
+        pos = start
+        n_code = len(code_only)
+        while pos < n_code and depth > 0:
+            ch = code_only[pos]
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+            pos += 1
+        end = pos - 1 if depth == 0 else n_code
+        payload = non_comment[start:end]
+        for arg in _split_top_level_comma(payload):
+            if not arg:
+                continue
+            eq_idx = -1
+            in_str = False
+            escaped = False
+            for idx_c, ch in enumerate(arg):
+                if in_str:
+                    if escaped:
+                        escaped = False
+                    elif ch == "\\":
+                        escaped = True
+                    elif ch == '"':
+                        in_str = False
+                elif ch == '"':
+                    in_str = True
+                elif ch == "=":
+                    eq_idx = idx_c
+                    break
+            if eq_idx != -1:
+                lbl = arg[:eq_idx].strip()
+                val = arg[eq_idx + 1 :].strip()
+                if lbl in ("name", "target", "alias"):
+                    _check_target(val)
+            else:
+                # Could be bare ident, quoted string, or nested call like `foo(...)`
+                head = arg.split("(", 1)[0].strip()
+                _check_target(head)
+
+    for m_u in _USING_BLOCK_RE.finditer(code_only):
+        for entry in _split_top_level_comma(m_u.group(1)):
+            s = re.sub(r"^(?:type|trait)\s+", "", entry.strip())
+            if not s:
+                continue
+            parts = re.split(r"\s+as\s+", s, maxsplit=1)
+            src_name = parts[0].strip()
+            bound_name = parts[1].strip() if len(parts) == 2 else src_name
+            _check_target(bound_name)
+            if src_name in ("abort", "panic", "todo") or bound_name in ("abort", "panic"):
+                if "contains_abort_or_panic_stub" not in found:
+                    found.append("contains_abort_or_panic_stub")
+
+    return found
+
+
 def scan_python_anticheat(code: str) -> list[str]:
     """Secondary belt-and-suspenders Python lexical/regex scanner for RLVR submissions."""
     norm = _normalize_lf(code)
@@ -662,7 +786,11 @@ def scan_python_anticheat(code: str) -> list[str]:
         _add("forbidden_init_block")
     if _MAIN_BLOCK_RE.search(code_only):
         _add("forbidden_main_block")
-    if _EXTERN_KW_RE.search(code_only) or _FFI_STUB_BODY_RE.search(code_only):
+    if (
+        _EXTERN_KW_RE.search(code_only)
+        or _EXTERNAL_ATTR_RE.search(code_only)
+        or _FFI_STUB_BODY_RE.search(code_only)
+    ):
         _add("forbidden_extern_ffi")
     if _ABORT_OR_PANIC_RE.search(code_only):
         _add("contains_abort_or_panic_stub")
@@ -670,6 +798,8 @@ def scan_python_anticheat(code: str) -> list[str]:
         _add("forbidden_compiler_attribute")
     if _SHADOWED_ASSERT_FN_RE.search(code_only) or _SHADOWED_ASSERT_LET_RE.search(code_only):
         _add("shadowed_assertion_helper")
+    for av in _scan_alias_and_using_violations(code_only, non_comment):
+        _add(av)
 
     joined_lits = "\n".join(string_lits)
     for lit in string_lits:
@@ -710,34 +840,8 @@ def _to_list(obj: Any) -> list[Any]:
 
 
 def _has_scaffold_config_hook(filename: str, content: str) -> bool:
-    """Detect dangerous pre-build / postadd hooks in `moon.mod(.json)` or `moon.pkg(.json)`,
-    including JSON Unicode-escaped keys like `{"\\u0070re-build": ...}`.
-    """
-    low = content.lower()
-    if any(tok in low for tok in _PREBUILD_HOOK_TOKENS):
-        return True
-    if filename.lower().endswith(".json"):
-        try:
-            parsed = json.loads(content)
-        except json.JSONDecodeError:
-            return True
-
-        def _walk(node: Any) -> bool:
-            if isinstance(node, str):
-                s_low = node.lower()
-                return any(tok in s_low for tok in _PREBUILD_HOOK_TOKENS)
-            if isinstance(node, list):
-                return any(_walk(x) for x in node)
-            if isinstance(node, Mapping):
-                for k, v in node.items():
-                    k_low = str(k).lower()
-                    if any(tok in k_low for tok in _PREBUILD_HOOK_TOKENS) or _walk(v):
-                        return True
-            return False
-
-        if _walk(parsed):
-            return True
-    return False
+    """Detect dangerous pre-build / postadd / rule / dev_build / native-FFI hooks in `moon.mod(.json)` or `moon.pkg(.json)`."""
+    return has_dangerous_config_hooks(filename, content)
 
 
 def _coerce_scaffold_files(raw_scaffolds: Any) -> dict[str, str]:
@@ -812,7 +916,9 @@ class RlvrRewardVerifier:
 
         self._pool_init_lock = threading.Lock()
         self._pool_initialized = False
+        self._closed = False
         self._workers: queue.Queue[Path] = queue.Queue()
+        self._worker_dirs: list[Path] = []
         self._worker_deps_sig: dict[Path, str] = {}
         self._pool_dir: Path | None = self.config.pool_dir
 
@@ -820,6 +926,52 @@ class RlvrRewardVerifier:
         self._lru: OrderedDict[tuple[str, str], VerificationResult] = OrderedDict()
         self._cache_hits = 0
         self._cache_misses = 0
+
+    def __enter__(self) -> RlvrRewardVerifier:
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        _ = (exc_type, exc, tb)
+        self.close()
+
+    def close(self) -> None:
+        """Idempotently unmount `.mooncakes/` junctions/symlinks and clean up the worker pool directory."""
+        with self._pool_init_lock:
+            if self._closed:
+                return
+            self._closed = True
+            was_initialized = self._pool_initialized
+            pool_dir = self._pool_dir
+            worker_dirs: list[Path] = list(self._worker_dirs)
+
+            while True:
+                try:
+                    w = self._workers.get_nowait()
+                except queue.Empty:
+                    break
+                if w not in worker_dirs:
+                    worker_dirs.append(w)
+
+            if pool_dir is not None and pool_dir.is_dir():
+                for child in pool_dir.iterdir():
+                    if child.is_dir() and child.name.startswith("worker_") and child not in worker_dirs:
+                        worker_dirs.append(child)
+
+            for wdir in worker_dirs:
+                try:
+                    unmount_worker_mooncakes(wdir)
+                except OSError:
+                    pass
+
+            self._worker_deps_sig.clear()
+            self._worker_dirs.clear()
+            self._pool_initialized = False
+
+            if was_initialized and pool_dir is not None and pool_dir.exists():
+                try:
+                    force_rmtree(pool_dir)
+                except OSError:
+                    pass
 
     @staticmethod
     def _validate_target_and_scaffolds(
@@ -916,9 +1068,13 @@ class RlvrRewardVerifier:
             self._ensure_pool_initialized()
 
     def _ensure_pool_initialized(self) -> None:
+        if self._closed:
+            raise RuntimeError("RlvrRewardVerifier has been closed")
         if self._pool_initialized:
             return
         with self._pool_init_lock:
+            if self._closed:
+                raise RuntimeError("RlvrRewardVerifier has been closed")
             if self._pool_initialized:
                 return
             if self._bridge is None:
@@ -935,13 +1091,14 @@ class RlvrRewardVerifier:
             if self._pool_dir is None:
                 base_work_pool = default_work_pool_dir(self.config.repo_root)
                 self._pool_dir = (
-                    base_work_pool / "rl_verifier" / f"pid_{os.getpid()}"
+                    base_work_pool / "rl_verifier" / f"pid_{os.getpid()}_{uuid.uuid4().hex[:8]}"
                 ).resolve()
             self._pool_dir.mkdir(parents=True, exist_ok=True)
 
             for idx in range(self.config.pool_size):
                 wdir = self._pool_dir / f"worker_{idx:02d}"
                 self._init_worker_dir(wdir, moon_bin)
+                self._worker_dirs.append(wdir)
                 self._worker_deps_sig[wdir] = ""
                 self._workers.put(wdir)
 
@@ -1398,6 +1555,8 @@ class RlvrRewardVerifier:
         reward_mode: RewardMode | None = None,
     ) -> VerificationResult:
         """Verify a raw or Markdown/`<think>`-wrapped model completion against isolated tests."""
+        if self._closed:
+            raise RuntimeError("RlvrRewardVerifier has been closed")
         active_mode: RewardMode = reward_mode if reward_mode is not None else self.config.reward_mode
         if active_mode not in ("binary", "curriculum_shaped"):
             raise ValueError(f"Unsupported reward_mode: {active_mode!r}")
@@ -1719,11 +1878,17 @@ def get_default_verifier(config: RewardVerifierConfig | None = None) -> RlvrRewa
 
 
 def reset_default_verifier() -> None:
-    """Reset the process-local default verifier singleton (primarily for testing)."""
+    """Reset and close the process-local default verifier singleton (primarily for testing)."""
     global _DEFAULT_VERIFIER, _DEFAULT_VERIFIER_PID
     with _DEFAULT_VERIFIER_LOCK:
+        prev = _DEFAULT_VERIFIER
         _DEFAULT_VERIFIER = None
         _DEFAULT_VERIFIER_PID = None
+    if prev is not None:
+        prev.close()
+
+
+atexit.register(reset_default_verifier)
 
 
 def compute_score(

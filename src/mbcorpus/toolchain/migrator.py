@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-import json
 from pathlib import Path
-import re
 
 from mbcorpus.io_utils import iter_project_files, read_text_bom_safe, write_text_lf_nobom
 from mbcorpus.mbt_bridge import MbtCoreBridge, find_moon_binaries
+from mbcorpus.toolchain.config_migrator import (
+    migrate_moon_mod_json_text as _shared_migrate_moon_mod_json_text,
+    migrate_moon_pkg_json_text as _shared_migrate_moon_pkg_json_text,
+    sanitize_moon_mod_text as _shared_sanitize_moon_mod_text,
+)
 from mbcorpus.toolchain.snippet_pool import SnippetEvalResult, SnippetSandboxPool
 from mbcorpus.toolchain.win_job import run_bounded_subprocess
 
@@ -40,44 +43,18 @@ class SafeSyntaxMigrator:
 
     @staticmethod
     def sanitize_moon_mod_text(mod_text: str) -> str:
-        """Strip obsolete pre-1.0 `exclude` options from `moon.mod` (`exclude is no longer supported` in RC1)."""
-        cleaned = re.sub(
-            r'(?ms)^[ \t]*"?exclude"?[ \t]*[:=][ \t]*\[[^\]]*\][ \t]*,?[ \t]*\n?',
-            "",
-            mod_text,
-        )
-        # Drop empty `options(\n)` blocks left behind when `exclude` was the sole option
-        cleaned = re.sub(r"(?ms)^[ \t]*options\([ \t\r\n]*\)[ \t]*\n?", "", cleaned)
-        return cleaned
+        """Strip obsolete pre-1.0 `exclude` options from `moon.mod` (`exclude is no longer supported`)."""
+        return _shared_sanitize_moon_mod_text(mod_text)
 
     @staticmethod
     def migrate_moon_mod_json_text(json_text: str) -> str:
-        obj = json.loads(json_text)
-        lines: list[str] = []
-        for k in ("name", "version", "readme", "repository", "license", "description", "source"):
-            val = obj.get(k)
-            if isinstance(val, str) and val:
-                lines.append(f"{k} = {json.dumps(val, ensure_ascii=False)}")
-        pref_t = obj.get("preferred-target") or obj.get("preferred_target")
-        if isinstance(pref_t, str) and pref_t.strip():
-            lines.append(f"preferred_target = {json.dumps(pref_t.strip(), ensure_ascii=False)}")
-        supp_t = obj.get("supported-targets") or obj.get("supported_targets")
-        if isinstance(supp_t, str) and supp_t.strip():
-            lines.append(f"supported_targets = {json.dumps(supp_t.strip(), ensure_ascii=False)}")
-        kws = obj.get("keywords")
-        if isinstance(kws, list) and all(isinstance(x, str) for x in kws):
-            kw_str = ", ".join(json.dumps(x, ensure_ascii=False) for x in kws)
-            lines.append(f"keywords = [ {kw_str} ]")
-        deps = obj.get("deps")
-        if isinstance(deps, dict) and deps:
-            lines.append("import {")
-            for dep_name, dep_ver in deps.items():
-                if isinstance(dep_ver, str) and dep_ver and dep_ver != "*":
-                    lines.append(f'  "{dep_name}@{dep_ver}",')
-                else:
-                    lines.append(f'  "{dep_name}",')
-            lines.append("}")
-        return "\n".join(lines) + "\n"
+        """Convert legacy `moon.mod.json` (including JSONC) into zero-warning MoonBit 1.0 `moon.mod`."""
+        return _shared_migrate_moon_mod_json_text(json_text)
+
+    @staticmethod
+    def migrate_moon_pkg_json_text(json_text: str) -> str:
+        """Convert legacy `moon.pkg.json` (including JSONC) into valid MoonBit 1.0 `moon.pkg`."""
+        return _shared_migrate_moon_pkg_json_text(json_text)
 
     def migrate_module_in_place(self, module_dir: Path) -> int:
         """Upgrade legacy assertion macros across all `.mbt` files in `module_dir` and run `moon fmt`."""

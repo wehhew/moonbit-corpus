@@ -2474,24 +2474,26 @@ def run_full_harvest(args: argparse.Namespace) -> dict[str, Any]:
 
     write_rlvr_parquet(admitted_rl_tasks, parquet_root / "rl_verifiable" / "train-00000-of-00001.parquet")
 
-    verifier = RlvrRewardVerifier(config=RewardVerifierConfig(pool_size=min(4, workers), test_timeout_sec=15.0))
     seam_checks: list[dict[str, Any]] = []
-    for task in admitted_rl_tasks[:5]:
-        gt = task.reward_model["ground_truth"]
-        ref_score = compute_score(
-            task.data_source, f"```moonbit\n{task.reference_solution}\n```", gt, verifier=verifier
-        )
-        cheat_score = compute_score(
-            task.data_source, '```moonbit\npub fn x() -> Unit { abort("cheat") }\n```', gt, verifier=verifier
-        )
-        seam_checks.append(
-            {
-                "task_id": task.id,
-                "rl_subsplit": task.rl_subsplit,
-                "ref_score": ref_score,
-                "cheat_score": cheat_score,
-            }
-        )
+    with RlvrRewardVerifier(
+        config=RewardVerifierConfig(pool_size=min(4, workers), test_timeout_sec=15.0)
+    ) as verifier:
+        for task in admitted_rl_tasks[:5]:
+            gt = task.reward_model["ground_truth"]
+            ref_score = compute_score(
+                task.data_source, f"```moonbit\n{task.reference_solution}\n```", gt, verifier=verifier
+            )
+            cheat_score = compute_score(
+                task.data_source, '```moonbit\npub fn x() -> Unit { abort("cheat") }\n```', gt, verifier=verifier
+            )
+            seam_checks.append(
+                {
+                    "task_id": task.id,
+                    "rl_subsplit": task.rl_subsplit,
+                    "ref_score": ref_score,
+                    "cheat_score": cheat_score,
+                }
+            )
 
     rl_subsplits = Counter(t.rl_subsplit for t in admitted_rl_tasks)
     report["stage5_rlvr"] = {

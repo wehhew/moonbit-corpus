@@ -6,6 +6,7 @@ from collections import OrderedDict
 import copy
 import hashlib
 import json
+import re
 import shutil
 import tempfile
 import threading
@@ -16,9 +17,132 @@ from mbcorpus._resources import (
     find_mbt_core_source_dir,
     find_source_repo_root,
     get_bundled_mbt_core_wasm,
+    get_config_path,
 )
 from mbcorpus.io_utils import read_text_bom_safe, write_jsonl
 from mbcorpus.toolchain.win_job import run_bounded_subprocess
+
+DEFAULT_MOONC_VERSION: str = "v1.0.0-rc2+ca74ebe6d"
+
+_TOOLCHAIN_VERSION_LOCK = threading.Lock()
+_CACHED_LIVE_TOOLCHAIN_VERSIONS: dict[str, str] | None = None
+_MOON_VER_ALL_RE = re.compile(r"(?m)^(moon|moonc|moonrun)\s+(\S+)")
+
+
+def clear_toolchain_version_cache() -> None:
+    """Clear the cached live toolchain version probe (primarily for testing)."""
+    global _CACHED_LIVE_TOOLCHAIN_VERSIONS
+    with _TOOLCHAIN_VERSION_LOCK:
+        _CACHED_LIVE_TOOLCHAIN_VERSIONS = None
+
+
+def _load_sources_yaml_toolchain_fallback(sources_yaml: Path | None = None) -> dict[str, str]:
+    import yaml
+
+    cfg_path = sources_yaml or get_config_path("sources.yaml")
+    if cfg_path.is_file():
+        try:
+            cfg = yaml.safe_load(read_text_bom_safe(cfg_path)) or {}
+            tc = cfg.get("toolchain") or {}
+            out: dict[str, str] = {}
+            if tc.get("moon_version"):
+                out["moon_version"] = str(tc["moon_version"]).strip()
+            if tc.get("moonc_version"):
+                out["moonc_version"] = str(tc["moonc_version"]).strip()
+            if tc.get("moonrun_version"):
+                out["moonrun_version"] = str(tc["moonrun_version"]).strip()
+            return out
+        except Exception:
+            pass
+    return {}
+
+
+def _probe_live_toolchain_versions_raw(*, use_cache: bool = True) -> dict[str, str]:
+    global _CACHED_LIVE_TOOLCHAIN_VERSIONS
+    if use_cache:
+        with _TOOLCHAIN_VERSION_LOCK:
+            if _CACHED_LIVE_TOOLCHAIN_VERSIONS is not None:
+                return dict(_CACHED_LIVE_TOOLCHAIN_VERSIONS)
+
+    detected: dict[str, str] = {}
+    moon_bin: Path | None = None
+    try:
+        moon_bin, _ = find_moon_binaries()
+        res = run_bounded_subprocess([str(moon_bin), "version", "--all"], timeout_sec=5.0)
+        if res.returncode == 0 and res.stdout.strip():
+            for m in _MOON_VER_ALL_RE.finditer(res.stdout):
+                tool_name = m.group(1).strip()
+                ver_val = m.group(2).strip()
+                if tool_name == "moon":
+                    detected["moon_version"] = ver_val
+                elif tool_name == "moonc":
+                    detected["moonc_version"] = ver_val
+                elif tool_name == "moonrun":
+                    detected["moonrun_version"] = ver_val
+    except (FileNotFoundError, OSError):
+        pass
+
+    if "moonc_version" not in detected:
+        moonc_str = shutil.which("moonc")
+        moonc_bin: Path | None = Path(moonc_str) if moonc_str else None
+        if moonc_bin is None and moon_bin is not None:
+            cand = moon_bin.parent / (
+                "moonc.exe" if (moon_bin.parent / "moonc.exe").exists() else "moonc"
+            )
+            if cand.exists():
+                moonc_bin = cand
+        if moonc_bin is not None and moonc_bin.exists():
+            res_c = run_bounded_subprocess([str(moonc_bin), "-v"], timeout_sec=5.0)
+            if res_c.returncode == 0 and res_c.stdout.strip():
+                line = res_c.stdout.strip().splitlines()[0].strip()
+                if line.startswith("moonc "):
+                    line = line[len("moonc ") :].strip()
+                ver = line.split(" (", 1)[0].strip()
+                if ver:
+                    detected["moonc_version"] = ver
+
+    if detected and use_cache:
+        with _TOOLCHAIN_VERSION_LOCK:
+            _CACHED_LIVE_TOOLCHAIN_VERSIONS = dict(detected)
+    return detected
+
+
+def detect_live_toolchain_versions(
+    *,
+    sources_yaml: Path | None = None,
+    use_cache: bool = True,
+) -> dict[str, str]:
+    """Dynamically probe live `moon` / `moonc` / `moonrun` versions via `moon version --all`
+    (with `moonc -v` fallback), falling back to `configs/sources.yaml` only if binaries are absent.
+    """
+    detected = _probe_live_toolchain_versions_raw(use_cache=use_cache)
+    fallback = _load_sources_yaml_toolchain_fallback(sources_yaml)
+    return {
+        "moon_version": detected.get("moon_version") or fallback.get("moon_version") or "",
+        "moonc_version": (
+            detected.get("moonc_version")
+            or fallback.get("moonc_version")
+            or DEFAULT_MOONC_VERSION
+        ),
+        "moonrun_version": detected.get("moonrun_version") or fallback.get("moonrun_version") or "",
+    }
+
+
+def detect_live_moonc_version(
+    *,
+    sources_yaml: Path | None = None,
+    fallback: str | None = None,
+    use_cache: bool = True,
+) -> str:
+    """Return live `moonc` version string, falling back to `fallback` or `configs/sources.yaml`."""
+    detected = _probe_live_toolchain_versions_raw(use_cache=use_cache)
+    live = detected.get("moonc_version", "").strip()
+    if live:
+        return live
+    if fallback:
+        return fallback
+    cfg_fb = _load_sources_yaml_toolchain_fallback(sources_yaml)
+    return cfg_fb.get("moonc_version") or DEFAULT_MOONC_VERSION
 
 
 def find_moon_binaries() -> tuple[Path, Path]:
