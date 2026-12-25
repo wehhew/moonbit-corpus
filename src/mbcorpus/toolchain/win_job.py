@@ -261,6 +261,24 @@ def _try_attach_cgroup_v2_memory_limit(
         return None
 
 
+def _cgroup_v2_oom_killed(cg_dir: Path | None) -> bool:
+    """Return True if Linux cgroup v2 `memory.events` recorded an `oom_kill` event."""
+    if cg_dir is None:
+        return False
+    events_file = cg_dir / "memory.events"
+    try:
+        for line in events_file.read_text(encoding="utf-8", errors="ignore").splitlines():
+            parts = line.split()
+            if len(parts) >= 2 and parts[0] == "oom_kill":
+                try:
+                    return int(parts[1]) > 0
+                except ValueError:
+                    return False
+    except OSError:
+        return False
+    return False
+
+
 def _cleanup_cgroup_v2_dir(cg_dir: Path | None) -> None:
     if cg_dir is None:
         return
@@ -279,11 +297,16 @@ def _monitor_linux_pgid_rss(
     *,
     proc_root: Path = Path("/proc"),
     poll_interval_sec: float = 0.05,
+    is_alive: Any | None = None,
 ) -> None:
     """Watchdog enforcing physical `VmRSS` cap across a POSIX PGID without breaking V8 virtual memory."""
     while not stop_event.is_set():
+        if is_alive is not None and not is_alive():
+            break
         rss = _read_pgid_rss_bytes(pgid, proc_root=proc_root)
         if rss > limit_bytes:
+            if stop_event.is_set() or (is_alive is not None and not is_alive()):
+                break
             oom_flag[0] = True
             on_oom()
             break
@@ -434,6 +457,7 @@ def run_bounded_subprocess(
                         oom_exceeded,
                         _kill_tree,
                     ),
+                    kwargs={"is_alive": lambda: proc.poll() is None},
                     daemon=True,
                 )
                 t_rss.start()
@@ -464,6 +488,8 @@ def run_bounded_subprocess(
         rss_stop.set()
         if t_rss is not None:
             t_rss.join(timeout=1.0)
+        if not oom_exceeded[0] and _cgroup_v2_oom_killed(cgroup_dir):
+            oom_exceeded[0] = True
         t_out.join(timeout=2.0)
         t_err.join(timeout=2.0)
         elapsed = time.perf_counter() - t0

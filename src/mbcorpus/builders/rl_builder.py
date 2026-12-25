@@ -226,9 +226,6 @@ _MOON_MOD_JSON_PREFERRED_TARGET_RE = re.compile(
 _PUB_CONST_OR_LET_RE = re.compile(
     r"(?m)^[ \t]*pub(?:\([^)\n]*\))?[ \t]+(?:const|let)[ \t]+([A-Za-z_][A-Za-z0-9_]*)\b"
 )
-_DANGEROUS_HOOK_RE = re.compile(
-    r"(?i)(?:\bpre[-_]?build\b|\bpost[-_]?add\b|--moonbit-unstable-prebuild)"
-)
 _ASSERTION_STMT_START_RE = re.compile(
     r"^[ \t]*(?:assert_eq|assert_ne|assert_not_eq|assert_true|assert_false|inspect|json_inspect|debug_inspect)\s*\("
 )
@@ -237,6 +234,7 @@ _ABORT_OR_PANIC_RE = re.compile(
     r"|(?:\.\s*todo|\btodo)\s*[!(]"
     r"|@[A-Za-z0-9_/-]+\s*\.\s*todo\b"
     r"|(?<!\.)\.\.\.(?!\.)"
+    r"|\bdeclare\s+(?:pub(?:\([^)]*\))?\s+)?(?:fn|let|const|impl)\b"
     r"|\|>\s*(?:@[A-Za-z0-9_/-]+\.)?(?:abort|panic|todo)\b"
     r"|(?<![.\w])(?:@[A-Za-z0-9_/-]+\.)?(?:abort|panic)\b(?!\s*[:~=]))"
 )

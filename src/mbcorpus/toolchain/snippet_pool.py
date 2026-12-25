@@ -15,6 +15,10 @@ from typing import Any, Iterable, Literal, Mapping
 from mbcorpus._resources import get_empty_wasm_policy_path
 from mbcorpus.io_utils import EXCLUDED_DIRS, force_rmtree, write_text_lf_nobom
 from mbcorpus.mbt_bridge import MbtCoreBridge, find_moon_binaries
+from mbcorpus.toolchain.config_migrator import (
+    parse_supported_targets_expr,
+    strip_comments_outside_strings,
+)
 from mbcorpus.toolchain.mooncakes_deps import (
     DEFAULT_ALLOWED_EXTERNAL_RL_DEPS,
     ResolvedDepsPlan,
@@ -64,11 +68,17 @@ def resolve_sandbox_wasm_target(
     mod_text = str(scaffold_files.get("moon.mod") or scaffold_files.get("moon.mod.json") or "")
     if not mod_text:
         return "wasm"
-    scrubbed = _WHOLE_LINE_COMMENT_RE.sub("", mod_text)
-    if _PREFERRED_WASM_GC_RE.search(scrubbed):
-        return "wasm-gc"
+    scrubbed = strip_comments_outside_strings(mod_text)
     val = _extract_supported_targets_text(scrubbed)
-    if val and "wasm-gc" in val and not _STANDALONE_WASM_RE.search(val):
+    enabled, is_explicit = parse_supported_targets_expr(val)
+    if is_explicit:
+        has_wasm = "wasm" in enabled
+        has_wasm_gc = "wasm-gc" in enabled
+        if has_wasm_gc and not has_wasm:
+            return "wasm-gc"
+        if has_wasm and not has_wasm_gc:
+            return "wasm"
+    if _PREFERRED_WASM_GC_RE.search(scrubbed):
         return "wasm-gc"
     return "wasm"
 

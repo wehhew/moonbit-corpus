@@ -25,6 +25,7 @@ from mbcorpus.io_utils import (
     sha256_file,
     write_jsonl,
 )
+from mbcorpus.toolchain.config_migrator import has_dangerous_config_hooks
 from mbcorpus.toolchain.win_job import run_bounded_subprocess
 
 DEFAULT_GIT_INDEX_URL = "https://mooncakes.io/git/index"
@@ -309,9 +310,7 @@ def parse_index_file(index_file: Path) -> list[IndexVersionEntry]:
         )
         has_build_script = bool(
             obj.get("--moonbit-unstable-prebuild")
-            or obj.get("pre-build")
-            or obj.get("postadd")
-            or obj.get("scripts")
+            or has_dangerous_config_hooks("moon.mod.json", stripped)
         )
 
         entry = IndexVersionEntry(

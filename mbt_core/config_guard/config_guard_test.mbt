@@ -246,4 +246,85 @@ test "block foreign_library, native-stub, cc flags, and link.native while allowi
   )
   assert_eq(rep_wasm_json.parse_errors.length(), 0)
   assert_eq(rep_wasm_json.has_dangerous_hooks, false)
+
+  // Mixed wasm + native link map MUST still be rejected
+  let mixed_link_pkg =
+    #|options(
+    #|  link: {
+    #|    "wasm": { "exports": [ "add" ] },
+    #|    "native": {},
+    #|  },
+    #|)
+  assert_eq(
+    @config_guard.inspect_package_config(
+      filename="moon.pkg",
+      content=mixed_link_pkg,
+    ).has_dangerous_hooks,
+    true,
+  )
+}
+
+///|
+test "malformed configs still catch hooks/foreign_library/link.native while benign metadata mentioning pre-build is allowed" {
+  // Benign module metadata mentioning `pre-build` must not be quarantined
+  let benign_mod =
+    #|name = "alice/pre-build-helper"
+    #|version = "0.1.0"
+    #|description = "Handles pre-build analysis cleanly"
+    #|repository = "https://github.com/alice/pre-build"
+    #|keywords = ["pre-build", "tools"]
+  let rep_benign_mod = @config_guard.inspect_module_config(
+    filename="moon.mod",
+    content=benign_mod,
+  )
+  assert_eq(rep_benign_mod.parse_errors.length(), 0)
+  assert_eq(rep_benign_mod.has_dangerous_hooks, false)
+
+  // Malformed JSON containing scripts, link.native, or foreign_library MUST still flag dangerous
+  let bad_json_scripts = "{\"scripts\": {\"postbuild\": \"id\"}, invalid}"
+  assert_eq(
+    @config_guard.inspect_package_config(
+      filename="moon.pkg.json",
+      content=bad_json_scripts,
+    ).has_dangerous_hooks,
+    true,
+  )
+  let bad_json_link = "{\"link\": {\"native\": {}}, broken}"
+  assert_eq(
+    @config_guard.inspect_package_config(
+      filename="moon.pkg.json",
+      content=bad_json_link,
+    ).has_dangerous_hooks,
+    true,
+  )
+  let bad_json_foreign = "{\"pkgtype\": {\"kind\": \"foreign_library\"}, broken}"
+  assert_eq(
+    @config_guard.inspect_package_config(
+      filename="moon.pkg.json",
+      content=bad_json_foreign,
+    ).has_dangerous_hooks,
+    true,
+  )
+
+  // Malformed DSL with unclosed brace before pkgtype(kind: "foreign_library") or link.native
+  let bad_dsl_foreign =
+    #|options(broken: {
+    #|pkgtype(kind: "foreign_library")
+  assert_eq(
+    @config_guard.inspect_package_config(
+      filename="moon.pkg",
+      content=bad_dsl_foreign,
+    ).has_dangerous_hooks,
+    true,
+  )
+  let bad_dsl_link =
+    #|options(broken: {
+    #|link: { "native": {} }
+  assert_eq(
+    @config_guard.inspect_package_config(
+      filename="moon.pkg",
+      content=bad_dsl_link,
+    ).has_dangerous_hooks,
+    true,
+  )
 }

@@ -47,6 +47,7 @@ from mbcorpus.toolchain.config_migrator import (
     DANGEROUS_CONFIG_HOOK_KEYS,
     has_dangerous_config_hooks,
     load_json_lenient_or_none,
+    strip_comments_outside_strings,
 )
 
 if TYPE_CHECKING:
@@ -108,7 +109,7 @@ def is_safe_dep_module_name(module_name: str) -> bool:
 
 
 def _strip_line_comments(text: str) -> str:
-    return re.sub(r"(?m)//[^\n]*", "", text)
+    return strip_comments_outside_strings(text)
 
 
 @dataclass(frozen=True)
@@ -135,8 +136,8 @@ def parse_moon_mod_external_deps(mod_text: str) -> ParsedModDeps:
     norm = mod_text.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
     raw_specs: list[tuple[str, str]] = []
 
-    stripped = norm.lstrip()
-    if stripped.startswith("{"):
+    scrubbed = _strip_line_comments(norm)
+    if scrubbed.lstrip().startswith("{"):
         obj = load_json_lenient_or_none(norm)
         if isinstance(obj, Mapping) and isinstance(obj.get("deps"), Mapping):
             for k, v in obj["deps"].items():
@@ -148,7 +149,6 @@ def parse_moon_mod_external_deps(mod_text: str) -> ParsedModDeps:
                     ver_raw = str(v.get("version") or "").strip()
                 raw_specs.append((mod_raw, ver_raw))
     else:
-        scrubbed = _strip_line_comments(norm)
         for m_imp in _MOD_IMPORT_BLOCK_RE.finditer(scrubbed):
             for spec in re.findall(r'"([^"\r\n]*)"', m_imp.group(1)):
                 clean = spec.strip()
@@ -190,7 +190,8 @@ def parse_moon_pkg_imported_paths(pkg_text: str) -> tuple[str, ...]:
     norm = pkg_text.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
     paths: list[str] = []
     seen: set[str] = set()
-    if norm.lstrip().startswith("{"):
+    scrubbed = _strip_line_comments(norm)
+    if scrubbed.lstrip().startswith("{"):
         obj = load_json_lenient_or_none(norm)
         if isinstance(obj, Mapping):
             for key in ("import", "test-import", "wbtest-import"):
@@ -206,7 +207,6 @@ def parse_moon_pkg_imported_paths(pkg_text: str) -> tuple[str, ...]:
                             paths.append(ps)
         return tuple(paths)
 
-    scrubbed = _strip_line_comments(norm)
     for m_imp in _MOD_IMPORT_BLOCK_RE.finditer(scrubbed):
         for p in re.findall(r'"([^"\r\n]+)"', m_imp.group(1)):
             ps = p.strip()

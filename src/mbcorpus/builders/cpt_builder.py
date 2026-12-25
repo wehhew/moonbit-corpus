@@ -60,6 +60,7 @@ from mbcorpus.toolchain.config_migrator import (
     DANGEROUS_CONFIG_HOOK_KEYS,
     inspect_config_security,
     migrate_moon_pkg_json_text as _shared_migrate_moon_pkg_json_text,
+    strip_comments_outside_strings,
 )
 from mbcorpus.toolchain.migrator import SafeSyntaxMigrator
 from mbcorpus.toolchain.module_runner import ModuleWorkspaceRunner
@@ -1079,8 +1080,8 @@ def parse_moon_pkg_imports(pkg_content: str, bridge: MbtCoreBridge | None = None
         except Exception:
             pass
 
-    # Strip `//` comments outside string literals before matching `import { ... }` blocks
-    uncommented = re.sub(r'(?m)//[^\n]*', "", norm)
+    # Strip `//` and `/* */` comments outside string literals before matching `import { ... }` blocks
+    uncommented = strip_comments_outside_strings(norm)
     imports: list[str] = []
     for m_blk in _IMPORT_BLOCK_RE.finditer(uncommented):
         prefix_kind = (m_blk.group("prefix_kind") or "").strip().strip('"')

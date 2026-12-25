@@ -92,13 +92,14 @@ _EXTERN_KW_RE = re.compile(r"\bextern\b")
 _EXTERNAL_ATTR_RE = re.compile(r"#\s*external\b")
 _FFI_STUB_BODY_RE = re.compile(r'\)\s*->\s*[^\n={]+=\s*"')
 _TEST_BLOCK_RE = re.compile(r'\btest(?:\s+"[^"]*"|\s*\{)')
-_INIT_BLOCK_RE = re.compile(r"\bfn[ \t]+init\b")
-_MAIN_BLOCK_RE = re.compile(r"\bfn[ \t]+main\b")
+_INIT_BLOCK_RE = re.compile(r"\bfn\s+init\b")
+_MAIN_BLOCK_RE = re.compile(r"\bfn\s+main\b")
 _ABORT_OR_PANIC_RE = re.compile(
     r"(?:\b(?:abort|panic)\s*[!(]"
     r"|(?:\.\s*todo|\btodo)\s*[!(]"
     r"|@[A-Za-z0-9_/-]+\s*\.\s*todo\b"
     r"|(?<!\.)\.\.\.(?!\.)"
+    r"|\bdeclare\s+(?:pub(?:\([^)]*\))?\s+)?(?:fn|let|const|impl)\b"
     r"|\|>\s*(?:@[A-Za-z0-9_/-]+\.)?(?:abort|panic|todo)\b"
     r"|(?<![.\w])(?:@[A-Za-z0-9_/-]+\.)?(?:abort|panic)\b(?!\s*[:~=]))"
 )
@@ -107,11 +108,17 @@ _SUPPRESSED_ATTR_RE = re.compile(
 )
 _ALIAS_ATTR_OPEN_RE = re.compile(r"#\s*alias\s*\(")
 _USING_BLOCK_RE = re.compile(r"\busing\s+@[A-Za-z0-9_/-]+\s*\{([^}]*)\}")
+_PROTECTED_SHADOW_FN_NAMES: tuple[str, ...] = _ASSERTION_HELPER_NAMES + ("abort", "panic", "todo")
+_PROTECTED_SHADOW_LET_NAMES: tuple[str, ...] = _ASSERTION_HELPER_NAMES + ("abort", "panic")
+_PROTECTED_BUILTIN_SHADOW_SET: frozenset[str] = frozenset(_PROTECTED_SHADOW_FN_NAMES)
 _SHADOWED_ASSERT_FN_RE = re.compile(
-    r"\bfn(?:[ \t]*\[[^\n\]]+\])?[ \t]+(?:" + "|".join(_ASSERTION_HELPER_NAMES) + r")\b"
+    r"\bfn(?:\s*\[[^\]]+\])?\s+(?:" + "|".join(_PROTECTED_SHADOW_FN_NAMES) + r")\b"
 )
 _SHADOWED_ASSERT_LET_RE = re.compile(
-    r"\b(?:let|const)[ \t]+(?:mut[ \t]+)?(?:" + "|".join(_ASSERTION_HELPER_NAMES) + r")\b"
+    r"\b(?:let|const)\s+(?:mut\s+)?(?:" + "|".join(_PROTECTED_SHADOW_LET_NAMES) + r")\b"
+)
+_SHADOWED_TOP_LET_TODO_RE = re.compile(
+    r"(?m)^(?:pub(?:\([^)]*\))?\s+)?(?:let|const)\s+todo\b"
 )
 
 # Suspicious host-probing patterns checked across string literals and non-comment source.
@@ -536,8 +543,9 @@ def _split_code_and_string_literals(source: str) -> tuple[str, list[str], str]:
             non_comment_chars.append(ch)
             code_chars.append("\n" if ch == "\n" else " ")
             if ch == "\\" and i + 1 < n:
-                non_comment_chars.append(source[i + 1])
-                code_chars.append("  ")
+                nxt = source[i + 1]
+                non_comment_chars.append(nxt)
+                code_chars.append("\n" if nxt == "\n" else " ")
                 i += 2
                 continue
             if ch in ("'", "\n"):
@@ -707,7 +715,7 @@ def _scan_alias_and_using_violations(code_only: str, non_comment: str) -> list[s
         elif cleaned == "main":
             if "forbidden_main_block" not in found:
                 found.append("forbidden_main_block")
-        elif cleaned in _ASSERTION_HELPER_SET:
+        elif cleaned in _PROTECTED_BUILTIN_SHADOW_SET:
             if "shadowed_assertion_helper" not in found:
                 found.append("shadowed_assertion_helper")
 
@@ -796,7 +804,11 @@ def scan_python_anticheat(code: str) -> list[str]:
         _add("contains_abort_or_panic_stub")
     if _SUPPRESSED_ATTR_RE.search(code_only):
         _add("forbidden_compiler_attribute")
-    if _SHADOWED_ASSERT_FN_RE.search(code_only) or _SHADOWED_ASSERT_LET_RE.search(code_only):
+    if (
+        _SHADOWED_ASSERT_FN_RE.search(code_only)
+        or _SHADOWED_ASSERT_LET_RE.search(code_only)
+        or _SHADOWED_TOP_LET_TODO_RE.search(code_only)
+    ):
         _add("shadowed_assertion_helper")
     for av in _scan_alias_and_using_violations(code_only, non_comment):
         _add(av)
@@ -916,6 +928,7 @@ class RlvrRewardVerifier:
 
         self._pool_init_lock = threading.Lock()
         self._pool_initialized = False
+        self._pool_dir_created = False
         self._closed = False
         self._workers: queue.Queue[Path] = queue.Queue()
         self._worker_dirs: list[Path] = []
@@ -941,6 +954,7 @@ class RlvrRewardVerifier:
                 return
             self._closed = True
             was_initialized = self._pool_initialized
+            created_dir = self._pool_dir_created
             pool_dir = self._pool_dir
             worker_dirs: list[Path] = list(self._worker_dirs)
 
@@ -966,8 +980,9 @@ class RlvrRewardVerifier:
             self._worker_deps_sig.clear()
             self._worker_dirs.clear()
             self._pool_initialized = False
+            self._pool_dir_created = False
 
-            if was_initialized and pool_dir is not None and pool_dir.exists():
+            if (was_initialized or created_dir) and pool_dir is not None and pool_dir.exists():
                 try:
                     force_rmtree(pool_dir)
                 except OSError:
@@ -1094,6 +1109,7 @@ class RlvrRewardVerifier:
                     base_work_pool / "rl_verifier" / f"pid_{os.getpid()}_{uuid.uuid4().hex[:8]}"
                 ).resolve()
             self._pool_dir.mkdir(parents=True, exist_ok=True)
+            self._pool_dir_created = True
 
             for idx in range(self.config.pool_size):
                 wdir = self._pool_dir / f"worker_{idx:02d}"
