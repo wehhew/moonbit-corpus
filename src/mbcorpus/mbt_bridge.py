@@ -6,6 +6,7 @@ from collections import OrderedDict
 import copy
 import hashlib
 import json
+import os
 import re
 import shutil
 import tempfile
@@ -27,6 +28,60 @@ DEFAULT_MOONC_VERSION: str = "v1.0.0-rc2+ca74ebe6d"
 _TOOLCHAIN_VERSION_LOCK = threading.Lock()
 _CACHED_LIVE_TOOLCHAIN_VERSIONS: dict[str, str] | None = None
 _MOON_VER_ALL_RE = re.compile(r"(?m)^(moon|moonc|moonrun)\s+(\S+)")
+
+_MBT_CORE_SKIP_DIRS: frozenset[str] = frozenset(
+    {"_build", ".mooncakes", ".git", "target", "__pycache__"}
+)
+_BUILT_WASM_CACHE_LOCK = threading.Lock()
+_BUILT_WASM_PATH_LOCKS: dict[Path, threading.Lock] = {}
+# Maps (resolved_source_core, str(moon_bin)) -> (src_sig_hex, max_src_mtime_ns, wasm_path, wasm_mtime_ns, wasm_size)
+_BUILT_WASM_CACHE: dict[tuple[Path, str], tuple[str, int, Path, int, int]] = {}
+
+
+def clear_mbt_core_build_cache() -> None:
+    """Clear the process-level `mbt_core` Wasm build cache (primarily for testing)."""
+    with _BUILT_WASM_CACHE_LOCK:
+        _BUILT_WASM_CACHE.clear()
+
+
+def _get_source_build_lock(source_mbt_core: Path) -> threading.Lock:
+    resolved = source_mbt_core.resolve()
+    with _BUILT_WASM_CACHE_LOCK:
+        lock = _BUILT_WASM_PATH_LOCKS.get(resolved)
+        if lock is None:
+            lock = threading.Lock()
+            _BUILT_WASM_PATH_LOCKS[resolved] = lock
+        return lock
+
+
+def _compute_mbt_core_source_signature(source_mbt_core: Path) -> tuple[str, int]:
+    """Compute a fast deterministic mtime+size signature for all source/config files under `mbt_core`."""
+    hasher = hashlib.sha256()
+    max_mtime_ns = 0
+    entries: list[tuple[str, int, int]] = []
+    root_str = str(source_mbt_core)
+    for dirpath, dirnames, filenames in os.walk(root_str):
+        dirnames[:] = sorted(d for d in dirnames if d not in _MBT_CORE_SKIP_DIRS)
+        rel_dir = os.path.relpath(dirpath, root_str)
+        for fname in sorted(filenames):
+            full_path = os.path.join(dirpath, fname)
+            try:
+                st = os.stat(full_path)
+            except OSError:
+                continue
+            rel_posix = (
+                fname if rel_dir == "." else f"{rel_dir.replace(os.sep, '/')}/{fname}"
+            )
+            mtime_ns = int(st.st_mtime_ns)
+            size = int(st.st_size)
+            if mtime_ns > max_mtime_ns:
+                max_mtime_ns = mtime_ns
+            entries.append((rel_posix, mtime_ns, size))
+
+    entries.sort()
+    for rel_posix, mtime_ns, size in entries:
+        hasher.update(f"{rel_posix}\0{mtime_ns}\0{size}\n".encode("utf-8"))
+    return hasher.hexdigest(), max_mtime_ns
 
 
 def clear_toolchain_version_cache() -> None:
@@ -215,29 +270,68 @@ class MbtCoreBridge:
             # with any bundled wheel binary.
             source_mbt_core = find_mbt_core_source_dir(self.repo_root)
             if source_mbt_core is not None:
-                candidates = [
-                    source_mbt_core / "_build" / "wasm" / "release" / "build" / "cmd" / "main" / "main.wasm",
-                    source_mbt_core / "_build" / "wasm" / "debug" / "build" / "cmd" / "main" / "main.wasm",
-                ]
-                res = run_bounded_subprocess(
-                    [str(self.moon_bin), "-C", str(source_mbt_core), "build", "--target", "wasm", "--release"],
-                    timeout_sec=60.0,
-                )
-                if res.returncode != 0:
-                    raise RuntimeError(
-                        f"Failed to build mbt_core (rc={res.returncode}):\n{res.stdout}\n{res.stderr}"
+                resolved_core = source_mbt_core.resolve()
+                cache_key = (resolved_core, str(self.moon_bin))
+                source_lock = _get_source_build_lock(resolved_core)
+                with source_lock:
+                    src_sig, max_src_mtime_ns = _compute_mbt_core_source_signature(resolved_core)
+                    with _BUILT_WASM_CACHE_LOCK:
+                        cached_entry = _BUILT_WASM_CACHE.get(cache_key)
+                    if cached_entry is not None:
+                        c_sig, _c_max_src, c_wasm, c_wasm_mtime_ns, c_wasm_size = cached_entry
+                        if c_sig == src_sig and c_wasm.is_file():
+                            try:
+                                w_stat = c_wasm.stat()
+                                if (
+                                    int(w_stat.st_mtime_ns) == c_wasm_mtime_ns
+                                    and int(w_stat.st_size) == c_wasm_size
+                                    and int(w_stat.st_mtime_ns) >= max_src_mtime_ns
+                                ):
+                                    self._wasm_path = c_wasm
+                                    return self._wasm_path
+                            except OSError:
+                                pass
+
+                    candidates = [
+                        resolved_core / "_build" / "wasm" / "release" / "build" / "cmd" / "main" / "main.wasm",
+                        resolved_core / "_build" / "wasm" / "debug" / "build" / "cmd" / "main" / "main.wasm",
+                    ]
+                    res = run_bounded_subprocess(
+                        [str(self.moon_bin), "-C", str(resolved_core), "build", "--target", "wasm", "--release"],
+                        timeout_sec=60.0,
                     )
-                for cand in candidates:
-                    if cand.exists():
-                        self._wasm_path = cand.resolve()
-                        return self._wasm_path
-                found = list((source_mbt_core / "_build").rglob("main.wasm"))
-                if not found:
-                    raise FileNotFoundError(
-                        f"Built mbt_core but could not locate main.wasm under {source_mbt_core / '_build'}"
-                    )
-                self._wasm_path = found[0].resolve()
-                return self._wasm_path
+                    if res.returncode != 0:
+                        raise RuntimeError(
+                            f"Failed to build mbt_core (rc={res.returncode}):\n{res.stdout}\n{res.stderr}"
+                        )
+                    built_wasm: Path | None = None
+                    for cand in candidates:
+                        if cand.exists():
+                            built_wasm = cand.resolve()
+                            break
+                    if built_wasm is None:
+                        found = list((resolved_core / "_build").rglob("main.wasm"))
+                        if not found:
+                            raise FileNotFoundError(
+                                f"Built mbt_core but could not locate main.wasm under {resolved_core / '_build'}"
+                            )
+                        built_wasm = found[0].resolve()
+
+                    try:
+                        w_stat = built_wasm.stat()
+                        with _BUILT_WASM_CACHE_LOCK:
+                            _BUILT_WASM_CACHE[cache_key] = (
+                                src_sig,
+                                max_src_mtime_ns,
+                                built_wasm,
+                                int(w_stat.st_mtime_ns),
+                                int(w_stat.st_size),
+                            )
+                    except OSError:
+                        pass
+
+                    self._wasm_path = built_wasm
+                    return self._wasm_path
 
             # Installed wheel fallback (no `mbt_core/moon.mod` source checkout present):
             bundled_wasm = get_bundled_mbt_core_wasm()
@@ -370,7 +464,7 @@ class MbtCoreBridge:
         requests: list[dict[str, Any]],
         timeout_sec: float = 30.0,
         *,
-        max_chunk_items: int = 48,
+        max_chunk_items: int = 256,
         max_chunk_chars: int = 512_000,
     ) -> list[dict[str, Any]]:
         if not requests:

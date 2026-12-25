@@ -86,30 +86,7 @@ def _make_routed_record(
     )
 
 
-@pytest.fixture(scope="session")
-def bridge() -> MbtCoreBridge:
-    if not HAS_MOON:
-        pytest.skip("MoonBit toolchain not installed")
-    b = MbtCoreBridge(repo_root=WORKTREE_ROOT)
-    b.ensure_built()
-    return b
-
-
-@pytest.fixture(scope="session")
-def sandbox_pool(
-    tmp_path_factory: pytest.TempPathFactory,
-    bridge: MbtCoreBridge,
-) -> SnippetSandboxPool:
-    pool_dir = tmp_path_factory.mktemp("p1_rl_pool")
-    return SnippetSandboxPool(
-        pool_dir=pool_dir,
-        wasm_policy_path=WORKTREE_ROOT / "configs" / "empty_wasm_policy.json",
-        bridge=bridge,
-        pool_size=1,
-        test_timeout_sec=15.0,
-        memory_limit_mb=1024,
-        max_output_bytes=262_144,
-    )
+# `bridge` and `sandbox_pool` session fixtures are provided by `tests/conftest.py`.
 
 
 # ===========================================================================

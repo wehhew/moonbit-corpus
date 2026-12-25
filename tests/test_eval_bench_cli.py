@@ -45,17 +45,12 @@ ADD_TESTS = (
 
 
 @pytest.fixture(scope="module")
-def eval_bench_pool(tmp_path_factory: pytest.TempPathFactory) -> tuple[SafeSyntaxMigrator, SnippetSandboxPool]:
-    bridge = MbtCoreBridge(repo_root=WORKTREE_ROOT)
-    bridge.ensure_built()
-    migrator = SafeSyntaxMigrator(bridge=bridge)
-    pool = SnippetSandboxPool(
-        pool_dir=tmp_path_factory.mktemp("eval_bench_cli_pool"),
-        bridge=bridge,
-        pool_size=1,
-        test_timeout_sec=15.0,
-    )
-    return migrator, pool
+def eval_bench_pool(
+    shared_mbt_bridge: MbtCoreBridge,
+    shared_sandbox_pool: SnippetSandboxPool,
+) -> tuple[SafeSyntaxMigrator, SnippetSandboxPool]:
+    migrator = SafeSyntaxMigrator(bridge=shared_mbt_bridge)
+    return migrator, shared_sandbox_pool
 
 
 def test_reasoning_budget_and_chat_template_resolution() -> None:

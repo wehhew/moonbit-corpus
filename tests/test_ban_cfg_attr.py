@@ -43,11 +43,7 @@ CLEAN_DOCSTRING_AND_STRING_CFG = (
 )
 
 
-@pytest.fixture(scope="module")
-def live_bridge() -> MbtCoreBridge:
-    b = MbtCoreBridge(repo_root=WORKTREE_ROOT)
-    b.ensure_built()
-    return b
+# `live_bridge` session fixture is provided by `tests/conftest.py`.
 
 
 def test_mbt_core_bridge_and_python_anticheat_ban_all_cfg_variants(live_bridge: MbtCoreBridge) -> None:

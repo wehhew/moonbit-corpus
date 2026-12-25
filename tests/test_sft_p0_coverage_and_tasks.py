@@ -532,20 +532,16 @@ def test_docstring_to_code_blocks_rl_exclusive_clusters() -> None:
     not HAS_MOON,
     reason="MoonBit `moon` / `moonrun` toolchain not installed on this runner",
 )
-def test_live_moon_multifile_sibling_context_and_verify_sft_records(tmp_path: Path) -> None:
+def test_live_moon_multifile_sibling_context_and_verify_sft_records(
+    tmp_path: Path,
+    shared_mbt_bridge: MbtCoreBridge,
+    shared_sandbox_pool: SnippetSandboxPool,
+) -> None:
     """Real `MbtCoreBridge` + real `SnippetSandboxPool` regression proving valid MoonBit 1.0
     cross-file `type RawId = Int` + `struct Pair` context resolution and `verify_sft_records`.
     """
-    bridge = MbtCoreBridge(repo_root=REPO_ROOT)
-    bridge.ensure_built()
-    pool = SnippetSandboxPool(
-        pool_dir=tmp_path / "live_p0_sft_pool",
-        bridge=bridge,
-        pool_size=1,
-        test_timeout_sec=15.0,
-        memory_limit_mb=1024,
-        max_output_bytes=262_144,
-    )
+    bridge = shared_mbt_bridge
+    pool = shared_sandbox_pool
     routed = _make_cpt_routing(cid="cand_live_p0_ctx", cluster_id="cluster_live_p0_ctx")
     files = {
         "types.mbt": (

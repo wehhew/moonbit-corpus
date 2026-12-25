@@ -85,11 +85,7 @@ from mbcorpus.toolchain.win_job import (
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
-@pytest.fixture(scope="module")
-def live_bridge() -> MbtCoreBridge:
-    b = MbtCoreBridge(repo_root=REPO_ROOT)
-    b.ensure_built()
-    return b
+# `live_bridge` session fixture is provided by `tests/conftest.py`.
 
 
 # ==============================================================================

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 import hashlib
 import json
@@ -40,6 +41,49 @@ _SUPPORTED_TARGETS_ARRAY_RE = re.compile(
 _WHOLE_LINE_COMMENT_RE = re.compile(r"(?m)^[ \t]*//[^\n]*$")
 _QUOTED_STR_RE = re.compile(r'"([^"\r\n]+)"')
 _STANDALONE_WASM_RE = re.compile(r"(?<![A-Za-z0-9_-])wasm(?!-gc)(?![A-Za-z0-9_-])")
+_MOON_TEST_SUMMARY_LINE_RE = re.compile(
+    r"^Total tests:\s*(\d+),\s*passed:\s*(\d+),\s*failed:\s*(\d+)(?:,\s*skipped:\s*(\d+))?\.$"
+)
+_MOON_TEST_RUNTIME_CRASH_MARKERS: tuple[str, ...] = (
+    "failed to execute a MoonBit test",
+    "failed to run test for target",
+)
+
+
+@dataclass(frozen=True)
+class MoonTestSummary:
+    """Structured summary parsed from the final `moon test` summary line."""
+
+    total: int
+    passed: int
+    failed: int
+    skipped: int = 0
+
+
+def parse_moon_test_summary(stdout: str) -> MoonTestSummary | None:
+    """Parse the final authentic `Total tests: N, passed: P, failed: F[, skipped: S].` line.
+
+    Scans from the end of stdout so any earlier user `println(...)` output cannot shadow
+    the authentic summary emitted by `moon test` upon completion.
+    """
+    for raw_line in reversed(stdout.splitlines()):
+        s = raw_line.strip()
+        if not s:
+            continue
+        m = _MOON_TEST_SUMMARY_LINE_RE.match(s)
+        if m:
+            return MoonTestSummary(
+                total=int(m.group(1)),
+                passed=int(m.group(2)),
+                failed=int(m.group(3)),
+                skipped=int(m.group(4) or 0),
+            )
+    return None
+
+
+def has_moon_test_runtime_crash(stderr: str) -> bool:
+    """Detect Wasm test-driver crashes (e.g. stack overflow) where compilation succeeded."""
+    return any(marker in stderr for marker in _MOON_TEST_RUNTIME_CRASH_MARKERS)
 
 
 def _extract_supported_targets_text(mod_text: str) -> str:
@@ -232,11 +276,19 @@ class SnippetSandboxPool:
         self._lru: OrderedDict[tuple[str, str], SnippetEvalResult] = OrderedDict()
         self._check_impl_cache_lock = threading.Lock()
         self._check_impl_lru: OrderedDict[str, ImplCheckResult] = OrderedDict()
+        self._outline_cache_lock = threading.Lock()
+        self._outline_lru: OrderedDict[str, int] = OrderedDict()
         self._lru_capacity = lru_capacity
 
-        for idx in range(self.pool_size):
-            wdir = self.pool_dir / f"worker_{idx:02d}"
-            self._init_worker(wdir)
+        worker_dirs = [self.pool_dir / f"worker_{idx:02d}" for idx in range(self.pool_size)]
+        if self.pool_size == 1:
+            self._init_worker(worker_dirs[0])
+        else:
+            with ThreadPoolExecutor(max_workers=self.pool_size) as init_exec:
+                futs = [init_exec.submit(self._init_worker, wdir) for wdir in worker_dirs]
+                for fut in futs:
+                    fut.result()
+        for wdir in worker_dirs:
             self._worker_deps_sig[wdir] = ""
             self._workers.put(wdir)
 
@@ -497,68 +549,12 @@ class SnippetSandboxPool:
             write_text_lf_nobom(wdir / test_filename, norm_test)
 
             pkg_selector = "." if deps_plan.mounts else None
-            check_cmd = [
-                str(self.moon_bin),
-                "-C",
-                str(wdir),
-                "check",
-                "--frozen",
-                "--no-mbti",
-                "--target",
-                wasm_target,
-            ]
-            if deny_warn:
-                check_cmd.append("--deny-warn")
-            if test_filename.endswith("_wbtest.mbt"):
-                check_cmd.extend(["--warn-list", "-test_unqualified_package"])
-            if pkg_selector:
-                check_cmd.append(pkg_selector)
-
-            chk = run_bounded_subprocess(
-                check_cmd,
-                timeout_sec=self.test_timeout_sec,
-                memory_limit_mb=self.memory_limit_mb,
-                max_output_bytes=self.max_output_bytes,
-                scrub_sensitive_env=True,
-            )
-            if chk.returncode != 0 or chk.timed_out:
-                res_obj = SnippetEvalResult(
-                    compile_passed=False,
-                    tests_passed=False,
-                    anticheat_passed=True,
-                    timed_out=chk.timed_out,
-                    output_truncated=chk.output_truncated,
-                    returncode=chk.returncode,
-                    expected_test_count=expected_test_count or 0,
-                    executed_outline_count=0,
-                    reward=0.0,
-                    stderr=chk.stderr,
-                )
-                self._store_lru(cache_key, res_obj)
-                return res_obj
-
-            outline_count = self.count_outline_tests(
-                wdir,
-                target=wasm_target,
-                pkg_selector=pkg_selector,
-            )
-            target_expected = expected_test_count if expected_test_count is not None else outline_count
-            if target_expected <= 0 or outline_count != target_expected:
-                res_obj = SnippetEvalResult(
-                    compile_passed=True,
-                    tests_passed=False,
-                    anticheat_passed=False,
-                    timed_out=False,
-                    output_truncated=False,
-                    returncode=-3,
-                    expected_test_count=target_expected,
-                    executed_outline_count=outline_count,
-                    anticheat_violations=["outline_test_count_mismatch"],
-                    reward=0.0,
-                    stderr=f"Expected {target_expected} tests in outline, got {outline_count}",
-                )
-                self._store_lru(cache_key, res_obj)
-                return res_obj
+            outline_key = hashlib.sha256(
+                (
+                    f"{test_filename}\0{norm_test}\0{wasm_target}\0"
+                    f"{deps_plan.deps_signature}\0{scaf_sig}"
+                ).encode("utf-8")
+            ).hexdigest()
 
             test_cmd = [
                 str(self.moon_bin),
@@ -573,8 +569,13 @@ class SnippetSandboxPool:
                 "--wasm-policy",
                 str(self.wasm_policy_path),
             ]
+            if deny_warn:
+                test_cmd.append("--deny-warn")
+            if test_filename.endswith("_wbtest.mbt"):
+                test_cmd.extend(["--warn-list", "-test_unqualified_package"])
             if pkg_selector:
                 test_cmd.append(pkg_selector)
+
             tst = run_bounded_subprocess(
                 test_cmd,
                 timeout_sec=self.test_timeout_sec,
@@ -582,22 +583,175 @@ class SnippetSandboxPool:
                 max_output_bytes=self.max_output_bytes,
                 scrub_sensitive_env=True,
             )
+            if tst.timed_out:
+                res_obj = SnippetEvalResult(
+                    compile_passed=False,
+                    tests_passed=False,
+                    anticheat_passed=True,
+                    timed_out=True,
+                    output_truncated=tst.output_truncated,
+                    returncode=tst.returncode,
+                    expected_test_count=expected_test_count or 0,
+                    executed_outline_count=0,
+                    reward=0.0,
+                    stderr=tst.stderr or tst.stdout,
+                )
+                self._store_lru(cache_key, res_obj)
+                return res_obj
+
+            runtime_crash = has_moon_test_runtime_crash(tst.stderr)
+            summary = None if runtime_crash else parse_moon_test_summary(tst.stdout)
             failures = self._parse_failure_json(tst.stdout + "\n" + tst.stderr)
+
+            if tst.output_truncated:
+                res_obj = SnippetEvalResult(
+                    compile_passed=bool(summary is not None or failures or runtime_crash),
+                    tests_passed=False,
+                    anticheat_passed=True,
+                    timed_out=False,
+                    output_truncated=True,
+                    returncode=tst.returncode,
+                    expected_test_count=expected_test_count or 0,
+                    executed_outline_count=summary.total if summary is not None else 0,
+                    failed_tests=failures,
+                    reward=0.0,
+                    stderr=tst.stderr or tst.stdout,
+                )
+                self._store_lru(cache_key, res_obj)
+                return res_obj
+
+            if summary is None and not failures and not runtime_crash:
+                res_obj = SnippetEvalResult(
+                    compile_passed=False,
+                    tests_passed=False,
+                    anticheat_passed=True,
+                    timed_out=False,
+                    output_truncated=False,
+                    returncode=tst.returncode,
+                    expected_test_count=expected_test_count or 0,
+                    executed_outline_count=0,
+                    reward=0.0,
+                    stderr=tst.stderr or tst.stdout,
+                )
+                self._store_lru(cache_key, res_obj)
+                return res_obj
+
+            cached_outline = (
+                self._lookup_outline_lru(outline_key)
+                if (enforce_anticheat and expected_test_count is None)
+                else None
+            )
+
+            if summary is None:
+                outline_count = (
+                    cached_outline
+                    if cached_outline is not None
+                    else self.count_outline_tests(
+                        wdir,
+                        target=wasm_target,
+                        pkg_selector=pkg_selector,
+                    )
+                )
+                if enforce_anticheat and cached_outline is None and outline_count > 0:
+                    self._store_outline_lru(outline_key, outline_count)
+                target_expected = (
+                    expected_test_count if expected_test_count is not None else outline_count
+                )
+                if target_expected <= 0 or outline_count != target_expected:
+                    res_obj = SnippetEvalResult(
+                        compile_passed=True,
+                        tests_passed=False,
+                        anticheat_passed=False,
+                        timed_out=False,
+                        output_truncated=False,
+                        returncode=-3,
+                        expected_test_count=target_expected,
+                        executed_outline_count=outline_count,
+                        anticheat_violations=["outline_test_count_mismatch"],
+                        reward=0.0,
+                        stderr=f"Expected {target_expected} tests in outline, got {outline_count}",
+                    )
+                    self._store_lru(cache_key, res_obj)
+                    return res_obj
+                res_obj = SnippetEvalResult(
+                    compile_passed=True,
+                    tests_passed=False,
+                    anticheat_passed=True,
+                    timed_out=False,
+                    output_truncated=False,
+                    returncode=tst.returncode,
+                    expected_test_count=target_expected,
+                    executed_outline_count=outline_count,
+                    failed_tests=failures,
+                    reward=0.0,
+                    stderr=tst.stderr or tst.stdout,
+                )
+                self._store_lru(cache_key, res_obj)
+                return res_obj
+
+            target_expected = (
+                expected_test_count
+                if expected_test_count is not None
+                else (cached_outline if cached_outline is not None else summary.total)
+            )
+            if enforce_anticheat and expected_test_count is None and cached_outline is None and summary.total > 0:
+                self._store_outline_lru(outline_key, summary.total)
+
+            if target_expected <= 0 or summary.total != target_expected:
+                res_obj = SnippetEvalResult(
+                    compile_passed=True,
+                    tests_passed=False,
+                    anticheat_passed=False,
+                    timed_out=False,
+                    output_truncated=False,
+                    returncode=-3,
+                    expected_test_count=target_expected,
+                    executed_outline_count=summary.total,
+                    anticheat_violations=["outline_test_count_mismatch"],
+                    reward=0.0,
+                    stderr=f"Expected {target_expected} tests in outline, got {summary.total}",
+                )
+                self._store_lru(cache_key, res_obj)
+                return res_obj
+
+            if summary.skipped > 0 or (summary.passed + summary.failed != summary.total):
+                res_obj = SnippetEvalResult(
+                    compile_passed=True,
+                    tests_passed=False,
+                    anticheat_passed=False,
+                    timed_out=False,
+                    output_truncated=False,
+                    returncode=-3,
+                    expected_test_count=target_expected,
+                    executed_outline_count=summary.total,
+                    failed_tests=failures,
+                    anticheat_violations=["skipped_test_detected"],
+                    reward=0.0,
+                    stderr=(
+                        f"Expected {target_expected} executed tests with 0 skipped, got "
+                        f"passed={summary.passed}, failed={summary.failed}, skipped={summary.skipped}"
+                    ),
+                )
+                self._store_lru(cache_key, res_obj)
+                return res_obj
+
             passed = (
                 tst.returncode == 0
-                and not tst.timed_out
-                and not tst.output_truncated
                 and len(failures) == 0
+                and summary.total == target_expected
+                and summary.passed == summary.total
+                and summary.failed == 0
+                and summary.skipped == 0
             )
             res_obj = SnippetEvalResult(
                 compile_passed=True,
                 tests_passed=passed,
                 anticheat_passed=True,
-                timed_out=tst.timed_out,
-                output_truncated=tst.output_truncated,
+                timed_out=False,
+                output_truncated=False,
                 returncode=tst.returncode,
                 expected_test_count=target_expected,
-                executed_outline_count=outline_count,
+                executed_outline_count=summary.total,
                 failed_tests=failures,
                 reward=1.0 if passed else 0.0,
                 stderr=tst.stderr,
@@ -825,6 +979,7 @@ class SnippetSandboxPool:
                 str(wdir),
                 "check",
                 "--frozen",
+                "--no-mbti",
                 "--target",
                 "wasm",
                 "--output-json",
@@ -857,6 +1012,20 @@ class SnippetSandboxPool:
             return out
         finally:
             self._workers.put(wdir)
+
+    def _lookup_outline_lru(self, key: str) -> int | None:
+        with self._outline_cache_lock:
+            val = self._outline_lru.get(key)
+            if val is not None:
+                self._outline_lru.move_to_end(key)
+            return val
+
+    def _store_outline_lru(self, key: str, count: int) -> None:
+        with self._outline_cache_lock:
+            self._outline_lru[key] = count
+            self._outline_lru.move_to_end(key)
+            while len(self._outline_lru) > self._lru_capacity:
+                self._outline_lru.popitem(last=False)
 
     def _store_check_impl_lru(self, key: str, val: ImplCheckResult) -> None:
         with self._check_impl_cache_lock:

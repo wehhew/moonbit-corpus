@@ -188,26 +188,7 @@ class _MockOfflinePool:
         )
 
 
-@pytest.fixture(scope="session")
-def live_bridge() -> MbtCoreBridge:
-    if not HAS_MOON:
-        pytest.skip("moon/moonrun unavailable")
-    b = MbtCoreBridge(repo_root=WORKTREE_ROOT)
-    b.ensure_built()
-    return b
-
-
-@pytest.fixture(scope="session")
-def live_pool(tmp_path_factory: pytest.TempPathFactory, live_bridge: MbtCoreBridge) -> SnippetSandboxPool:
-    pool_dir = tmp_path_factory.mktemp("stage4_sft_pool")
-    return SnippetSandboxPool(
-        pool_dir=pool_dir,
-        bridge=live_bridge,
-        pool_size=1,
-        test_timeout_sec=15.0,
-        memory_limit_mb=1024,
-        max_output_bytes=262_144,
-    )
+# `live_bridge` and `live_pool` session fixtures are provided by `tests/conftest.py`.
 
 
 # ---------------------------------------------------------------------------

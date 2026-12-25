@@ -485,13 +485,7 @@ def test_python_belt_and_suspenders_anticheat_scanner() -> None:
 # ==============================================================================
 
 
-@pytest.fixture(scope="module")
-def live_bridge() -> MbtCoreBridge:
-    if not HAS_MOON:
-        pytest.skip("MoonBit toolchain (`moon` / `moonrun`) not installed")
-    bridge = MbtCoreBridge(repo_root=WORKTREE_ROOT)
-    bridge.ensure_built()
-    return bridge
+# `live_bridge` session fixture is provided by `tests/conftest.py`.
 
 
 @pytest.fixture(scope="module")

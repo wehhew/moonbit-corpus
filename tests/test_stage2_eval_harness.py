@@ -27,29 +27,12 @@ from mbcorpus.toolchain.snippet_pool import SnippetSandboxPool
 WORKTREE_ROOT = Path(__file__).resolve().parents[1]
 
 
-@pytest.fixture(scope="session")
-def bridge() -> MbtCoreBridge:
-    b = MbtCoreBridge(repo_root=WORKTREE_ROOT)
-    b.ensure_built()
-    return b
+# `bridge` and `sandbox_pool` session fixtures are provided by `tests/conftest.py`.
 
 
 @pytest.fixture(scope="session")
 def migrator(bridge: MbtCoreBridge) -> SafeSyntaxMigrator:
     return SafeSyntaxMigrator(bridge=bridge)
-
-
-@pytest.fixture(scope="session")
-def sandbox_pool(tmp_path_factory: pytest.TempPathFactory, bridge: MbtCoreBridge) -> SnippetSandboxPool:
-    pool_root = tmp_path_factory.mktemp("stage2_eval_pool")
-    return SnippetSandboxPool(
-        pool_dir=pool_root,
-        bridge=bridge,
-        pool_size=1,
-        test_timeout_sec=15.0,
-        memory_limit_mb=1024,
-        max_output_bytes=262_144,
-    )
 
 
 HUMANEVAL_ROW_0_PROMPT = (

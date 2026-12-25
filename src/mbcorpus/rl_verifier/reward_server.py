@@ -39,7 +39,11 @@ from mbcorpus.toolchain.mooncakes_deps import (
     sync_worker_mooncakes_mount,
     unmount_worker_mooncakes,
 )
-from mbcorpus.toolchain.snippet_pool import resolve_sandbox_wasm_target
+from mbcorpus.toolchain.snippet_pool import (
+    has_moon_test_runtime_crash,
+    parse_moon_test_summary,
+    resolve_sandbox_wasm_target,
+)
 from mbcorpus.toolchain.win_job import run_bounded_subprocess
 
 RewardMode = Literal["binary", "curriculum_shaped"]
@@ -939,6 +943,8 @@ class RlvrRewardVerifier:
         self._lru: OrderedDict[tuple[str, str], VerificationResult] = OrderedDict()
         self._cache_hits = 0
         self._cache_misses = 0
+        self._outline_cache_lock = threading.Lock()
+        self._outline_lru: OrderedDict[str, int] = OrderedDict()
 
     def __enter__(self) -> RlvrRewardVerifier:
         return self
@@ -1082,6 +1088,91 @@ class RlvrRewardVerifier:
         if self._execution_backend is None:
             self._ensure_pool_initialized()
 
+    def _init_bridge_locked(self) -> MbtCoreBridge:
+        if self._bridge is None:
+            bridge_root = (
+                self.config.repo_root
+                if (self.config.repo_root / "mbt_core" / "moon.mod").is_file()
+                else None
+            )
+            self._bridge = MbtCoreBridge(repo_root=bridge_root)
+        self._bridge.ensure_built()
+        return self._bridge
+
+    def _ensure_bridge_initialized(self) -> MbtCoreBridge:
+        if self._closed:
+            raise RuntimeError("RlvrRewardVerifier has been closed")
+        wasm_path = getattr(self._bridge, "_wasm_path", None) if self._bridge is not None else None
+        if self._bridge is not None and wasm_path and wasm_path.exists():
+            return self._bridge
+        with self._pool_init_lock:
+            if self._closed:
+                raise RuntimeError("RlvrRewardVerifier has been closed")
+            return self._init_bridge_locked()
+
+    def _pre_scan_anticheat_batch(
+        self,
+        items: Sequence[tuple[int, str, str, Mapping[str, str]]],
+    ) -> dict[int, dict[str, Any]]:
+        """Batch-scan `mbt_core` anti-cheat + scaffold configs in a single `execute_batch` call."""
+        if not items:
+            return {}
+        bridge = self._ensure_bridge_initialized()
+        batch_reqs: list[dict[str, Any]] = []
+        seen_scaffolds: set[tuple[str, str, str]] = set()
+        for idx, norm_target_file, extracted_code, clean_scaffolds in items:
+            batch_reqs.append(
+                {
+                    "id": f"ac:{idx}",
+                    "op": "anticheat",
+                    "filename": norm_target_file,
+                    "content": extracted_code,
+                    "allow_abort": False,
+                }
+            )
+            for sc_path, sc_content in clean_scaffolds.items():
+                sc_name = PurePosixPath(sc_path).name
+                if sc_name in ("moon.mod", "moon.mod.json"):
+                    op = "inspect_mod"
+                elif sc_name in ("moon.pkg", "moon.pkg.json"):
+                    op = "inspect_pkg"
+                else:
+                    continue
+                sc_key = (op, sc_name, sc_content)
+                if sc_key not in seen_scaffolds:
+                    seen_scaffolds.add(sc_key)
+                    batch_reqs.append(
+                        {
+                            "id": f"sc:{len(seen_scaffolds)}",
+                            "op": op,
+                            "filename": sc_name,
+                            "content": sc_content,
+                        }
+                    )
+
+        responses = bridge.execute_batch(batch_reqs)
+        out: dict[int, dict[str, Any]] = {}
+        for resp in responses:
+            rid = str(resp.get("id") or "")
+            if rid.startswith("ac:") and resp.get("ok") and isinstance(resp.get("result"), dict):
+                out[int(rid[3:])] = resp["result"]
+        return out
+
+    def _lookup_outline_lru(self, key: str) -> int | None:
+        with self._outline_cache_lock:
+            val = self._outline_lru.get(key)
+            if val is not None:
+                self._outline_lru.move_to_end(key)
+            return val
+
+    def _store_outline_lru(self, key: str, count: int) -> None:
+        cap = max(256, self.config.lru_cache_size)
+        with self._outline_cache_lock:
+            self._outline_lru[key] = count
+            self._outline_lru.move_to_end(key)
+            while len(self._outline_lru) > cap:
+                self._outline_lru.popitem(last=False)
+
     def _ensure_pool_initialized(self) -> None:
         if self._closed:
             raise RuntimeError("RlvrRewardVerifier has been closed")
@@ -1092,14 +1183,7 @@ class RlvrRewardVerifier:
                 raise RuntimeError("RlvrRewardVerifier has been closed")
             if self._pool_initialized:
                 return
-            if self._bridge is None:
-                bridge_root = (
-                    self.config.repo_root
-                    if (self.config.repo_root / "mbt_core" / "moon.mod").is_file()
-                    else None
-                )
-                self._bridge = MbtCoreBridge(repo_root=bridge_root)
-            self._bridge.ensure_built()
+            self._init_bridge_locked()
             moon_bin, _ = find_moon_binaries()
             self._moon_bin = moon_bin
 
@@ -1111,9 +1195,15 @@ class RlvrRewardVerifier:
             self._pool_dir.mkdir(parents=True, exist_ok=True)
             self._pool_dir_created = True
 
-            for idx in range(self.config.pool_size):
-                wdir = self._pool_dir / f"worker_{idx:02d}"
-                self._init_worker_dir(wdir, moon_bin)
+            worker_dirs = [self._pool_dir / f"worker_{idx:02d}" for idx in range(self.config.pool_size)]
+            if self.config.pool_size == 1:
+                self._init_worker_dir(worker_dirs[0], moon_bin)
+            else:
+                with ThreadPoolExecutor(max_workers=self.config.pool_size) as init_exec:
+                    futs = [init_exec.submit(self._init_worker_dir, wdir, moon_bin) for wdir in worker_dirs]
+                    for fut in futs:
+                        fut.result()
+            for wdir in worker_dirs:
                 self._worker_dirs.append(wdir)
                 self._worker_deps_sig[wdir] = ""
                 self._workers.put(wdir)
@@ -1225,13 +1315,15 @@ class RlvrRewardVerifier:
         expected_test_count: int | None,
         blackbox: bool,
         py_violations: list[str],
+        precomputed_anticheat: Mapping[str, Any] | None = None,
     ) -> BackendExecutionOutcome:
-        self._ensure_pool_initialized()
-        assert self._bridge is not None
-        assert self._moon_bin is not None
+        bridge = self._ensure_bridge_initialized()
 
         # Layer 1: Native MoonBit 1.0 lexer + AST anti-cheat inspection + scaffold config_guard.
-        ac = self._bridge.scan_anticheat(norm_target_file, extracted_code, allow_abort=False)
+        if precomputed_anticheat is not None:
+            ac: Mapping[str, Any] = precomputed_anticheat
+        else:
+            ac = bridge.scan_anticheat(norm_target_file, extracted_code, allow_abort=False)
         merged_violations = list(dict.fromkeys([*ac.get("violations", []), *py_violations]))
         if ac.get("has_abort_or_panic_stub") and "contains_abort_or_panic_stub" not in merged_violations:
             merged_violations.append("contains_abort_or_panic_stub")
@@ -1250,7 +1342,7 @@ class RlvrRewardVerifier:
         for sc_path, sc_content in clean_scaffolds.items():
             sc_name = PurePosixPath(sc_path).name
             if sc_name in ("moon.mod", "moon.mod.json"):
-                mod_rep = self._bridge.inspect_mod(sc_name, sc_content)
+                mod_rep = bridge.inspect_mod(sc_name, sc_content)
                 if (
                     mod_rep.get("has_dangerous_hooks")
                     or mod_rep.get("dangerous_reasons")
@@ -1267,7 +1359,7 @@ class RlvrRewardVerifier:
                         anticheat_violations=["quarantined_scaffold_build_hook"],
                     )
             elif sc_name in ("moon.pkg", "moon.pkg.json"):
-                pkg_rep = self._bridge.inspect_pkg(sc_name, sc_content)
+                pkg_rep = bridge.inspect_pkg(sc_name, sc_content)
                 if (
                     pkg_rep.get("has_dangerous_hooks")
                     or pkg_rep.get("dangerous_reasons")
@@ -1313,6 +1405,9 @@ class RlvrRewardVerifier:
                 executed_outline_count=0,
                 stderr=deps_plan.error or "missing_offline_dep",
             )
+
+        self._ensure_pool_initialized()
+        assert self._moon_bin is not None
 
         wdir = self._workers.get()
         try:
@@ -1365,69 +1460,16 @@ class RlvrRewardVerifier:
                 if deps_plan.mounts
                 else None
             )
+            scaf_sig = "\x1e".join(f"{k}\x1f{clean_scaffolds[k]}" for k in sorted(clean_scaffolds))
+            outline_key = hashlib.sha256(
+                (
+                    f"{test_rel_path}\0{combined_tests}\0{wasm_target}\0"
+                    f"{deps_plan.deps_signature}\0{scaf_sig}"
+                ).encode("utf-8")
+            ).hexdigest()
 
-            # Layer 2: Strict zero-warning Wasm compilation under Win32 Job Object + env scrubbing.
-            check_cmd = [
-                str(self._moon_bin),
-                "-C",
-                str(wdir_resolved),
-                "check",
-                "--frozen",
-                "--no-mbti",
-                "--deny-warn",
-                "--target",
-                wasm_target,
-            ]
-            if not blackbox:
-                check_cmd.extend(["--warn-list", "-test_unqualified_package"])
-            if pkg_selector:
-                check_cmd.append(pkg_selector)
-
-            chk = run_bounded_subprocess(
-                check_cmd,
-                timeout_sec=self.config.test_timeout_sec,
-                memory_limit_mb=self.config.memory_limit_mb,
-                max_output_bytes=self.config.max_output_bytes,
-                scrub_sensitive_env=True,
-            )
-            if chk.returncode != 0 or chk.timed_out or chk.output_truncated:
-                return BackendExecutionOutcome(
-                    compile_passed=False,
-                    tests_passed=False,
-                    anticheat_passed=True,
-                    timed_out=chk.timed_out,
-                    output_truncated=chk.output_truncated,
-                    returncode=chk.returncode,
-                    expected_test_count=expected_test_count or 0,
-                    executed_outline_count=0,
-                    stderr=chk.stderr,
-                )
-
-            # Layer 3: Exact `--outline` test entry verification (`K > 0`).
-            outline_count = self._count_outline_tests(
-                wdir_resolved,
-                self._moon_bin,
-                target=wasm_target,
-                pkg_selector=pkg_selector,
-            )
-            target_expected = (
-                int(expected_test_count) if expected_test_count is not None else outline_count
-            )
-            if target_expected <= 0 or outline_count != target_expected:
-                return BackendExecutionOutcome(
-                    compile_passed=True,
-                    tests_passed=False,
-                    anticheat_passed=False,
-                    timed_out=False,
-                    output_truncated=False,
-                    returncode=-3,
-                    expected_test_count=target_expected,
-                    executed_outline_count=outline_count,
-                    anticheat_violations=["outline_test_count_mismatch"],
-                    stderr=f"Expected {target_expected} tests in outline, got {outline_count}",
-                )
-
-            # Layer 4: Zero-privilege Wasm test execution with `--wasm-policy {}` & `--test-failure-json`.
+            # Layer 2-4: Single-pass strict zero-warning compilation + zero-privilege Wasm test execution
+            # with `--wasm-policy {}`, `--deny-warn`, `--no-render`, and `--test-failure-json`.
             test_cmd = [
                 str(self._moon_bin),
                 "-C",
@@ -1436,13 +1478,17 @@ class RlvrRewardVerifier:
                 "--frozen",
                 "--no-render",
                 "--test-failure-json",
+                "--deny-warn",
                 "--target",
                 wasm_target,
                 "--wasm-policy",
                 str(self.wasm_policy_path),
             ]
+            if not blackbox:
+                test_cmd.extend(["--warn-list", "-test_unqualified_package"])
             if pkg_selector:
                 test_cmd.append(pkg_selector)
+
             tst = run_bounded_subprocess(
                 test_cmd,
                 timeout_sec=self.config.test_timeout_sec,
@@ -1450,22 +1496,153 @@ class RlvrRewardVerifier:
                 max_output_bytes=self.config.max_output_bytes,
                 scrub_sensitive_env=True,
             )
+            if tst.timed_out:
+                return BackendExecutionOutcome(
+                    compile_passed=False,
+                    tests_passed=False,
+                    anticheat_passed=True,
+                    timed_out=True,
+                    output_truncated=tst.output_truncated,
+                    returncode=tst.returncode,
+                    expected_test_count=expected_test_count or 0,
+                    executed_outline_count=0,
+                    stderr=tst.stderr or tst.stdout,
+                )
+
+            runtime_crash = has_moon_test_runtime_crash(tst.stderr)
+            summary = None if runtime_crash else parse_moon_test_summary(tst.stdout)
             failures = self._parse_failure_json(tst.stdout + "\n" + tst.stderr)
+
+            if tst.output_truncated:
+                return BackendExecutionOutcome(
+                    compile_passed=bool(summary is not None or failures or runtime_crash),
+                    tests_passed=False,
+                    anticheat_passed=True,
+                    timed_out=False,
+                    output_truncated=True,
+                    returncode=tst.returncode,
+                    expected_test_count=expected_test_count or 0,
+                    executed_outline_count=summary.total if summary is not None else 0,
+                    failed_tests=failures,
+                    stderr=tst.stderr or tst.stdout,
+                )
+
+            if summary is None and not failures and not runtime_crash:
+                return BackendExecutionOutcome(
+                    compile_passed=False,
+                    tests_passed=False,
+                    anticheat_passed=True,
+                    timed_out=False,
+                    output_truncated=False,
+                    returncode=tst.returncode,
+                    expected_test_count=expected_test_count or 0,
+                    executed_outline_count=0,
+                    stderr=tst.stderr or tst.stdout,
+                )
+
+            cached_outline = (
+                self._lookup_outline_lru(outline_key) if expected_test_count is None else None
+            )
+
+            if summary is None:
+                outline_count = (
+                    cached_outline
+                    if cached_outline is not None
+                    else self._count_outline_tests(
+                        wdir_resolved,
+                        self._moon_bin,
+                        target=wasm_target,
+                        pkg_selector=pkg_selector,
+                    )
+                )
+                if cached_outline is None and outline_count > 0:
+                    self._store_outline_lru(outline_key, outline_count)
+                target_expected = (
+                    int(expected_test_count) if expected_test_count is not None else outline_count
+                )
+                if target_expected <= 0 or outline_count != target_expected:
+                    return BackendExecutionOutcome(
+                        compile_passed=True,
+                        tests_passed=False,
+                        anticheat_passed=False,
+                        timed_out=False,
+                        output_truncated=False,
+                        returncode=-3,
+                        expected_test_count=target_expected,
+                        executed_outline_count=outline_count,
+                        anticheat_violations=["outline_test_count_mismatch"],
+                        stderr=f"Expected {target_expected} tests in outline, got {outline_count}",
+                    )
+                return BackendExecutionOutcome(
+                    compile_passed=True,
+                    tests_passed=False,
+                    anticheat_passed=True,
+                    timed_out=False,
+                    output_truncated=False,
+                    returncode=tst.returncode,
+                    expected_test_count=target_expected,
+                    executed_outline_count=outline_count,
+                    failed_tests=failures,
+                    stderr=tst.stderr or tst.stdout,
+                )
+
+            target_expected = (
+                int(expected_test_count)
+                if expected_test_count is not None
+                else (cached_outline if cached_outline is not None else summary.total)
+            )
+            if expected_test_count is None and cached_outline is None and summary.total > 0:
+                self._store_outline_lru(outline_key, summary.total)
+
+            if target_expected <= 0 or summary.total != target_expected:
+                return BackendExecutionOutcome(
+                    compile_passed=True,
+                    tests_passed=False,
+                    anticheat_passed=False,
+                    timed_out=False,
+                    output_truncated=False,
+                    returncode=-3,
+                    expected_test_count=target_expected,
+                    executed_outline_count=summary.total,
+                    anticheat_violations=["outline_test_count_mismatch"],
+                    stderr=f"Expected {target_expected} tests in outline, got {summary.total}",
+                )
+
+            if summary.skipped > 0 or (summary.passed + summary.failed != summary.total):
+                return BackendExecutionOutcome(
+                    compile_passed=True,
+                    tests_passed=False,
+                    anticheat_passed=False,
+                    timed_out=False,
+                    output_truncated=False,
+                    returncode=-3,
+                    expected_test_count=target_expected,
+                    executed_outline_count=summary.total,
+                    failed_tests=failures,
+                    anticheat_violations=["skipped_test_detected"],
+                    stderr=(
+                        f"Expected {target_expected} executed tests with 0 skipped, got "
+                        f"passed={summary.passed}, failed={summary.failed}, skipped={summary.skipped}"
+                    ),
+                )
+
             passed = (
                 tst.returncode == 0
-                and not tst.timed_out
-                and not tst.output_truncated
                 and len(failures) == 0
+                and summary.total == target_expected
+                and summary.passed == summary.total
+                and summary.failed == 0
+                and summary.skipped == 0
             )
             return BackendExecutionOutcome(
                 compile_passed=True,
                 tests_passed=passed,
                 anticheat_passed=True,
-                timed_out=tst.timed_out,
-                output_truncated=tst.output_truncated,
+                timed_out=False,
+                output_truncated=False,
                 returncode=tst.returncode,
                 expected_test_count=target_expected,
-                executed_outline_count=outline_count,
+                executed_outline_count=summary.total,
                 failed_tests=failures,
                 stderr=tst.stderr,
             )
@@ -1569,6 +1746,7 @@ class RlvrRewardVerifier:
         expected_test_count: int | None = None,
         blackbox: bool | None = None,
         reward_mode: RewardMode | None = None,
+        precomputed_anticheat: Mapping[str, Any] | None = None,
     ) -> VerificationResult:
         """Verify a raw or Markdown/`<think>`-wrapped model completion against isolated tests."""
         if self._closed:
@@ -1718,6 +1896,7 @@ class RlvrRewardVerifier:
                 expected_test_count=expected_test_count,
                 blackbox=active_blackbox,
                 py_violations=py_violations,
+                precomputed_anticheat=precomputed_anticheat,
             )
 
         final_reward = self._compute_final_reward(outcome, reward_mode=active_mode)
@@ -1747,6 +1926,8 @@ class RlvrRewardVerifier:
         solution_str: str,
         ground_truth: Mapping[str, Any] | str,
         extra_info: Mapping[str, Any] | None = None,
+        *,
+        precomputed_anticheat: Mapping[str, Any] | None = None,
     ) -> VerificationResult:
         """Unpack `verl` / Parquet `ground_truth` (dict or JSON string) + `extra_info` and verify."""
         spec = _unpack_ground_truth_spec(ground_truth, extra_info)
@@ -1760,6 +1941,7 @@ class RlvrRewardVerifier:
             expected_test_count=spec["expected_test_count"],
             blackbox=spec["blackbox"],
             reward_mode=spec["reward_mode"],
+            precomputed_anticheat=precomputed_anticheat,
         )
 
 
@@ -1976,7 +2158,8 @@ def trl_reward_func(
         if _is_seq_like(col_vals):
             per_sample_cols[col_name] = _to_list(col_vals)
 
-    def _eval_one(idx: int) -> float:
+    prepared_samples: list[tuple[str, Mapping[str, Any] | str, dict[str, Any], str]] = []
+    for idx in range(n):
         comp_text = _extract_completion_text(completions_list[idx])
 
         sample_extra: dict[str, Any] = {}
@@ -2015,6 +2198,49 @@ def trl_reward_func(
         if data_source_col is not None and idx < len(data_source_col) and data_source_col[idx] is not None:
             ds = str(data_source_col[idx])
 
+        prepared_samples.append((comp_text, sample_gt, sample_extra, ds))
+
+    precomputed_ac: dict[int, dict[str, Any]] = {}
+    if active_verifier._execution_backend is None and n > 1:
+        pending_ac_items: list[tuple[int, str, str, Mapping[str, str]]] = []
+        for idx, (comp_text, sample_gt, sample_extra, _ds) in enumerate(prepared_samples):
+            spec = _unpack_ground_truth_spec(sample_gt, sample_extra)
+            active_blackbox = (
+                active_verifier.config.blackbox if spec["blackbox"] is None else bool(spec["blackbox"])
+            )
+            ok, norm_target, _test_rel, combined_tests, clean_scaffolds, _viol = (
+                active_verifier._validate_target_and_scaffolds(
+                    spec["target_file"],
+                    public_tests=spec["public_tests"],
+                    hidden_tests=spec["hidden_tests"],
+                    scaffold_files=spec["scaffold_files"],
+                    blackbox=active_blackbox,
+                )
+            )
+            if not ok or not combined_tests.strip():
+                continue
+            exp_cnt = spec["expected_test_count"]
+            if exp_cnt is not None and int(exp_cnt) <= 0:
+                continue
+            extracted = extract_submission_code(comp_text)
+            if not extracted:
+                continue
+            pending_ac_items.append((idx, norm_target, extracted, clean_scaffolds))
+
+        if pending_ac_items:
+            precomputed_ac = active_verifier._pre_scan_anticheat_batch(pending_ac_items)
+
+    def _eval_one(idx: int) -> float:
+        comp_text, sample_gt, sample_extra, ds = prepared_samples[idx]
+        pre_ac = precomputed_ac.get(idx)
+        if pre_ac is not None:
+            res = active_verifier.verify_task(
+                comp_text,
+                sample_gt,
+                sample_extra,
+                precomputed_anticheat=pre_ac,
+            )
+            return float(res.reward)
         return compute_score(
             ds,
             comp_text,
