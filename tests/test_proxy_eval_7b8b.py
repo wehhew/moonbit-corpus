@@ -162,21 +162,25 @@ def test_model_family_fim_detection_stop_tokens_and_grpo_prompt_flattening() -> 
         chat_template = None
         eos_token_id = 100001
         unk_token_id = None
-        _vocab = {
-            "<[fim-prefix]>": 5,
-            "<[fim-suffix]>": 6,
-            "<[fim-middle]>": 7,
-            "<[end\u2581of\u2581sentence]>": 100001,
-        }
+
+        def __init__(self) -> None:
+            self._vocab = {
+                "<[fim-prefix]>": 5,
+                "<[fim-suffix]>": 6,
+                "<[fim-middle]>": 7,
+                "<[end\u2581of\u2581sentence]>": 100001,
+            }
 
         def convert_tokens_to_ids(self, tok: str) -> int | None:
             return self._vocab.get(tok)
 
     class _Gemma4Tok:
         chat_template = None
-        eos_token_id = [1, 106]
         unk_token_id = 3
-        _vocab = {"<end_of_turn>": 106}
+
+        def __init__(self) -> None:
+            self.eos_token_id = [1, 106]
+            self._vocab = {"<end_of_turn>": 106}
 
         def convert_tokens_to_ids(self, tok: str) -> int | None:
             return self._vocab.get(tok, 3)
@@ -185,12 +189,14 @@ def test_model_family_fim_detection_stop_tokens_and_grpo_prompt_flattening() -> 
         chat_template = "chatml"
         eos_token_id = 151643
         unk_token_id = None
-        _vocab = {
-            "<|fim_prefix|>": 151659,
-            "<|fim_middle|>": 151660,
-            "<|fim_suffix|>": 151661,
-            "<|im_end|>": 151645,
-        }
+
+        def __init__(self) -> None:
+            self._vocab = {
+                "<|fim_prefix|>": 151659,
+                "<|fim_middle|>": 151660,
+                "<|fim_suffix|>": 151661,
+                "<|im_end|>": 151645,
+            }
 
         def convert_tokens_to_ids(self, tok: str) -> int | None:
             return self._vocab.get(tok)

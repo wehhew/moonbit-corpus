@@ -4,17 +4,29 @@ and MoonBit 1.0 code-fence validator.
 
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 import re
 import textwrap
-from typing import Any, Sequence
+from typing import Any, Collection, Iterable, Mapping, Sequence
 
 import yaml
 
-from mbcorpus.ingest.github_repos import get_head_sha, verify_not_shallow
-from mbcorpus.io_utils import iter_project_files, read_text_bom_safe, sha256_bytes
+from mbcorpus._resources import get_config_path
+from mbcorpus.ingest.github_repos import (
+    get_head_sha,
+    load_official_repo_specs,
+    normalize_github_url,
+    verify_not_shallow,
+)
+from mbcorpus.io_utils import (
+    iter_project_files,
+    read_text_bom_safe,
+    sha256_bytes,
+    write_text_lf_nobom,
+)
 from mbcorpus.mbt_bridge import MbtCoreBridge
 from mbcorpus.toolchain.snippet_pool import SnippetSandboxPool
 from mbcorpus.toolchain.win_job import run_bounded_subprocess
@@ -118,6 +130,7 @@ class DocFenceCheckResult:
     legacy_bang_count: int
     wrapped_as_test_body: bool = False
     compile_verified: bool | None = None
+    used_cumulative_context: bool = False
     rejection_reason: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
@@ -842,16 +855,87 @@ def extract_moonbit_fences(markdown_text: str) -> list[tuple[int, str, str]]:
     return fences
 
 
+_MISSING_CONTEXT_DIAG_RE = re.compile(
+    r"(?i)(?:\bunbound\b|\bundefined\b|\bnot\s+found\b|\bnot\s+defined\b"
+    r"|\bhas\s+no\s+(?:method|field)\b|\bdoes\s+not\s+implement\b"
+    r"|\bcannot\s+find\b|\bunknown\s+(?:type|constructor|field|method|trait|label)\b"
+    r"|\bconstructor\b.*\bnot\b|\btrait\b.*\bnot\b)"
+)
+
+
+def _is_potentially_missing_context_error(chk_or_eval: Any) -> bool:
+    """Return True iff the compile failure mentions an unbound/undefined symbol, type, method,
+    field, constructor, or trait impl that earlier fences in the same document could supply.
+    Avoids wasting extra `moon check` invocations on self-contained type mismatches.
+    """
+    msgs: list[str] = []
+    for diag in getattr(chk_or_eval, "error_diagnostics", None) or ():
+        msg = str(getattr(diag, "message", "") or "").strip()
+        if msg:
+            msgs.append(msg)
+    if not msgs:
+        raw_txt = str(
+            getattr(chk_or_eval, "raw_output", "")
+            or getattr(chk_or_eval, "stderr", "")
+            or ""
+        ).strip()
+        if not raw_txt:
+            return True
+        msgs.append(raw_txt)
+    return any(_MISSING_CONTEXT_DIAG_RE.search(m) for m in msgs)
+
+
+def _extract_non_test_symbol_names(ana: Mapping[str, Any]) -> set[str]:
+    names: set[str] = set()
+    for sym in ana.get("symbols") or ():
+        if not isinstance(sym, Mapping):
+            continue
+        if str(sym.get("kind") or "") == "test":
+            continue
+        sname = str(sym.get("name") or "").strip()
+        if sname:
+            names.add(sname)
+    return names
+
+
+def _build_cumulative_top_context(
+    accumulated_top_fences: Sequence[tuple[str, set[str]]],
+    current_symbols: set[str],
+) -> str:
+    """Build chronological cumulative top-level context from earlier passing fences,
+    dropping older fences whose top-level symbol names clash with the current fence or
+    with a newer earlier fence (newest-wins deduplication).
+    """
+    if not accumulated_top_fences:
+        return ""
+    claimed = set(current_symbols)
+    kept_rev: list[str] = []
+    for prev_code, prev_syms in reversed(accumulated_top_fences):
+        if prev_syms and (prev_syms & claimed):
+            continue
+        kept_rev.append(prev_code.rstrip())
+        claimed.update(prev_syms)
+    if not kept_rev:
+        return ""
+    kept_rev.reverse()
+    return "\n\n".join(kept_rev) + "\n"
+
+
 def validate_doc_code_fences(
     markdown_text: str,
     bridge: MbtCoreBridge,
     *,
     sandbox_pool: SnippetSandboxPool | None = None,
     doc_id: str = "doc",
+    cumulative_context: bool = True,
 ) -> DocFenceValidationReport:
     """Validate all MoonBit code fences in a `.md` / `.mbt.md` document via `MbtCoreBridge.analyze_source`
     (`has_parse_error == False` and `legacy_bang_call == 0`), plus optional `SnippetSandboxPool`
     Wasm compile verification. Intentional error blocks marked `nocheck` are skipped/quarantined.
+
+    When `cumulative_context=True` (default), multi-code-block tutorials where later fences
+    reference types/functions/bindings defined in earlier passing fences are retried against
+    conflict-free cumulative context from preceding fences in the same document.
     """
     raw_fences = extract_moonbit_fences(markdown_text)
     if not raw_fences:
@@ -945,6 +1029,17 @@ def validate_doc_code_fences(
     passed_count = 0
     failed_count = 0
     skipped_count = 0
+    accumulated_top_fences: list[tuple[str, set[str]]] = []
+    accumulated_stmt_fences: list[str] = []
+
+    def _first_check_error(chk_res: Any) -> str:
+        if getattr(chk_res, "error_diagnostics", None):
+            msg = str(chk_res.error_diagnostics[0].message).splitlines()[0].strip()
+            if msg:
+                return msg
+        raw_out = str(getattr(chk_res, "raw_output", "") or "")
+        snippet_err = [ln.strip() for ln in raw_out.splitlines() if ln.strip()]
+        return snippet_err[0] if snippet_err else "moon_check_failed"
 
     for idx, (start_line, info_str, code) in enumerate(raw_fences):
         if idx in pre_results:
@@ -979,6 +1074,9 @@ def validate_doc_code_fences(
             reason = "parse_error"
 
         compile_ok: bool | None = None
+        used_cum_ctx = False
+        cur_non_test_syms = _extract_non_test_symbol_names(ana) if not wrapped_test else set()
+
         if reason is None and sandbox_pool is not None:
             check_impl_fn = getattr(sandbox_pool, "check_impl_only", None)
             if callable(check_impl_fn):
@@ -989,13 +1087,45 @@ def validate_doc_code_fences(
                 )
                 chk_res = check_impl_fn(check_payload, deny_warn=False)
                 compile_ok = bool(chk_res.passed)
+
+                if (
+                    not compile_ok
+                    and cumulative_context
+                    and _is_potentially_missing_context_error(chk_res)
+                ):
+                    cum_top_ctx = _build_cumulative_top_context(
+                        accumulated_top_fences, cur_non_test_syms
+                    )
+                    if cum_top_ctx:
+                        chk_cum = check_impl_fn(
+                            check_payload,
+                            context_code=cum_top_ctx,
+                            deny_warn=False,
+                        )
+                        if bool(chk_cum.passed):
+                            compile_ok = True
+                            used_cum_ctx = True
+                        else:
+                            chk_res = chk_cum
+
+                    if not compile_ok and wrapped_test and accumulated_stmt_fences:
+                        merged_stmts = "\n".join(
+                            [s.rstrip() for s in accumulated_stmt_fences] + [code.rstrip()]
+                        )
+                        merged_payload = f"test {{\n  ignore({{\n{merged_stmts}\n  }})\n}}\n"
+                        chk_stmt = check_impl_fn(
+                            merged_payload,
+                            context_code=cum_top_ctx,
+                            deny_warn=False,
+                        )
+                        if bool(chk_stmt.passed):
+                            compile_ok = True
+                            used_cum_ctx = True
+                        else:
+                            chk_res = chk_stmt
+
                 if not compile_ok:
-                    if chk_res.error_diagnostics:
-                        first_err = chk_res.error_diagnostics[0].message.splitlines()[0].strip()
-                    else:
-                        snippet_err = [ln.strip() for ln in chk_res.raw_output.splitlines() if ln.strip()]
-                        first_err = snippet_err[0] if snippet_err else "moon_check_failed"
-                    reason = f"compile_error:{first_err or 'moon_check_failed'}"
+                    reason = f"compile_error:{_first_check_error(chk_res)}"
             else:
                 if wrapped_test:
                     test_payload = f"test {{\n  ignore({{\n{code}\n  }})\n}}\n"
@@ -1013,6 +1143,47 @@ def validate_doc_code_fences(
                     deny_warn=False,
                 )
                 compile_ok = eval_res.compile_passed
+                if (
+                    not compile_ok
+                    and cumulative_context
+                    and _is_potentially_missing_context_error(eval_res)
+                ):
+                    cum_top_ctx = _build_cumulative_top_context(
+                        accumulated_top_fences, cur_non_test_syms
+                    )
+                    if cum_top_ctx:
+                        eval_cum = sandbox_pool.verify_submission(
+                            task_id=f"{doc_id}#fence{idx}#ctx",
+                            impl_code=cum_top_ctx,
+                            test_code=test_payload,
+                            test_filename="doc_fence_wbtest.mbt",
+                            enforce_anticheat=False,
+                            deny_warn=False,
+                        )
+                        if eval_cum.compile_passed:
+                            compile_ok = True
+                            used_cum_ctx = True
+                        else:
+                            eval_res = eval_cum
+                    if not compile_ok and wrapped_test and accumulated_stmt_fences:
+                        merged_stmts = "\n".join(
+                            [s.rstrip() for s in accumulated_stmt_fences] + [code.rstrip()]
+                        )
+                        merged_payload = f"test {{\n  ignore({{\n{merged_stmts}\n  }})\n}}\n"
+                        eval_stmt = sandbox_pool.verify_submission(
+                            task_id=f"{doc_id}#fence{idx}#stmtctx",
+                            impl_code=cum_top_ctx,
+                            test_code=merged_payload,
+                            test_filename="doc_fence_wbtest.mbt",
+                            enforce_anticheat=False,
+                            deny_warn=False,
+                        )
+                        if eval_stmt.compile_passed:
+                            compile_ok = True
+                            used_cum_ctx = True
+                        else:
+                            eval_res = eval_stmt
+
                 if not compile_ok:
                     snippet_err = eval_res.stderr.strip().splitlines()
                     first_err = snippet_err[0] if snippet_err else "moon_check_failed"
@@ -1021,6 +1192,12 @@ def validate_doc_code_fences(
         fence_passed = reason is None
         if fence_passed:
             passed_count += 1
+            if wrapped_test:
+                accumulated_stmt_fences.append(code)
+            else:
+                test_blk_cnt = int(ana.get("feature_counts", {}).get("test_block", 0))
+                if test_blk_cnt == 0 or cur_non_test_syms:
+                    accumulated_top_fences.append((code, cur_non_test_syms))
         else:
             failed_count += 1
 
@@ -1036,6 +1213,7 @@ def validate_doc_code_fences(
                 legacy_bang_count=legacy_bang,
                 wrapped_as_test_body=wrapped_test,
                 compile_verified=compile_ok,
+                used_cumulative_context=used_cum_ctx,
                 rejection_reason=reason,
             )
         )
@@ -1218,3 +1396,468 @@ def build_moonbit_docs_corpus(
         rejected_fence_docs=rejected_fences,
         apache2_examples=apache2_examples,
     )
+
+
+_SAFE_SLUG_RE = re.compile(r"[^A-Za-z0-9_]+")
+
+
+def materialize_apache2_examples_workspace(
+    apache2_examples: Sequence[ApacheCodeExample | Mapping[str, Any]],
+    dest_dir: Path,
+) -> list[Path]:
+    """Materialize extracted `moonbit-docs` `Apache-2.0` code examples (`next/sources`, `next/example`)
+    into a clean local workspace of MoonBit modules ready for Stage 2/3/4 ingestion.
+
+    - Real multi-file example modules containing `moon.mod` or `moon.mod.json` are preserved intact.
+    - Standalone valid `.mbt` example files outside any `moon.mod` tree are wrapped into isolated
+      single-file Apache-2.0 modules under `<dest_dir>/_standalone/` so `CptCorpusBuilder` and
+      `sft_builder` can compile-verify each example independently without cross-file symbol clashes.
+    """
+    dest_resolved = dest_dir.resolve()
+    dest_resolved.mkdir(parents=True, exist_ok=True)
+
+    normalized_items: list[tuple[str, str, bool | None]] = []
+    for item in apache2_examples:
+        if isinstance(item, ApacheCodeExample):
+            rel_raw = item.rel_path
+            content = item.content
+            valid_1_0 = item.valid_1_0
+        elif isinstance(item, Mapping):
+            rel_raw = str(item.get("rel_path") or "")
+            content = str(item.get("content") or "")
+            raw_v = item.get("valid_1_0")
+            valid_1_0 = bool(raw_v) if raw_v is not None else None
+        else:
+            continue
+
+        rel_clean = rel_raw.replace("\\", "/").lstrip("/")
+        if not rel_clean or ".." in rel_clean.split("/"):
+            raise ValueError(f"Blocked path traversal in apache2 example rel_path: {rel_raw!r}")
+        out_fp = (dest_resolved / rel_clean).resolve()
+        if dest_resolved not in out_fp.parents:
+            raise ValueError(f"Blocked path traversal in apache2 example rel_path: {rel_raw!r}")
+        write_text_lf_nobom(out_fp, content)
+        normalized_items.append((rel_clean, content, valid_1_0))
+
+    # Discover top-level real MoonBit modules inside the materialized tree
+    manifest_parents = sorted(
+        {
+            fp.parent.resolve()
+            for fp in iter_project_files(dest_resolved, filenames=("moon.mod", "moon.mod.json"))
+            if "_standalone" not in fp.relative_to(dest_resolved).parts
+        },
+        key=lambda p: (len(p.parts), p.as_posix()),
+    )
+    real_modules: list[Path] = []
+    for cand in manifest_parents:
+        if not any(parent in cand.parents for parent in real_modules):
+            real_modules.append(cand)
+
+    # Wrap loose valid `.mbt` examples outside real modules into isolated standalone modules
+    standalone_modules: list[Path] = []
+    standalone_root = dest_resolved / "_standalone"
+    for idx, (rel_clean, content, valid_1_0) in enumerate(
+        sorted(normalized_items, key=lambda t: t[0])
+    ):
+        if not rel_clean.lower().endswith(".mbt"):
+            continue
+        if valid_1_0 is False:
+            continue
+        abs_fp = (dest_resolved / rel_clean).resolve()
+        if any(mod_root in abs_fp.parents or abs_fp.parent == mod_root for mod_root in real_modules):
+            continue
+        stem = _SAFE_SLUG_RE.sub("_", Path(rel_clean).stem).strip("_") or "example"
+        mod_slug = f"{idx:04d}_{stem[:40]}"
+        mod_dir = standalone_root / mod_slug
+        write_text_lf_nobom(
+            mod_dir / "moon.mod",
+            f'name = "moonbitlang/docs_example_{idx:04d}"\nversion = "0.1.0"\nlicense = "Apache-2.0"\n',
+        )
+        write_text_lf_nobom(mod_dir / "moon.pkg", "\n")
+        write_text_lf_nobom(mod_dir / Path(rel_clean).name, content)
+        standalone_modules.append(mod_dir.resolve())
+
+    return [*real_modules, *standalone_modules]
+
+
+_BADGE_HOST_PATTERN = (
+    r"(?:img\.shields\.io|shields\.io|badgen\.net|codecov\.io|coveralls\.io|"
+    r"travis-ci\.(?:org|com)|circleci\.com|badges\.gitter\.im|badge\.fury\.io|"
+    r"github\.com/[^/\s)]+/[^/\s)]+/(?:actions/)?workflows/[^/\s)]+/badge\.svg|"
+    r"mooncakes\.io/[^/\s)]*badge|[^/\s)]*badge\.svg)"
+)
+_MD_BADGE_TOKEN_RE = re.compile(
+    rf"(?:\[\s*!\[[^\]]*\]\(\s*https?://[^\s)]*{_BADGE_HOST_PATTERN}[^\s)]*\s*\)\s*\]\([^)]*\)"
+    rf"|!\[[^\]]*\]\(\s*https?://[^\s)]*{_BADGE_HOST_PATTERN}[^\s)]*\s*\))",
+    re.IGNORECASE,
+)
+_MD_REF_BADGE_TOKEN_RE = re.compile(
+    r"(?:\[\s*!\[[^\]]*\]\[[^\]]*(?:badge|shields|ci|build|coverage|license|version|status)[^\]]*\]\s*\]\[[^\]]*\]"
+    r"|!\[[^\]]*\]\[[^\]]*(?:badge|shields|ci|build|coverage|license|version|status)[^\]]*\])",
+    re.IGNORECASE,
+)
+_MD_BADGE_REF_DEF_RE = re.compile(
+    rf"^[ \t]*\[[^\]]+\]:[ \t]*https?://[^\s]*{_BADGE_HOST_PATTERN}\S*[ \t]*$",
+    re.IGNORECASE,
+)
+_HTML_BADGE_IMG_RE = re.compile(
+    rf"<img\b[^>]*src=[\"']https?://[^\"']*{_BADGE_HOST_PATTERN}[^\"']*[\"'][^>]*>",
+    re.IGNORECASE,
+)
+_HTML_TAG_STRIP_RE = re.compile(r"</?(?:p|div|a|span|center|br|img)\b[^>]*>", re.IGNORECASE)
+
+_PROSE_ALLOWED_ROOT_DOC_NAMES: frozenset[str] = frozenset(
+    {
+        "design.md",
+        "design.mbt.md",
+        "architecture.md",
+        "architecture.mbt.md",
+        "guide.md",
+        "guide.mbt.md",
+        "tutorial.md",
+        "tutorial.mbt.md",
+        "overview.md",
+        "overview.mbt.md",
+        "spec.md",
+        "manual.md",
+    }
+)
+_PROSE_EXCLUDED_DOC_STEMS: frozenset[str] = frozenset(
+    {
+        "changelog",
+        "changes",
+        "history",
+        "license",
+        "copying",
+        "notice",
+        "third_party_notices",
+        "code_of_conduct",
+        "security",
+        "contributing",
+        "authors",
+        "contributors",
+        "patents",
+        "funding",
+        "pull_request_template",
+        "issue_template",
+        "todo",
+    }
+)
+_PROSE_EXCLUDED_DIR_PARTS: frozenset[str] = frozenset(
+    {
+        ".github",
+        "fixtures",
+        "testdata",
+        "test_fixtures",
+        "snapshots",
+        "vendor",
+    }
+)
+
+
+@dataclass(frozen=True)
+class PermissiveRepoProseDoc:
+    """Validated README / design-doc prose document extracted from a permissive MoonBit repository."""
+
+    rel_path: str
+    abs_path: str
+    doc_type: str
+    cleaned_markdown: str
+    sha256: str
+    prose_chars: int
+    fence_report: DocFenceValidationReport
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "rel_path": self.rel_path,
+            "abs_path": self.abs_path,
+            "doc_type": self.doc_type,
+            "cleaned_markdown": self.cleaned_markdown,
+            "sha256": self.sha256,
+            "prose_chars": self.prose_chars,
+            "fence_report": self.fence_report.to_dict(),
+        }
+
+
+def _is_badge_only_line(line: str) -> bool:
+    stripped = line.strip()
+    if not stripped:
+        return False
+    if _MD_BADGE_REF_DEF_RE.match(stripped):
+        return True
+    # Markdown inline or reference badges (one or more separated by whitespace/pipes)
+    rem_md = _MD_BADGE_TOKEN_RE.sub("", stripped)
+    rem_md = _MD_REF_BADGE_TOKEN_RE.sub("", rem_md)
+    if rem_md != stripped and not rem_md.strip(" \t|·•-"):
+        return True
+    # HTML badge-only lines (<p align="center"><a ...><img src="...shields.io..."></a></p>)
+    if _HTML_BADGE_IMG_RE.search(stripped):
+        rem_html = _HTML_TAG_STRIP_RE.sub("", stripped)
+        if not rem_html.strip(" \t|·•-&nbsp;"):
+            return True
+    return False
+
+
+def clean_repo_markdown_prose(raw_markdown: str) -> str:
+    """Clean a permissive repository's Markdown prose for CPT ingestion:
+    - Normalizes UTF-8 BOM / CRLF -> LF,
+    - Removes CI/shields/coverage badge-only lines outside code fences,
+    - Normalizes MoonBit fences (`mbt`, `mbt check`, `moonbit check` -> `moonbit`, preserving `moonbit nocheck`)
+      and strips Sphinx `// start` / `// end` region markers inside MoonBit fences,
+    - Collapses excessive blank lines (3+ -> 2) outside code fences.
+    """
+    norm = raw_markdown.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
+    lines = norm.splitlines()
+    out_lines: list[str] = []
+    i = 0
+    n = len(lines)
+    blank_run = 0
+
+    while i < n:
+        line = lines[i]
+        m_open = _FENCE_OPEN_RE.match(line)
+        if m_open and not (m_open.group("fence")[0] == "`" and "`" in m_open.group("info")):
+            indent = m_open.group("indent")
+            fence = m_open.group("fence")
+            fence_char = fence[0]
+            fence_len = len(fence)
+            info_raw = m_open.group("info").strip()
+            if fence_char == ":":
+                # Keep non-code colon containers verbatim
+                if not _is_badge_only_line(line):
+                    out_lines.append(line)
+                    blank_run = 0
+                i += 1
+                continue
+
+            close_re = re.compile(rf"^[ \t]*{re.escape(fence_char)}{{{fence_len},}}[ \t]*$")
+            j = i + 1
+            while j < n and not close_re.match(lines[j]):
+                j += 1
+            if j >= n:
+                out_lines.extend(lines[i:])
+                break
+
+            raw_body = [
+                ln[len(indent) :] if indent and ln.startswith(indent) else ln
+                for ln in lines[i + 1 : j]
+            ]
+            tokens = info_raw.split()
+            if tokens and tokens[0].lower() in _MOONBIT_LANG_ALIASES:
+                canon_info = _canonical_fence_lang_from_tokens(tokens)
+                cleaned_body = strip_sphinx_region_markers("\n".join(raw_body))
+                body_out = cleaned_body.splitlines() if cleaned_body else []
+                ticks = _safe_backtick_fence(body_out, min_len=fence_len)
+                out_lines.append(f"{indent}{ticks}{canon_info}")
+                for cl in body_out:
+                    out_lines.append(f"{indent}{cl}" if cl else "")
+                out_lines.append(f"{indent}{ticks}")
+            else:
+                out_lines.extend(lines[i : j + 1])
+            blank_run = 0
+            i = j + 1
+            continue
+
+        if _is_badge_only_line(line):
+            i += 1
+            continue
+
+        if not line.strip():
+            blank_run += 1
+            if blank_run <= 2:
+                out_lines.append("")
+        else:
+            blank_run = 0
+            out_lines.append(line.rstrip())
+        i += 1
+
+    rendered = "\n".join(out_lines).strip()
+    return (rendered + "\n") if rendered else ""
+
+
+def _count_non_fence_prose_chars(markdown_text: str) -> int:
+    lines = markdown_text.splitlines()
+    total = 0
+    i = 0
+    n = len(lines)
+    while i < n:
+        m_open = _FENCE_OPEN_RE.match(lines[i])
+        if m_open and m_open.group("fence")[0] in ("`", "~") and "`" not in m_open.group("info"):
+            fc = m_open.group("fence")[0]
+            flen = len(m_open.group("fence"))
+            close_re = re.compile(rf"^[ \t]*{re.escape(fc)}{{{flen},}}[ \t]*$")
+            j = i + 1
+            while j < n and not close_re.match(lines[j]):
+                j += 1
+            i = j + 1
+            continue
+        total += len(lines[i].strip())
+        i += 1
+    return total
+
+
+def _is_eligible_repo_prose_rel_path(rel_posix: str) -> bool:
+    rel_clean = rel_posix.replace("\\", "/").lstrip("/")
+    if not rel_clean:
+        return False
+    parts = rel_clean.split("/")
+    low_parts = [p.lower() for p in parts]
+    if any(p in _PROSE_EXCLUDED_DIR_PARTS for p in low_parts[:-1]):
+        return False
+
+    fname = low_parts[-1]
+    if not fname.endswith(".md"):
+        return False
+
+    stem = fname[:-7] if fname.endswith(".mbt.md") else fname[:-3]
+    base_stem = stem.split(".", 1)[0]
+    if base_stem in _PROSE_EXCLUDED_DOC_STEMS or stem in _PROSE_EXCLUDED_DOC_STEMS:
+        return False
+
+    if len(parts) == 1:
+        return fname.startswith("readme") or fname in _PROSE_ALLOWED_ROOT_DOC_NAMES
+    if low_parts[0] in ("docs", "doc"):
+        return True
+    # Nested sub-package README.mbt.md or README.md at depth 2 (e.g. `src/README.mbt.md`)
+    if len(parts) == 2 and fname in ("readme.md", "readme.mbt.md"):
+        return True
+    return False
+
+
+def extract_permissive_repo_prose_docs(
+    repo_dir: Path,
+    *,
+    source_repo: str,
+    repo_url: str = "",
+    license_status: str = "permissive",
+    spdx_license: str = "",
+    assigned_cluster: str = "cpt_cluster",
+    allowed_stages: Collection[str] | None = ("cpt",),
+    dirty_rels: Collection[str] = (),
+    excluded_urls: Iterable[str] | None = None,
+    sources_yaml_path: Path | None = None,
+    bridge: MbtCoreBridge | None = None,
+    sandbox_pool: SnippetSandboxPool | None = None,
+    min_prose_chars: int = 120,
+    min_non_empty_lines: int = 4,
+    max_file_bytes: int = 256 * 1024,
+) -> tuple[list[PermissiveRepoProseDoc], dict[str, int]]:
+    """Extract, clean, and 1.0-validate compliant `README.md`, `README.mbt.md`, and `docs/*.md`
+    prose from a permissive `cpt_cluster` MoonBit repository while strictly enforcing
+    `configs/sources.yaml`'s `explicitly_excluded_repos` blocklist and license/cluster boundaries.
+    """
+    rejections: Counter[str] = Counter()
+
+    # 1. Hard compliance & split-isolation gates (fail closed)
+    if license_status != "permissive":
+        rejections["non_permissive_license"] += 1
+        return [], dict(rejections)
+    clean_spdx = spdx_license.strip()
+    if (
+        not clean_spdx
+        or clean_spdx.upper() in ("UNKNOWN", "NONE", "NOASSERTION")
+        or "CC-BY-SA" in clean_spdx.upper()
+    ):
+        rejections["invalid_or_share_alike_spdx"] += 1
+        return [], dict(rejections)
+    if assigned_cluster and assigned_cluster != "cpt_cluster":
+        rejections["non_cpt_cluster"] += 1
+        return [], dict(rejections)
+    if allowed_stages is not None and "cpt" not in allowed_stages:
+        rejections["cpt_not_allowed"] += 1
+        return [], dict(rejections)
+
+    eff_excluded: set[str] = set()
+    if excluded_urls is not None:
+        eff_excluded.update(
+            norm for u in excluded_urls if (norm := normalize_github_url(str(u)))
+        )
+    cfg_path = sources_yaml_path if sources_yaml_path is not None else get_config_path("sources.yaml")
+    if cfg_path.is_file():
+        _, _, yaml_excluded = load_official_repo_specs(cfg_path)
+        eff_excluded.update(yaml_excluded)
+
+    for candidate_ref in (source_repo, repo_url):
+        norm_ref = normalize_github_url(candidate_ref)
+        if norm_ref and norm_ref in eff_excluded:
+            rejections["explicitly_excluded_repo"] += 1
+            return [], dict(rejections)
+
+    repo_resolved = repo_dir.resolve()
+    if not repo_resolved.is_dir():
+        rejections["missing_repo_dir"] += 1
+        return [], dict(rejections)
+
+    dirty_norm = {p.replace("\\", "/").lstrip("/") for p in dirty_rels}
+    accepted: list[PermissiveRepoProseDoc] = []
+
+    for fpath in sorted(iter_project_files(repo_resolved, suffixes=(".mbt.md", ".md"))):
+        try:
+            rel_posix = fpath.resolve().relative_to(repo_resolved).as_posix()
+        except Exception:
+            continue
+        if rel_posix in dirty_norm:
+            rejections["contaminated_rel_path"] += 1
+            continue
+        if not _is_eligible_repo_prose_rel_path(rel_posix):
+            continue
+        try:
+            if fpath.stat().st_size > max_file_bytes:
+                rejections["oversized_markdown_file"] += 1
+                continue
+            raw_md = read_text_bom_safe(fpath)
+        except OSError:
+            rejections["read_error"] += 1
+            continue
+
+        cleaned_md = clean_repo_markdown_prose(raw_md)
+        non_empty = [ln for ln in cleaned_md.splitlines() if ln.strip()]
+        if len(non_empty) < min_non_empty_lines:
+            rejections["trivial_or_short_readme"] += 1
+            continue
+
+        prose_chars = _count_non_fence_prose_chars(cleaned_md)
+        is_literate = rel_posix.lower().endswith(".mbt.md")
+
+        if bridge is not None:
+            fence_report = validate_doc_code_fences(
+                cleaned_md,
+                bridge=bridge,
+                sandbox_pool=sandbox_pool,
+                doc_id=f"{source_repo}:{rel_posix}",
+                cumulative_context=True,
+            )
+            if not fence_report.passed:
+                rejections["failed_moonbit_fence_validation"] += 1
+                continue
+        else:
+            fence_report = DocFenceValidationReport(
+                passed=True,
+                total_moonbit_fences=len(extract_moonbit_fences(cleaned_md)),
+                checked_fences=0,
+                passed_fences=0,
+                failed_fences=0,
+                skipped_nocheck_fences=0,
+                fence_results=[],
+            )
+
+        if prose_chars < min_prose_chars and not (
+            is_literate and fence_report.passed_fences >= 1 and len(cleaned_md.strip()) >= 160
+        ):
+            rejections["insufficient_prose_density"] += 1
+            continue
+
+        doc_type = "literate_mbt_md" if is_literate else "doc_markdown"
+        accepted.append(
+            PermissiveRepoProseDoc(
+                rel_path=rel_posix,
+                abs_path=str(fpath.resolve()),
+                doc_type=doc_type,
+                cleaned_markdown=cleaned_md,
+                sha256=sha256_bytes(cleaned_md.encode("utf-8")),
+                prose_chars=prose_chars,
+                fence_report=fence_report,
+            )
+        )
+
+    return accepted, dict(rejections)

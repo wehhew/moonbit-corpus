@@ -16,6 +16,7 @@ from mbcorpus.mbt_bridge import (
     find_moon_binaries,
 )
 from mbcorpus.toolchain.module_runner import ModuleWorkspaceRunner
+from mbcorpus.toolchain.mooncakes_deps import parse_allowed_external_deps_arg
 from mbcorpus.toolchain.win_job import run_bounded_subprocess
 
 
@@ -24,10 +25,9 @@ def _parse_allowed_external_deps_arg(raw_values: list[str] | None) -> frozenset[
         return None
     deps: set[str] = set()
     for item in raw_values:
-        for part in str(item).split(","):
-            s = part.strip()
-            if s:
-                deps.add(s)
+        parsed = parse_allowed_external_deps_arg(str(item))
+        if parsed:
+            deps.update(parsed)
     return frozenset(deps) if deps else None
 
 

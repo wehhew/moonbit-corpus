@@ -128,9 +128,11 @@ moonbit-corpus/
 - **代码包双重核验**：
   - 使用 `license-expression` 解析 SPDX（如 `Apache-2.0 AND MPL-2.0` 因含 `MPL-2.0` 不得进入 `permissive` 分区；`MIT OR Apache-2.0` 允许进入）；同时递归检查 `deps` 传递依赖树。
   - 解包核查根目录下 `LICENSE*` / `COPYING*` / `NOTICE*` 实际文本：剔除无实体许可证文件、或仅保留 `moon new` 默认未填占位符 `Copyright [yyyy] [name of copyright owner]` 且上游仓库无明确协议的包；所有通过包的版权头与 `NOTICE` 汇总写入导出目录的 `THIRD_PARTY_NOTICES.md`。
-- **文档 `2024-07-04` 红线核查**：
+- **文档 `2024-07-04` 红线核查与宽松仓 Prose 入池**：
   - `moonbitlang/moonbit-docs` 必须完整克隆（禁止 `--depth 1`）。
-  - 对 `next/` 下每个文档同时执行 `git log --follow -M40% --diff-filter=A --format=%aI` 与 `git blame -C -C -w --line-porcelain`：只要最早创建提交或任意一行正文追溯早于 `2024-07-04T00:00:00Z`（对于 `next/locales/` 译文同步核查对应英文源文档），整篇正文跳过不入 `cpt_docs_cc_by_sa`；MyST `{literalinclude}` 指令展开自 `next/sources/`（`Apache-2.0`），剥离 `// start` / `// end` 注释后所有代码围栏均须通过编译校验。
+  - 对 `next/` 下每个文档同时执行 `git log --follow -M40% --diff-filter=A --format=%aI` 与 `git blame -C -C -w --line-porcelain`：只要最早创建提交或任意一行正文追溯早于 `2024-07-04T00:00:00Z`（对于 `next/locales/` 译文同步核查对应英文源文档），整篇正文跳过不入 `cpt_docs_cc_by_sa`；MyST `{literalinclude}` 指令展开自 `next/sources/`（`Apache-2.0`），剥离 `// start` / `// end` 注释后所有代码围栏均须通过多代码块累积上下文编译校验（`validate_doc_code_fences(..., cumulative_context=True)`，按符号最新定义去重避免重定义冲突）。
+  - `moonbit-docs` 下 `next/sources/` 与 `next/example/` 的 `Apache-2.0` 独立代码示例经 `materialize_apache2_examples_workspace` 物化后以 `license_status="permissive"`、`stage_lock="cpt_or_sft"` 汇入 `cpt_permissive` 与 `sft_permissive`（与 `CC-BY-SA` 正文物理隔离且严禁进入 `rl_exclusive_cluster`）。
+  - 已过许可门控与去污的 `cpt_cluster` 宽松代码仓通过 `extract_permissive_repo_prose_docs` 批量提取去徽章且经 1.0 围栏验真的 `README.md` / `README.mbt.md` / `docs/*.md` 写入 `cpt_permissive`（严守 `configs/sources.yaml` 的 `explicitly_excluded_repos` 排除列表并按绝对路径去重）。
 
 ### 4. 防泄漏去污与内部跨阶段互斥分流（Split Router）
 - **外部保留评测集去污**：
@@ -173,10 +175,10 @@ moonbit-corpus/
   - `doc_type` (`string`)：`module_pack` | `literate_mbt_md` | `doc_markdown`；
   - `fim_spans` (`list<struct<kind: string, start_byte: int32, end_byte: int32>>`)：精确对齐函数体/类型定义的字节跨度；
   - `token_count` (`int32`)：基于主力目标模型分词器统计的 Token 数。
-- **`sft_permissive`**：
-  - `messages` (`list<struct<role: string, content: string>>`)：标准多轮对话格式（Prompt 中的函数签名统一来自 `.mbt` 源码，完整保留位置参数名与标签参数）；
-  - `task_type` (`string`)：`docstring_to_code` | `compiler_repair` | `verified_translation` | `code_to_test` | `semantic_bugfix`；
-  - `compile_verified` (`bool`) / `test_verified` (`bool`)（其中 `verified_translation`、`code_to_test` 与 `semantic_bugfix` 同级强制 `test_verified=True`，须通过零权限 Wasm 沙箱测试验证）。
+- **`sft_permissive`**（严格保持 13 列 `SFT_PERMISSIVE_ARROW_SCHEMA` 不变）：
+  - `messages` (`list<struct<role: string, content: string>>`)：标准多轮对话格式（`docstring_to_code` 的 Prompt 函数签名统一来自 `.mbt` 源码并完整保留位置/标签参数名；`mbti_to_impl` 在 ```` ```mbti ```` 围栏内提供规范 `.mbti` 接口并要求助手输出保留显式参数名的零警告 `.mbt` 实现；`config_migration` 提供无损 `moon.mod.json`/`moon.pkg.json` → 1.0 `moon.mod`/`moon.pkg` 迁移对）；
+  - `task_type` (`string`)：`docstring_to_code` | `compiler_repair` | `verified_translation` | `code_to_test` | `semantic_bugfix` | `mbti_to_impl` | `config_migration`；
+  - `compile_verified` (`bool`) / `test_verified` (`bool`)（其中 `verified_translation`、`code_to_test` 与 `semantic_bugfix` 同级强制 `test_verified=True`，须通过零权限 Wasm 沙箱测试验证；`config_migration` 通过 `config_guard` 零危险钩子 + `moonbitlang/moon_config` 解析 + `moon check --frozen --no-mbti --deny-warn` 验证 `compile_verified=True`）。
 - **`rl_verifiable`**（原生兼容 `verl` RLVR 格式）：
   - `data_source` (`string`)：`moonbit_corpus_rlvr`；
   - `prompt` (`list<struct<role: string, content: string>>`)：题目规格与源码级接口约束；

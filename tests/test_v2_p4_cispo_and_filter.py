@@ -255,10 +255,12 @@ def test_scale_rewards_adaptation_and_cast_lm_head_fp32_mutual_exclusion() -> No
 
     # Runtime mutual exclusion via attached model.peft_config
     class _FakePeftCfg:
-        target_modules = ["q_proj", "lm_head"]
+        def __init__(self) -> None:
+            self.target_modules = ["q_proj", "lm_head"]
 
     class _FakePeftModel:
-        peft_config = {"default": _FakePeftCfg()}
+        def __init__(self) -> None:
+            self.peft_config = {"default": _FakePeftCfg()}
 
     cfg = ProxyTrainingConfig(grpo_cast_lm_head_to_fp32=True)
     with pytest.raises(ValueError, match="lm_head"):

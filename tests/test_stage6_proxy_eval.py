@@ -1058,13 +1058,15 @@ def test_colab_t4_sm75_emulated_bf16_merged_inference_and_rl_prompt_bounding() -
     class _QwenLikeTok:
         eos_token_id = 151643
         unk_token_id = None
-        _vocab = {
-            "<|endoftext|>": 151643,
-            "<|im_end|>": 151645,
-            "<|fim_prefix|>": 151659,
-            "<|fim_middle|>": 151660,
-            "<|fim_suffix|>": 151661,
-        }
+
+        def __init__(self) -> None:
+            self._vocab = {
+                "<|endoftext|>": 151643,
+                "<|im_end|>": 151645,
+                "<|fim_prefix|>": 151659,
+                "<|fim_middle|>": 151660,
+                "<|fim_suffix|>": 151661,
+            }
 
         def convert_tokens_to_ids(self, tok: str) -> int | None:
             return self._vocab.get(tok)

@@ -1728,9 +1728,20 @@ def route_candidates(
         for i in idxs:
             cand = clean_cands[i]
             impl_c, test_fc, test_bc = file_counts[i]
+            member_lock = eff_lock
+            if (
+                not is_rl
+                and eff_lock == "docs_cc_by_sa"
+                and cand.license_status == "permissive"
+                and stage_locks[i] == "cpt_or_sft"
+            ):
+                # Dual-licensed documentation repos (e.g. `moonbit-docs`: CC-BY-SA prose +
+                # Apache-2.0 `next/sources` & `next/example` code) remain locked out of RL at the
+                # cluster level while allowing permissive Apache-2.0 code examples into CPT + SFT.
+                member_lock = "cpt_or_sft"
             if is_rl:
                 allowed = ("rl",)
-            elif eff_lock in ("cpt_only", "docs_cc_by_sa") or cand.license_status == "share_alike":
+            elif member_lock in ("cpt_only", "docs_cc_by_sa") or cand.license_status == "share_alike":
                 allowed = ("cpt",)
             else:
                 allowed = ("cpt", "sft")
@@ -1750,7 +1761,7 @@ def route_candidates(
                     rl_subsplit=subsplit,
                     license_status=cand.license_status,
                     spdx_license=cand.spdx_license,
-                    stage_lock=eff_lock,
+                    stage_lock=member_lock,
                     quality_tier=cand.quality_tier,
                     impl_file_count=impl_c,
                     test_file_count=test_fc,

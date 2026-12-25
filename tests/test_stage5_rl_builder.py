@@ -1837,11 +1837,15 @@ def test_pr75_grok_followups_multiline_private_let_split_rejection_and_hidden_de
         class _SymHiddenDenyWarnPool:
             bridge = None
 
+            def __init__(self, target_suffix: str, lax_log: list[str]) -> None:
+                self._target_suffix = target_suffix
+                self._lax_log = lax_log
+
             def verify_submission(self, **kwargs: object) -> SnippetEvalResult:
                 tid = str(kwargs.get("task_id") or "")
                 deny_warn = bool(kwargs.get("deny_warn", True))
                 if not deny_warn and (tid.endswith(":n2_hid_zero_lax") or tid.endswith(":n3_hid_sec_lax")):
-                    called_lax.append(tid)
+                    self._lax_log.append(tid)
                 if tid.endswith(":pos"):
                     return SnippetEvalResult(
                         compile_passed=True,
@@ -1854,7 +1858,7 @@ def test_pr75_grok_followups_multiline_private_let_split_rejection_and_hidden_de
                         executed_outline_count=2,
                         reward=1.0,
                     )
-                if tid.endswith(fail_suffix):
+                if tid.endswith(self._target_suffix):
                     return SnippetEvalResult(
                         compile_passed=False,
                         tests_passed=False,
@@ -1880,7 +1884,7 @@ def test_pr75_grok_followups_multiline_private_let_split_rejection_and_hidden_de
                 )
 
         rep = run_two_sided_oracle_probes(
-            _SymHiddenDenyWarnPool(),  # type: ignore[arg-type]
+            _SymHiddenDenyWarnPool(fail_suffix, called_lax),  # type: ignore[arg-type]
             task_id=f"sym_hidden_{fail_suffix}",
             reference_solution="/// Double.\npub fn dbl(x : Int) -> Int {\n  x * 2\n}\n",
             public_tests='///|\ntest "p" {\n  assert_eq(@demo.dbl(2), 4)\n}\n',
