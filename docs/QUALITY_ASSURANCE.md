@@ -69,7 +69,7 @@ flowchart LR
 
 ### 第 4 层：1.0 惯用法反模式扫描与人工分层抽检
 1. **官方规范反模式打分（基于 `moonbitlang/moonbit-agent-guide`）**：
-   - 自动检测 SFT/CPT 高优子集中的典型反模式：例如 `a? : Int?`（无默认值的双重 `Option` 误用）、废弃 `f!(...)` / 旧式 `f?(...)` 调用、SFT/RL 漏网 `#cfg(...)` 条件编译属性、暴露 `internal/*` 具体类型、`config_migration` 残留危险钩子/原始 JSON/弃用配置指令（`invalid_config_migration == 0`），以及 **`erased_mbti_signature_in_prompt` 的显式任务边界契约**：
+   - 自动检测 SFT/CPT 高优子集中的典型反模式：例如 `a? : Int?`（无默认值的双重 `Option` 误用）、废弃 `f!(...)` / 旧式 `f?(...)` 调用、SFT/RL 漏网 `#cfg(...)` 条件编译属性、暴露 `internal/*` 具体类型、`config_migration` 缺失围栏/残留危险钩子/原始 JSON/弃用配置指令/非版本化 `moon.mod` 依赖（`invalid_config_migration == 0`），以及 **`erased_mbti_signature_in_prompt` 的显式任务边界契约**：
      - 对 `docstring_to_code`：严格禁止在提示词中使用擦除参数名的 `.mbti` 签名（检出率必须为 `0%`）；
      - 对 `.mbti` 专属任务 `mbti_to_impl`：允许且要求用户提示词在 ```` ```mbti ```` 围栏内提供规范 `.mbti` 接口（不误报为 `erased_mbti_signature_in_prompt`），但该 ```` ```mbti ```` 围栏本身不得含双重 `Option`/旧式 `!`/`internal/*`/`#cfg`，且若含显式 ```` ```moonbit ```` `### Target Signature` 或助手输出的 `.mbt` 实现均必须保留完整显式参数名（缺失 ```` ```mbti ```` 围栏或助手擦除参数名仍直接拦截）。
    - SFT/RL 中上述反模式检出率须为 `0%`（同时在 L1 分别汇报内联含测 `test_verified_count` 与全量 `total_test_verified_count` 消除统计歧义）。

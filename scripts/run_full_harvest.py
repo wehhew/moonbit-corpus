@@ -155,7 +155,10 @@ from mbcorpus.rl_verifier.reward_server import (  # noqa: E402
 )
 from mbcorpus.toolchain.migrator import SafeSyntaxMigrator  # noqa: E402
 from mbcorpus.toolchain.module_runner import ModuleWorkspaceRunner  # noqa: E402
-from mbcorpus.toolchain.mooncakes_deps import parse_allowed_external_deps_arg  # noqa: E402
+from mbcorpus.toolchain.mooncakes_deps import (  # noqa: E402
+    build_offline_dep_store_index,
+    parse_allowed_external_deps_arg,
+)
 from mbcorpus.toolchain.snippet_pool import SnippetSandboxPool  # noqa: E402
 from mbcorpus.toolchain.win_job import run_bounded_subprocess  # noqa: E402
 
@@ -1034,6 +1037,35 @@ def _audit_community_repo_license(rec: SyncedRepoRecord) -> tuple[str, ModuleLic
     )
 
 
+def _build_stage2_router_config(
+    *,
+    pinned_clusters_manifest: Path | None,
+    rl_mooncakes_cache_dir: Path | None,
+    rl_allowed_external_deps: frozenset[str] | None,
+    bridge: MbtCoreBridge | None = None,
+) -> SplitRouterConfig:
+    """Build Stage 2 `SplitRouterConfig` with optional pinned-cluster manifest and audited
+    offline `.mooncakes` dependency index so allowlisted external-dep modules can be routed
+    into `rl_exclusive_cluster` on fresh harvests (closing the Stage 2 -> Stage 5 -> Stage 6 loop).
+    """
+    offline_dep_index = (
+        build_offline_dep_store_index(
+            rl_mooncakes_cache_dir,
+            allowed_deps=rl_allowed_external_deps,
+            bridge=bridge,
+        )
+        if rl_mooncakes_cache_dir is not None and rl_mooncakes_cache_dir.is_dir()
+        else None
+    )
+    return load_split_router_config(
+        pinned_clusters_manifest=(
+            Path(pinned_clusters_manifest).resolve() if pinned_clusters_manifest else None
+        ),
+        allowed_external_rl_deps=rl_allowed_external_deps or (),
+        offline_dep_store_index=offline_dep_index,
+    )
+
+
 def _collect_repo_prose_cpt_records(
     *,
     routed_rows: list[dict[str, Any]],
@@ -1046,15 +1078,51 @@ def _collect_repo_prose_cpt_records(
     sandbox_pool: SnippetSandboxPool | None,
     ckpt_path: Path,
     resume: bool,
+    decontam_index: HoldoutDecontamIndex | None = None,
 ) -> tuple[list[CptCorpusRecord], dict[str, Any]]:
     """Extract badge-stripped, MoonBit 1.0 fence-verified README/design-doc prose from permissive
     `cpt_cluster` code repositories into `cpt_permissive` while strictly obeying `configs/sources.yaml`
-    exclusions and deduplicating by resolved file path.
+    exclusions, absolute-path decontamination boundaries (never bypassing submodule `dirty_rels`
+    via `repo_root` scans), and deduplicating by resolved file path.
     """
     if not resume and ckpt_path.exists():
         ckpt_path.unlink()
     prose_done = _load_checkpoint_jsonl(ckpt_path) if resume else {}
     prose_lock = threading.Lock()
+
+    # Resolve ALL contaminated relative paths across all candidates to canonical absolute paths
+    # so scanning a shared `repo_root` can NEVER bypass a submodule's `dirty_rels`.
+    dirty_abs_paths: set[str] = set()
+    all_candidate_mod_dirs: set[Path] = set()
+    for cid_k, info_k in cand_dir_map.items():
+        raw_d = info_k.get("dir")
+        if not raw_d:
+            continue
+        mod_root_k = Path(str(raw_d)).resolve()
+        if info_k.get("kind") == "module":
+            all_candidate_mod_dirs.add(mod_root_k)
+        for d_rel in dirty_paths_by_cid.get(cid_k, ()):
+            clean_rel = str(d_rel).replace("\\", "/").lstrip("/")
+            if clean_rel:
+                dirty_abs_paths.add(str((mod_root_k / clean_rel).resolve()))
+
+    repo_root_submods_cache: dict[Path, list[Path]] = {}
+
+    def _get_submodules_under_root(root_dir: Path) -> list[Path]:
+        cached_subs = repo_root_submods_cache.get(root_dir)
+        if cached_subs is not None:
+            return cached_subs
+        found: set[Path] = set()
+        for mod_d in all_candidate_mod_dirs:
+            if mod_d != root_dir and root_dir in mod_d.parents:
+                found.add(mod_d)
+        for mf in iter_project_files(root_dir, filenames=("moon.mod", "moon.mod.json")):
+            mp = mf.parent.resolve()
+            if mp != root_dir and root_dir in mp.parents:
+                found.add(mp)
+        sub_list = sorted(found)
+        repo_root_submods_cache[root_dir] = sub_list
+        return sub_list
 
     emitted_records: list[CptCorpusRecord] = []
     seen_abs_paths: set[str] = set()
@@ -1091,8 +1159,9 @@ def _collect_repo_prose_cpt_records(
                 outcomes[f"repo_prose_rejected:{rsn}"] += int(cnt)
             continue
 
+        mdir_resolved = Path(str(info["dir"])).resolve()
         dirty_set = dirty_paths_by_cid.get(cid, set())
-        scan_dirs: list[Path] = [Path(str(info["dir"])).resolve()]
+        scan_dirs: list[Path] = [mdir_resolved]
         repo_root_raw = info.get("repo_root")
         if repo_root_raw:
             rr = Path(str(repo_root_raw)).resolve()
@@ -1107,6 +1176,19 @@ def _collect_repo_prose_cpt_records(
         spdx = str(row.get("spdx_license") or "")
 
         for sdir in scan_dirs:
+            is_repo_root_scan = sdir != mdir_resolved
+            if is_repo_root_scan:
+                sdir_dirty_rels: set[str] = set()
+                for dap in dirty_abs_paths:
+                    try:
+                        sdir_dirty_rels.add(Path(dap).relative_to(sdir).as_posix())
+                    except ValueError:
+                        continue
+                submod_dirs_to_skip = _get_submodules_under_root(sdir)
+            else:
+                sdir_dirty_rels = set(dirty_set)
+                submod_dirs_to_skip = []
+
             docs, rejs = extract_permissive_repo_prose_docs(
                 sdir,
                 source_repo=source_repo,
@@ -1115,7 +1197,7 @@ def _collect_repo_prose_cpt_records(
                 spdx_license=spdx,
                 assigned_cluster=str(row.get("assigned_cluster") or ""),
                 allowed_stages=tuple(str(s) for s in allowed),
-                dirty_rels=dirty_set,
+                dirty_rels=sdir_dirty_rels,
                 excluded_urls=excluded_urls,
                 sources_yaml_path=sources_config,
                 bridge=bridge,
@@ -1126,9 +1208,24 @@ def _collect_repo_prose_cpt_records(
             for pdoc in docs:
                 if pdoc.abs_path in seen_abs_paths:
                     continue
+                if pdoc.abs_path in dirty_abs_paths:
+                    cand_rejections["contaminated_rel_path"] += 1
+                    continue
+                if is_repo_root_scan and submod_dirs_to_skip:
+                    pdoc_path = Path(pdoc.abs_path)
+                    if any(
+                        sub_d == pdoc_path.parent or sub_d in pdoc_path.parents
+                        for sub_d in submod_dirs_to_skip
+                    ):
+                        continue
+                if decontam_index is not None and decontam_index.audit_code_text(
+                    pdoc.cleaned_markdown, rel_path=pdoc.rel_path
+                ):
+                    cand_rejections["holdout_decontam"] += 1
+                    continue
                 rel_label = (
                     pdoc.rel_path
-                    if sdir == scan_dirs[0]
+                    if not is_repo_root_scan
                     else f"_repo_root/{pdoc.rel_path}"
                 )
                 _cfg, mrec, mrej = cpt_builder.build_markdown_document(
@@ -1867,10 +1964,33 @@ def run_full_harvest(args: argparse.Namespace) -> dict[str, Any]:
     # =========================================================================
     print("[Stage 2] Building HoldoutDecontamIndex and routing clusters...", flush=True)
     t_s2 = time.perf_counter()
+    # Resolve offline `.mooncakes` caches & allowlists ahead of Stage 2 so Stage 2 routing,
+    # Stage 3 CPT, Stage 4 SFT, Stage 5 RLVR, and Stage 6 bundling share consistent dep settings.
+    cpt_mooncakes_cache_dir = getattr(args, "cpt_mooncakes_cache_dir", None)
+    cpt_mooncakes_cache_resolved = (
+        Path(cpt_mooncakes_cache_dir).resolve() if cpt_mooncakes_cache_dir else None
+    )
+    cpt_allowed_external_deps = parse_allowed_external_deps_arg(
+        getattr(args, "cpt_allowed_external_deps", None)
+    )
+    raw_rl_mc_cache = getattr(args, "rl_mooncakes_cache_dir", None) or cpt_mooncakes_cache_dir
+    rl_mooncakes_cache_dir = Path(raw_rl_mc_cache).resolve() if raw_rl_mc_cache else None
+    raw_rl_allowed = getattr(args, "rl_allowed_external_deps", None)
+    rl_allowed_external_deps = (
+        parse_allowed_external_deps_arg(raw_rl_allowed)
+        if raw_rl_allowed is not None
+        else cpt_allowed_external_deps
+    )
+
     holdout_tasks = download_and_load_hf_benchmarks(args.holdout_config)
     decontam_policy = load_decontam_policy(args.holdout_config, args.sources_config)
     decontam_idx = HoldoutDecontamIndex.build(holdout_tasks, policy=decontam_policy, run_moon_fmt=False)
-    main_runner = ModuleWorkspaceRunner(bridge=main_bridge, timeout_sec=60.0)
+    main_runner = ModuleWorkspaceRunner(
+        bridge=main_bridge,
+        timeout_sec=60.0,
+        mooncakes_cache_dir=cpt_mooncakes_cache_resolved,
+        allowed_external_deps=cpt_allowed_external_deps,
+    )
 
     routing_parquet_path = manifests_dir / "cluster_routing.parquet"
     stage2_meta_path = manifests_dir / "stage2_meta.json"
@@ -1889,6 +2009,16 @@ def run_full_harvest(args: argparse.Namespace) -> dict[str, Any]:
         report["stage2"] = dict(s2_meta.get("stage2_report") or {})
         report["stage2"]["resumed_from_cache"] = True
         report["stage2"]["isolation_stats"] = iso_stats
+        if docs_apache2_module_dirs and not any(
+            k.startswith("official:moonbitlang/moonbit-docs#apache2/")
+            for k in cand_dir_map
+        ):
+            print(
+                "  [Stage 2] WARNING: Resumed stage2_meta.json predates materialized moonbit-docs "
+                "apache2_examples; remove stage2_meta.json & cluster_routing.parquet (or run --no-resume) "
+                "to route them into CPT/SFT.",
+                flush=True,
+            )
         print(
             f"  -> Stage 2 resumed from cache in {time.perf_counter() - t_s2:.1f}s: "
             f"routed={iso_stats['total_routed_candidates']}, clusters={iso_stats['total_clusters']}, "
@@ -2049,8 +2179,11 @@ def run_full_harvest(args: argparse.Namespace) -> dict[str, Any]:
                 }
 
         pinned_manifest = getattr(args, "pinned_clusters_manifest", None)
-        router_cfg = load_split_router_config(
-            pinned_clusters_manifest=Path(pinned_manifest).resolve() if pinned_manifest else None
+        router_cfg = _build_stage2_router_config(
+            pinned_clusters_manifest=Path(pinned_manifest) if pinned_manifest else None,
+            rl_mooncakes_cache_dir=rl_mooncakes_cache_dir,
+            rl_allowed_external_deps=rl_allowed_external_deps,
+            bridge=main_bridge,
         )
         s2_workers = min(max(1, int(getattr(args, "stage2_workers", 2) or 2)), max(1, workers))
         total_specs = len(stage2_specs)
@@ -2197,16 +2330,12 @@ def run_full_harvest(args: argparse.Namespace) -> dict[str, Any]:
     tls = threading.local()
 
     cpt_check_timeout = float(getattr(args, "cpt_check_timeout", DEFAULT_CPT_CHECK_TIMEOUT_SEC))
-    cpt_mooncakes_cache_dir = getattr(args, "cpt_mooncakes_cache_dir", None)
-    cpt_allowed_external_deps = parse_allowed_external_deps_arg(
-        getattr(args, "cpt_allowed_external_deps", None)
-    )
 
     cpt_cfg = replace(
         load_cpt_builder_config(),
         max_repo_bytes=max(0, int(getattr(args, "max_repo_bytes", 2_097_152))),
         check_timeout_sec=cpt_check_timeout,
-        mooncakes_cache_dir=Path(cpt_mooncakes_cache_dir).resolve() if cpt_mooncakes_cache_dir else None,
+        mooncakes_cache_dir=cpt_mooncakes_cache_resolved,
         allowed_external_deps=cpt_allowed_external_deps,
     )
 
@@ -2214,7 +2343,12 @@ def run_full_harvest(args: argparse.Namespace) -> dict[str, Any]:
         b = getattr(tls, "cpt_builder", None)
         if b is None:
             t_bridge = MbtCoreBridge(repo_root=REPO_ROOT)
-            t_runner = ModuleWorkspaceRunner(bridge=t_bridge, timeout_sec=cpt_cfg.check_timeout_sec)
+            t_runner = ModuleWorkspaceRunner(
+                bridge=t_bridge,
+                timeout_sec=cpt_cfg.check_timeout_sec,
+                mooncakes_cache_dir=cpt_cfg.mooncakes_cache_dir,
+                allowed_external_deps=cpt_cfg.allowed_external_deps,
+            )
             t_migrator = SafeSyntaxMigrator(bridge=t_bridge)
             b = CptCorpusBuilder(
                 config=cpt_cfg, bridge=t_bridge, runner=t_runner, migrator=t_migrator
@@ -2431,6 +2565,7 @@ def run_full_harvest(args: argparse.Namespace) -> dict[str, Any]:
             sandbox_pool=docs_pool,
             ckpt_path=checkpoints_dir / "stage3_repo_prose.jsonl",
             resume=resume,
+            decontam_index=decontam_idx,
         )
         permissive_cpt_records.extend(repo_prose_records)
         print(
@@ -2791,14 +2926,6 @@ def run_full_harvest(args: argparse.Namespace) -> dict[str, Any]:
     s5_done = _load_checkpoint_jsonl(s5_ckpt_path)
     s5_lock = threading.Lock()
 
-    raw_rl_mc_cache = getattr(args, "rl_mooncakes_cache_dir", None) or cpt_mooncakes_cache_dir
-    rl_mooncakes_cache_dir = Path(raw_rl_mc_cache).resolve() if raw_rl_mc_cache else None
-    raw_rl_allowed = getattr(args, "rl_allowed_external_deps", None)
-    rl_allowed_external_deps = (
-        parse_allowed_external_deps_arg(raw_rl_allowed)
-        if raw_rl_allowed is not None
-        else cpt_allowed_external_deps
-    )
     rl_enable_bugfix = bool(getattr(args, "rl_enable_bugfix", False))
     rl_max_bugfix_per_cand = int(getattr(args, "rl_max_bugfix_tasks_per_candidate", 3))
     rl_enable_two_bug = not bool(getattr(args, "rl_disable_two_bug_composition", False))

@@ -898,14 +898,86 @@ _BUILTIN_MBTI_TYPES: frozenset[str] = MOONBIT_1_0_BUILTIN_TYPES
 
 _MBTI_TYPE_DECL_RE = re.compile(
     r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:priv\s+)?(?:extern\s+)?"
-    r"(?:struct|enum|suberror|typealias|type|trait)\s+([A-Z][A-Za-z0-9_]*)\b"
+    r"(?:struct|enum|suberror|typealias|type|trait|enumview|extenum)\s+([A-Z][A-Za-z0-9_]*)\b"
+)
+_MBTI_VAL_DECL_RE = re.compile(
+    r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:const|let)\s+([A-Za-z_][A-Za-z0-9_]*)\b"
 )
 _MBTI_IMPL_DECL_RE = re.compile(
-    r"^\s*impl\b.*?\b([A-Z][A-Za-z0-9_]*)\b(?:\s+for\s+([A-Z][A-Za-z0-9_]*))?"
+    r"^\s*(?:pub(?:\([^)]*\))?\s+)?impl\b"
 )
 _CONTROL_FLOW_OR_LOCAL_RE = re.compile(
     r"\b(?:if|else|match|for|while|loop|guard|try|catch|raise|let|return)\b"
 )
+
+
+def _strip_leading_bracket_group(text: str) -> str:
+    """Strip a balanced leading `[...]` generic parameter block (supporting nested brackets)."""
+    s = text.lstrip()
+    if not s.startswith("["):
+        return s
+    depth = 0
+    for idx, ch in enumerate(s):
+        if ch == "[":
+            depth += 1
+        elif ch == "]":
+            depth -= 1
+            if depth == 0:
+                return s[idx + 1 :].lstrip()
+    return s
+
+
+def _extract_base_type_ident(raw_type: str) -> str:
+    """Normalize `@pkg.Box[T]` / `Show` / `Box[Int]` -> base uppercase identifier `Box` / `Show`."""
+    cleaned = _strip_leading_bracket_group(raw_type.strip())
+    cleaned = re.sub(r"^@[A-Za-z0-9_./-]+\.", "", cleaned).strip()
+    m = re.match(r"([A-Z][A-Za-z0-9_]*)", cleaned)
+    return m.group(1) if m else ""
+
+
+def _parse_mbti_impl_header(first_line: str) -> tuple[str, str] | None:
+    """Parse a MoonBit `.mbti` `impl` / `pub impl` declaration line into `(trait_short, self_type_base)`.
+
+    Handles:
+      - `pub impl[T : Show] Show for Box[T]` -> `("Show", "Box")`
+      - `pub impl[T : @builtin.Eq] @builtin.Eq for Array[T]` -> `("Eq", "Array")`
+      - `impl Show for Point` -> `("Show", "Point")`
+      - `pub impl Default for Config` -> `("Default", "Config")`
+    """
+    m = _MBTI_IMPL_DECL_RE.match(first_line)
+    if not m:
+        return None
+    rest = _strip_leading_bracket_group(first_line[m.end() :])
+    if not rest:
+        return None
+    # Split `<Trait>[...] for <SelfType>[...]` at top-level `for` outside brackets/parens
+    depth = 0
+    for_idx = -1
+    i = 0
+    n = len(rest)
+    while i < n:
+        ch = rest[i]
+        if ch in "[(":
+            depth += 1
+        elif ch in "])" and depth > 0:
+            depth -= 1
+        elif (
+            depth == 0
+            and rest.startswith("for", i)
+            and (i == 0 or not (rest[i - 1].isalnum() or rest[i - 1] == "_"))
+            and (i + 3 == n or not (rest[i + 3].isalnum() or rest[i + 3] == "_"))
+        ):
+            for_idx = i
+            break
+        i += 1
+    if for_idx == -1:
+        single = _extract_base_type_ident(rest)
+        return ("", single) if single else None
+    trait_short = _extract_base_type_ident(rest[:for_idx])
+    self_base = _extract_base_type_ident(rest[for_idx + 3 :])
+    if not trait_short or not self_base:
+        return None
+    return trait_short, self_base
 
 
 def estimate_sft_messages_tokens(messages: Sequence[Mapping[str, Any]]) -> int:
@@ -940,9 +1012,22 @@ def _parse_mbti_top_level_blocks(mbti_text: str) -> tuple[list[str], list[tuple[
         if not stripped or stripped.startswith("//"):
             i += 1
             continue
-        if stripped.startswith('package "') or stripped.startswith("import "):
+        if stripped.startswith('package "'):
             headers.append(ln)
             i += 1
+            continue
+        if re.match(r"^import(?:\s|\(|$)", stripped):
+            imp_lines = [ln]
+            brc_depth = ln.count("{") - ln.count("}")
+            par_depth = ln.count("(") - ln.count(")")
+            i += 1
+            while i < n and (brc_depth > 0 or par_depth > 0):
+                nxt = lines[i]
+                imp_lines.append(nxt)
+                brc_depth += nxt.count("{") - nxt.count("}")
+                par_depth += nxt.count("(") - nxt.count(")")
+                i += 1
+            headers.append("\n".join(imp_lines))
             continue
         block_lines = [ln]
         brc_depth = ln.count("{") - ln.count("}")
@@ -976,12 +1061,17 @@ def _parse_mbti_top_level_blocks(mbti_text: str) -> tuple[list[str], list[tuple[
                 if recv and fname:
                     declared.add(f"{recv}::{fname}")
             else:
-                m_impl = _MBTI_IMPL_DECL_RE.match(first_line)
-                if m_impl:
-                    if m_impl.group(1):
-                        declared.add(m_impl.group(1))
-                    if m_impl.group(2):
-                        declared.add(m_impl.group(2))
+                m_val = _MBTI_VAL_DECL_RE.match(first_line)
+                if m_val:
+                    declared.add(m_val.group(1))
+                else:
+                    parsed_impl = _parse_mbti_impl_header(first_line)
+                    if parsed_impl is not None:
+                        tr_name, self_ty = parsed_impl
+                        if tr_name:
+                            declared.add(tr_name)
+                        if self_ty:
+                            declared.add(self_ty)
         ref_types = set(re.findall(r"\b[A-Z][A-Za-z0-9_]*\b", block_txt)) - _BUILTIN_MBTI_TYPES
         blocks.append((block_txt, declared, ref_types, is_type_decl))
     return headers, blocks
@@ -1282,12 +1372,44 @@ def analyze_source_fallback(filename: str, content: str) -> dict[str, Any]:
         is_async = bool(m.group("async"))
         decl_char_start = line_start_char[attr_start_line]
 
-        # Find opening `{` of this top-level declaration at top-level paren/bracket depth
+        # Find opening `{` of this top-level declaration at top-level paren/bracket depth,
+        # skipping string/char literals and breaking cleanly on brace-less declarations
+        # (such as `pub type Alias = ...`, `pub struct Wrapper(Int)`, or `pub suberror EmptyErr`).
         dp = db = 0
         open_brace_char = -1
         scan_c = line_start_char[i]
+        in_str = False
+        in_chr = False
         while scan_c < len(norm):
             ch = norm[scan_c]
+            if in_str:
+                if ch == "\\" and scan_c + 1 < len(norm):
+                    scan_c += 2
+                    continue
+                if ch == '"':
+                    in_str = False
+                scan_c += 1
+                continue
+            if in_chr:
+                if ch == "\\" and scan_c + 1 < len(norm):
+                    scan_c += 2
+                    continue
+                if ch == "'" or ch == "\n":
+                    in_chr = False
+                scan_c += 1
+                continue
+            if ch == '"':
+                in_str = True
+                scan_c += 1
+                continue
+            if ch == "'":
+                in_chr = True
+                scan_c += 1
+                continue
+            if ch == "/" and scan_c + 1 < len(norm) and norm[scan_c + 1] == "/":
+                nl = norm.find("\n", scan_c + 2)
+                scan_c = len(norm) if nl == -1 else nl
+                continue
             if ch == "(":
                 dp += 1
             elif ch == ")" and dp > 0:
@@ -1299,8 +1421,13 @@ def analyze_source_fallback(filename: str, content: str) -> dict[str, Any]:
             elif ch == "{" and dp == 0 and db == 0:
                 open_brace_char = scan_c
                 break
-            elif ch == "\n" and kw == "type" and dp == 0 and db == 0:
-                break
+            elif ch == "\n" and kw in ("type", "struct", "suberror") and dp == 0 and db == 0:
+                # Only continue onto the next line if the next non-blank line begins with `{`
+                peek = scan_c + 1
+                while peek < len(norm) and norm[peek] in " \t\n":
+                    peek += 1
+                if peek >= len(norm) or norm[peek] != "{":
+                    break
             scan_c += 1
 
         if open_brace_char == -1:
@@ -4041,16 +4168,62 @@ def _normalize_symbol_callee(sym_name: str) -> tuple[str, str]:
     return "", re.sub(r"\[[^\]]*\]", "", cleaned).strip()
 
 
+def _filter_mbti_headers_for_body(headers: Sequence[str], body: str) -> str:
+    """Keep `package "..."` headers unconditionally and retain `import { ... }` / `import(...)`
+    blocks only when at least one `@pkg.` package alias is referenced in `body`.
+    """
+    if not headers:
+        return ""
+    used_aliases = set(re.findall(r"@([A-Za-z_][A-Za-z0-9_]*)\.", body))
+    kept: list[str] = []
+    for hdr in headers:
+        stripped = hdr.strip()
+        if stripped.startswith('package "'):
+            kept.append(hdr.rstrip())
+            continue
+        if re.match(r"^import(?:\s|\(|$)", stripped):
+            if not used_aliases:
+                continue
+            # Filter individual quoted import lines inside balanced `import { ... }` when possible
+            hdr_lines = hdr.splitlines()
+            if len(hdr_lines) >= 3 and hdr_lines[0].strip().startswith("import") and hdr_lines[-1].strip() in ("}", ")"):
+                inner_kept: list[str] = []
+                for imp_ln in hdr_lines[1:-1]:
+                    m_imp = re.search(r'"([^"]+)"(?:\s+(?:as\s+)?@?([A-Za-z_][A-Za-z0-9_]*))?', imp_ln)
+                    if not m_imp:
+                        continue
+                    pkg_path = m_imp.group(1)
+                    alias = (m_imp.group(2) or pkg_path.rsplit("/", 1)[-1]).strip()
+                    if alias in used_aliases:
+                        inner_kept.append(imp_ln)
+                if inner_kept:
+                    kept.append("\n".join([hdr_lines[0], *inner_kept, hdr_lines[-1]]))
+            else:
+                kept.append(hdr.rstrip())
+        else:
+            kept.append(hdr.rstrip())
+    return "\n\n".join(kept).strip()
+
+
 def _slice_mbti_for_mbt_file(
     mbti_text: str,
     *,
     pub_fn_keys: set[str],
     pub_type_names: set[str],
-    has_trait_impl: bool,
+    has_trait_impl: bool = False,
+    pub_val_names: set[str] | None = None,
+    pub_trait_impls: set[tuple[str, str]] | None = None,
+    require_complete_match: bool = False,
     max_tokens: int = DEFAULT_MAX_MBTI_TOKENS,
 ) -> tuple[str, int]:
     """Slice a package `.mbti` file to the exact declarations implemented by a single `.mbt` file
     plus 1-hop transitive type dependencies, bounded by `max_tokens`.
+
+    When `pub_trait_impls` is provided (set of `(trait_short, self_type_base)` pairs), `pub impl`
+    declarations are matched with exact trait+type precision so sibling-file trait impls on the
+    same type are neither leaked nor dropped. When `require_complete_match=True`, every requested
+    public function/method, public value (`pub const`/`pub let`), and public trait impl must be
+    present in the sliced `.mbti` (preventing stale `.mbti` files from producing mismatched pairs).
 
     Returns `(rendered_mbti, matched_fn_block_count)`.
     """
@@ -4058,7 +4231,11 @@ def _slice_mbti_for_mbt_file(
     if not blocks or max_tokens <= 0:
         return "", 0
 
+    req_vals = pub_val_names or set()
     selected_indices: set[int] = set()
+    matched_fn_keys: set[str] = set()
+    matched_val_names: set[str] = set()
+    matched_trait_impls: set[tuple[str, str]] = set()
     matched_fn_blocks = 0
     transitive_types: set[str] = set()
 
@@ -4077,19 +4254,43 @@ def _slice_mbti_for_mbt_file(
             fn_key = f"{recv}::{short}" if recv else short
             if fn_key in pub_fn_keys:
                 selected_indices.add(idx)
+                matched_fn_keys.add(fn_key)
                 matched_fn_blocks += 1
                 transitive_types.update(ref_types)
             continue
 
-        m_impl = _MBTI_IMPL_DECL_RE.match(first_line)
-        if m_impl and has_trait_impl:
-            target_ty = (m_impl.group(2) or m_impl.group(1) or "").strip()
-            if target_ty and target_ty in pub_type_names:
+        m_val = _MBTI_VAL_DECL_RE.match(first_line)
+        if m_val:
+            vname = m_val.group(1).strip()
+            if vname in req_vals:
                 selected_indices.add(idx)
+                matched_val_names.add(vname)
                 transitive_types.update(ref_types)
+            continue
+
+        parsed_impl = _parse_mbti_impl_header(first_line)
+        if parsed_impl is not None:
+            tr_short, self_base = parsed_impl
+            if pub_trait_impls is not None:
+                if (tr_short, self_base) in pub_trait_impls:
+                    selected_indices.add(idx)
+                    matched_trait_impls.add((tr_short, self_base))
+                    transitive_types.update(ref_types)
+            elif has_trait_impl:
+                target_ty = self_base or tr_short
+                if target_ty and target_ty in pub_type_names:
+                    selected_indices.add(idx)
+                    transitive_types.update(ref_types)
 
     if matched_fn_blocks == 0:
         return "", 0
+    if require_complete_match:
+        if matched_fn_keys != pub_fn_keys:
+            return "", 0
+        if req_vals and matched_val_names != req_vals:
+            return "", 0
+        if pub_trait_impls is not None and matched_trait_impls != pub_trait_impls:
+            return "", 0
 
     # Add 1-hop referenced type declarations from the same `.mbti` so the interface is self-contained
     for idx, (_blk_txt, declared, _ref_types, is_type_decl) in enumerate(blocks):
@@ -4098,9 +4299,9 @@ def _slice_mbti_for_mbt_file(
         if is_type_decl and (declared & transitive_types):
             selected_indices.add(idx)
 
-    header_prefix = "\n".join(headers).strip()
     selected_ordered = sorted(selected_indices)
     body = "\n\n".join(blocks[i][0] for i in selected_ordered)
+    header_prefix = _filter_mbti_headers_for_body(headers, body)
     rendered = f"{header_prefix}\n\n{body}\n" if header_prefix else f"{body}\n"
     if estimate_code_tokens(rendered) > max_tokens:
         return "", 0
@@ -4205,8 +4406,10 @@ def build_mbti_to_impl_pairs(
         symbols = list(ana.get("symbols") or [])
         pub_fn_keys: set[str] = set()
         pub_type_names: set[str] = set()
-        has_trait_impl = False
+        pub_val_names: set[str] = set()
+        pub_trait_impls: set[tuple[str, str]] = set()
         has_deprecated_or_erased_fn = False
+        src_bytes_raw = src_text.encode("utf-8")
 
         for sym in symbols:
             kind = str(sym.get("kind") or "")
@@ -4226,8 +4429,32 @@ def build_mbti_to_impl_pairs(
                 tname = str(sym.get("name") or "").strip()
                 if tname:
                     pub_type_names.add(tname)
-            elif kind in ("trait_impl", "extend"):
-                has_trait_impl = True
+                    # Capture `derive(Show, Eq, ...)` on public types so `.mbti` `pub impl`s stay aligned
+                    d0 = int(sym.get("decl_start_byte", -1))
+                    d1 = int(sym.get("decl_end_byte", -1))
+                    if 0 <= d0 < d1 <= len(src_bytes_raw):
+                        decl_seg = src_bytes_raw[d0:d1].decode("utf-8", errors="ignore")
+                        m_drv = re.search(r"\bderive\s*\(([^)]*)\)", decl_seg)
+                        if m_drv:
+                            for raw_tr in m_drv.group(1).split(","):
+                                tr_short = _extract_base_type_ident(raw_tr)
+                                if tr_short:
+                                    pub_trait_impls.add((tr_short, tname))
+            elif kind in ("const", "let") and bool(sym.get("is_pub", False)):
+                vname = str(sym.get("name") or "").strip()
+                if vname:
+                    pub_val_names.add(vname)
+            elif kind in ("trait_impl", "extend") and bool(sym.get("is_pub", True)):
+                tr_short = _extract_base_type_ident(str(sym.get("trait_name") or ""))
+                self_base = _extract_base_type_ident(
+                    str(sym.get("self_type") or sym.get("owner_type") or "")
+                )
+                if not (tr_short and self_base):
+                    parsed_sig_impl = _parse_mbti_impl_header(str(sym.get("signature") or ""))
+                    if parsed_sig_impl is not None:
+                        tr_short, self_base = parsed_sig_impl
+                if tr_short and self_base:
+                    pub_trait_impls.add((tr_short, self_base))
 
         if has_deprecated_or_erased_fn or not pub_fn_keys:
             continue
@@ -4254,7 +4481,10 @@ def build_mbti_to_impl_pairs(
             pkg_mbti,
             pub_fn_keys=pub_fn_keys,
             pub_type_names=pub_type_names,
-            has_trait_impl=has_trait_impl,
+            has_trait_impl=bool(pub_trait_impls),
+            pub_val_names=pub_val_names,
+            pub_trait_impls=pub_trait_impls,
+            require_complete_match=True,
             max_tokens=max_mbti_tokens,
         )
         if matched_fn_count < 1 or not matched_mbti.strip():
@@ -4360,6 +4590,34 @@ def build_mbti_to_impl_pairs(
     return records
 
 
+_MOON_MOD_VERSIONED_DEP_RE = re.compile(
+    r"^[A-Za-z0-9_][A-Za-z0-9_-]*/[A-Za-z0-9_][A-Za-z0-9_-]*@[0-9][A-Za-z0-9._+-]*$"
+)
+
+
+def _validate_moon_mod_import_entries(cfg_text: str) -> tuple[bool, str]:
+    """Verify every `import { ... }` entry in a MoonBit 1.0 `moon.mod` is a valid versioned
+    registry dependency (`owner/module@version`). MoonBit 1.0 rejects local paths (`./sub`)
+    and unversioned module names in `moon.mod` `import { ... }` (local deps require `moon.work`).
+    """
+    norm = _normalize_lf(cfg_text)
+    for match in _IMPORT_BLOCK_DSL_RE.finditer(norm):
+        if match.group("suffix"):
+            return False, "moon_mod_import_for_test_forbidden"
+        body = match.group("body")
+        for raw_ln in body.splitlines():
+            ln = re.sub(r"//.*$", "", raw_ln).strip().rstrip(",").strip()
+            if not ln:
+                continue
+            m_q = re.match(r'^"([^"]+)"$', ln)
+            if not m_q:
+                return False, f"invalid_moon_mod_import_entry:{ln}"
+            spec = m_q.group(1).strip()
+            if not _MOON_MOD_VERSIONED_DEP_RE.match(spec):
+                return False, f"unversioned_or_local_moon_mod_dep:{spec}"
+    return True, ""
+
+
 def _strip_non_core_imports_for_isolated_check(target_filename: str, cfg_text: str) -> str:
     """For isolated offline `moon check --frozen` validation of a migrated `moon.mod` or
     `moon.pkg` (whose full syntax was already validated by `moonbitlang/moon_config`),
@@ -4406,7 +4664,8 @@ def _verify_migrated_config_with_toolchain(
     bridge: MbtCoreBridge | None = None,
 ) -> tuple[bool, str]:
     """Verify a migrated MoonBit 1.0 `moon.mod` or `moon.pkg` via:
-      1. Static `config_guard` security & 1.0 DSL syntax checks (zero hooks, zero raw JSON, zero legacy directives),
+      1. Static `config_guard` security & 1.0 DSL syntax checks (zero hooks, zero raw JSON,
+         zero legacy directives, versioned-only `moon.mod` registry deps),
       2. Official `moonbitlang/moon_config` parser via `MbtCoreBridge.inspect_mod` / `inspect_pkg`, and
       3. Live `moon check --frozen --no-mbti --deny-warn` in an ephemeral workspace (or `pool.check_config_snippet` hook).
     """
@@ -4424,6 +4683,10 @@ def _verify_migrated_config_with_toolchain(
         return False, "dangerous_config_hook"
     if has_cfg_attribute(norm) or has_legacy_bang_call(norm) or has_double_option_antipattern(norm):
         return False, "banned_syntax_in_config"
+    if target_filename == "moon.mod":
+        ok_imp, err_imp = _validate_moon_mod_import_entries(norm)
+        if not ok_imp:
+            return False, err_imp
 
     bridge_checked = False
     if bridge is not None:
@@ -4621,6 +4884,35 @@ def build_config_migration_pairs(
                 continue
             if len(raw_keys - {"name"}) < 1:
                 continue
+            # Local path deps (`{"path": ...}`) and wildcard/unversioned deps cannot be represented
+            # losslessly in MoonBit 1.0 `moon.mod` (local deps require `moon.work`); skip cleanly.
+            raw_deps = parsed.get("deps")
+            if raw_deps is not None:
+                if not isinstance(raw_deps, Mapping):
+                    continue
+                unsupported_dep = False
+                for dep_k, dep_v in raw_deps.items():
+                    d_name = str(dep_k).strip()
+                    if d_name == "moonbitlang/core":
+                        continue
+                    if isinstance(dep_v, str):
+                        ver_s = dep_v.strip()
+                        if not ver_s or ver_s == "*" or not _MOON_MOD_VERSIONED_DEP_RE.match(f"{d_name}@{ver_s}"):
+                            unsupported_dep = True
+                            break
+                    elif isinstance(dep_v, Mapping):
+                        if dep_v.get("path"):
+                            unsupported_dep = True
+                            break
+                        ver_s = str(dep_v.get("version") or "").strip()
+                        if not ver_s or ver_s == "*" or not _MOON_MOD_VERSIONED_DEP_RE.match(f"{d_name}@{ver_s}"):
+                            unsupported_dep = True
+                            break
+                    else:
+                        unsupported_dep = True
+                        break
+                if unsupported_dep:
+                    continue
             target_fname = "moon.mod"
             try:
                 migrated = migrate_moon_mod_json_text(raw_json)

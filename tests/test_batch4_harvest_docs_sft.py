@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import pickle
 from pathlib import Path
 from typing import Any
 
@@ -25,6 +26,9 @@ from mbcorpus.builders.sft_builder import (
     SftCandidateInput,
     SftRecord,
     VALID_SFT_TASK_TYPES,
+    _assistant_mbt_preserves_param_names,
+    _parse_mbti_top_level_blocks,
+    _slice_mbti_for_mbt_file,
     build_config_migration_pairs,
     build_mbti_to_impl_pairs,
     build_sft_dataset,
@@ -1070,3 +1074,436 @@ def test_cli_mooncakes_cache_and_allowed_deps_json_passthrough(
     assert mb_cli._parse_allowed_external_deps_arg(prx_args.allowed_external_deps) == frozenset(
         {"moonbitlang/x", "moonbitlang/regexp"}
     )
+
+
+# =============================================================================
+# 7. Deep Regression Tests for Edge Cases Found During Adversarial Review
+# =============================================================================
+
+
+def test_mbti_multiline_imports_pub_impl_const_tuple_struct_and_completeness(
+    bridge: MbtCoreBridge,
+    sandbox_pool: SnippetSandboxPool,
+) -> None:
+    # (a) Multi-line `import { ... }`, `pub const`, `pub let`, generic `pub impl[T : Show]`,
+    #     and sibling-file trait-impl isolation
+    mbti_text = (
+        '// Generated using `moon info`, DON\'T EDIT IT\n'
+        'package "acme/boxkit"\n\n'
+        "import {\n"
+        '  "moonbitlang/core/buffer",\n'
+        "}\n\n"
+        "// Values\n"
+        "pub const MAX_BOX : Int = 64\n\n"
+        "pub fn[T, U] Box::map(Self[T], (T) -> U) -> Self[U]\n\n"
+        "pub fn other_buf(@buffer.Buffer) -> String\n\n"
+        "// Types and methods\n"
+        "pub(all) struct Box[T] {\n"
+        "  val : T\n"
+        "}\n"
+        "pub impl[T : Show] Show for Box[T]\n"
+        "pub impl[T : Eq] Eq for Box[T]\n"
+    )
+    headers, _blocks = _parse_mbti_top_level_blocks(mbti_text)
+    assert any(h.startswith("import {") and h.rstrip().endswith("}") for h in headers)
+
+    # Slicing for a file implementing Box + Box::map + MAX_BOX + Show (NOT Eq or other_buf)
+    sliced, fn_cnt = _slice_mbti_for_mbt_file(
+        mbti_text,
+        pub_fn_keys={"Box::map"},
+        pub_type_names={"Box"},
+        pub_val_names={"MAX_BOX"},
+        pub_trait_impls={("Show", "Box")},
+        require_complete_match=True,
+    )
+    assert fn_cnt == 1
+    assert "import {" not in sliced  # Unused `@buffer` import pruned cleanly (never unclosed!)
+    assert "pub const MAX_BOX : Int = 64" in sliced
+    assert "pub impl[T : Show] Show for Box[T]" in sliced
+    assert "Eq for Box[T]" not in sliced  # Sibling-file trait impl NOT leaked!
+    assert "other_buf" not in sliced
+
+    # Stale `.mbti` missing one of the file's public functions is rejected when require_complete_match=True
+    stale_sliced, stale_cnt = _slice_mbti_for_mbt_file(
+        mbti_text,
+        pub_fn_keys={"Box::map", "missing_fn"},
+        pub_type_names={"Box"},
+        require_complete_match=True,
+    )
+    assert stale_sliced == ""
+    assert stale_cnt == 0
+
+    # When a sliced declaration DOES reference `@buffer.Buffer`, the balanced `import { ... }` is preserved!
+    buf_sliced, buf_cnt = _slice_mbti_for_mbt_file(
+        mbti_text,
+        pub_fn_keys={"other_buf"},
+        pub_type_names=set(),
+        require_complete_match=True,
+    )
+    assert buf_cnt == 1
+    assert 'import {\n  "moonbitlang/core/buffer",\n}' in buf_sliced
+
+    # (b) End-to-end `build_mbti_to_impl_pairs` with tuple-struct + unit `suberror` + `pub const` + `pub impl`
+    #     MUST pass BOTH live `verify_sft_records` AND `audit_report._audit_sft_record_layer4` (`bridge=None`)!
+    routed = _make_cpt_routing(cid="cand_mbti_complex", repo="acme/wrapkit", cluster_id="cl_mbti_cx")
+    complex_mbt = (
+        "pub struct Wrapper(Int)\n\n"
+        "pub suberror EmptyErr\n\n"
+        "pub const MAX_WRAP : Int = 100\n\n"
+        "pub impl Show for Wrapper with output(self, logger) {\n"
+        '  logger.write_string("W")\n'
+        "  ignore(self.0)\n"
+        "}\n\n"
+        "pub fn make_wrap(value : Int) -> Wrapper raise EmptyErr {\n"
+        "  if value < 0 || value > MAX_WRAP {\n"
+        "    raise EmptyErr\n"
+        "  }\n"
+        "  Wrapper(value)\n"
+        "}\n"
+    )
+    complex_mbti = (
+        'package "acme/wrapkit"\n\n'
+        "import {\n"
+        '  "moonbitlang/core/buffer",\n'
+        "}\n\n"
+        "pub const MAX_WRAP : Int = 100\n\n"
+        "pub fn make_wrap(Int) -> Wrapper raise EmptyErr\n\n"
+        "pub suberror EmptyErr\n\n"
+        "pub struct Wrapper(Int)\n"
+        "pub impl Show for Wrapper\n"
+        "pub impl Eq for Wrapper\n"
+    )
+    assert _assistant_mbt_preserves_param_names(complex_mbt, bridge=bridge) is True
+    assert _assistant_mbt_preserves_param_names(complex_mbt, bridge=None) is True
+
+    recs = build_mbti_to_impl_pairs(
+        routed,
+        {"pkg.generated.mbti": complex_mbti, "wrap.mbt": complex_mbt},
+        pool=sandbox_pool,
+        bridge=bridge,
+    )
+    assert len(recs) == 1
+    usr = recs[0].messages[1]["content"]
+    assert "pub const MAX_WRAP : Int = 100" in usr
+    assert "pub impl Show for Wrapper" in usr
+    assert "Eq for Wrapper" not in usr
+    assert "import {" not in usr
+    assert not any(_audit_sft_record_layer4(recs[0].to_dict()).values())
+    verify_sft_records(recs, sandbox_pool)
+
+    # Empty assistant in `mbti_to_impl` MUST fail Layer 4
+    empty_mbti = recs[0].to_dict()
+    empty_mbti["messages"] = [recs[0].messages[0], recs[0].messages[1], {"role": "assistant", "content": ""}]
+    assert recs[0].id in _audit_sft_record_layer4(empty_mbti)["erased_mbti_signature_in_prompt"]
+
+
+def test_config_migration_rejects_local_path_deps_and_layer4_bypass_attempts(
+    bridge: MbtCoreBridge,
+    sandbox_pool: SnippetSandboxPool,
+) -> None:
+    routed = _make_cpt_routing(cid="cand_cfg_edge", repo="acme/cfgedge", cluster_id="cl_cfg_edge")
+    edge_files = {
+        # Local path dep requires `moon.work` in MoonBit 1.0 -> MUST be skipped!
+        "local_dep/moon.mod.json": json.dumps(
+            {
+                "name": "acme/local_dep",
+                "version": "0.1.0",
+                "deps": {"acme/sub": {"path": "./sub"}},
+            }
+        ),
+        # Wildcard `*` dep rejected by MoonBit 1.0 `moon.mod` -> MUST be skipped!
+        "wildcard_dep/moon.mod.json": json.dumps(
+            {
+                "name": "acme/wild_dep",
+                "version": "0.1.0",
+                "deps": {"moonbitlang/x": "*"},
+            }
+        ),
+        # Valid versioned registry dep -> MUST pass!
+        "valid_dep/moon.mod.json": json.dumps(
+            {
+                "name": "acme/valid_dep",
+                "version": "0.1.0",
+                "deps": {"moonbitlang/x": "0.5.10"},
+            }
+        ),
+    }
+    recs = build_config_migration_pairs(routed, edge_files, pool=sandbox_pool, bridge=bridge)
+    assert len(recs) == 1
+    assert 'name = "acme/valid_dep"' in recs[0].messages[2]["content"]
+
+    # Layer 4 bypass attempts on `config_migration`:
+    # (1) Assistant returns raw JSON inside ```json fence
+    raw_json_asst = recs[0].to_dict()
+    raw_json_asst["messages"] = [
+        recs[0].messages[0],
+        recs[0].messages[1],
+        {"role": "assistant", "content": '### Migrated `moon.mod`\n```json\n{"name": "acme/valid_dep", "version": "0.1.0"}\n```'},
+    ]
+    assert recs[0].id in _audit_sft_record_layer4(raw_json_asst)["invalid_config_migration"]
+
+    # (2) Empty assistant message
+    empty_asst = recs[0].to_dict()
+    empty_asst["messages"] = [recs[0].messages[0], recs[0].messages[1], {"role": "assistant", "content": ""}]
+    assert recs[0].id in _audit_sft_record_layer4(empty_asst)["invalid_config_migration"]
+
+    # (3) Unversioned / local-path dep in `moon.mod` `import { "./sub", }`
+    bad_imp_asst = recs[0].to_dict()
+    bad_imp_asst["messages"] = [
+        recs[0].messages[0],
+        recs[0].messages[1],
+        {
+            "role": "assistant",
+            "content": '### Migrated `moon.mod`\n```moonbit\nname = "acme/valid_dep"\nversion = "0.1.0"\nimport {\n  "./sub",\n}\n```',
+        },
+    ]
+    assert recs[0].id in _audit_sft_record_layer4(bad_imp_asst)["invalid_config_migration"]
+    with pytest.raises(AssertionError, match="unversioned_or_local_moon_mod_dep"):
+        verify_sft_records([bad_imp_asst], sandbox_pool)
+
+
+def test_docs_builder_untyped_struct_stmt_chain_multiline_html_badges_and_clean_materialize(
+    tmp_path: Path,
+    bridge: MbtCoreBridge,
+    sandbox_pool: SnippetSandboxPool,
+) -> None:
+    # (a) Untyped struct literal (`There is no record definition with the fields: x, y.`) triggers cumulative retry
+    struct_lit_md = (
+        "```moonbit\n"
+        "pub(all) struct Vec2 {\n"
+        "  x : Int\n"
+        "  y : Int\n"
+        "}\n"
+        "```\n\n"
+        "```moonbit\n"
+        "let v = { x: 1, y: 2 }\n"
+        "assert_eq(v.x + v.y, 3)\n"
+        "```\n"
+    )
+    rep_struct = validate_doc_code_fences(
+        struct_lit_md, bridge=bridge, sandbox_pool=sandbox_pool, doc_id="untyped_struct", cumulative_context=True
+    )
+    assert rep_struct.passed is True
+    assert rep_struct.fence_results[1].used_cumulative_context is True
+
+    # (b) Non-binding expression snippet (`a + 5`) does NOT poison subsequent statement fence (`assert_eq(a, 10)`)
+    non_unit_chain_md = (
+        "```moonbit\n"
+        "let a = 10\n"
+        "```\n\n"
+        "```moonbit\n"
+        "a + 5\n"
+        "```\n\n"
+        "```moonbit\n"
+        "assert_eq(a * 2, 20)\n"
+        "```\n"
+    )
+    rep_chain = validate_doc_code_fences(
+        non_unit_chain_md, bridge=bridge, sandbox_pool=sandbox_pool, doc_id="non_unit_chain", cumulative_context=True
+    )
+    assert rep_chain.passed is True
+    assert rep_chain.fence_results[2].used_cumulative_context is True
+
+    # (c) Multi-line HTML badge block stripped cleanly without leaving empty `<p>`/`<a>` tags,
+    #     while preserving multilingual (zh/ja) logo/prose blocks and non-badge text like `span`
+    html_readme = (
+        "# Multilingual MoonBit Kit\n\n"
+        '<p align="center">\n'
+        '  <a href="https://github.com/acme/kit/actions">\n'
+        '    <img src="https://img.shields.io/badge/ci-passing-green" alt="CI"/>\n'
+        "  </a>\n"
+        '  <a href="https://mooncakes.io/docs/acme/kit">\n'
+        '    <img src="https://img.shields.io/badge/mooncakes-0.2-blue"/>\n'
+        "  </a>\n"
+        "</p>\n\n"
+        '<p align="center">\n'
+        '  <img src="docs/logo.png" width="120"/>\n'
+        "  <b>中文文档说明 / 日本語ガイド</b>\n"
+        "</p>\n\n"
+        '<img src="https://img.shields.io/badge/ci-passing-green"/> span\n'
+    )
+    cleaned_html = clean_repo_markdown_prose(html_readme)
+    assert "img.shields.io/badge/mooncakes" not in cleaned_html
+    assert "github.com/acme/kit/actions" not in cleaned_html
+    assert '<p align="center">\n  <a ' not in cleaned_html
+    assert "docs/logo.png" in cleaned_html
+    assert "中文文档说明 / 日本語ガイド" in cleaned_html
+    assert "span" in cleaned_html  # `&nbsp;` regex fix must NOT strip letters `s,p,a,n`!
+
+    # (d) `materialize_apache2_examples_workspace` removes stale files on re-run
+    ws = tmp_path / "stale_ws"
+    ex1 = ApacheCodeExample(
+        rel_path="next/example/old.mbt",
+        spdx_license="Apache-2.0",
+        content="pub fn old_fn() -> Int {\n  1\n}\n",
+        sha256="1" * 64,
+        valid_1_0=True,
+    )
+    ex2 = ApacheCodeExample(
+        rel_path="next/example/new.mbt",
+        spdx_license="Apache-2.0",
+        content="pub fn new_fn() -> Int {\n  2\n}\n",
+        sha256="2" * 64,
+        valid_1_0=True,
+    )
+    mods_v1 = materialize_apache2_examples_workspace([ex1], ws)
+    assert len(mods_v1) == 1 and (mods_v1[0] / "old.mbt").is_file()
+    mods_v2 = materialize_apache2_examples_workspace([ex2], ws)
+    assert len(mods_v2) == 1
+    assert (mods_v2[0] / "new.mbt").is_file()
+    assert not (ws / "next" / "example" / "old.mbt").exists()
+
+
+def test_stage2_external_rl_dep_routing_and_stage3_repo_root_dirty_isolation(
+    tmp_path: Path,
+    bridge: MbtCoreBridge,
+    sandbox_pool: SnippetSandboxPool,
+) -> None:
+    mod = _load_full_harvest_module()
+
+    # (a) Stage 2 `_build_stage2_router_config` wires offline_dep_store_index & allowed_external_rl_deps
+    #     and remains pickleable for Stage 2 multiprocessing!
+    mc_cache = tmp_path / "mooncakes_cache"
+    dep_dir = mc_cache / "acme" / "extdep"
+    write_text_lf_nobom(
+        dep_dir / "moon.mod",
+        'name = "acme/extdep"\nversion = "0.1.0"\nlicense = "Apache-2.0"\n',
+    )
+    write_text_lf_nobom(dep_dir / "moon.pkg", "\n")
+    write_text_lf_nobom(dep_dir / "lib.mbt", "pub fn helper(x : Int) -> Int {\n  x + 1\n}\n")
+
+    router_cfg = mod._build_stage2_router_config(
+        pinned_clusters_manifest=None,
+        rl_mooncakes_cache_dir=mc_cache,
+        rl_allowed_external_deps=frozenset({"acme/extdep"}),
+        bridge=bridge,
+    )
+    assert "acme/extdep" in router_cfg.allowed_external_rl_deps
+    assert router_cfg.offline_dep_store_index is not None
+    assert "acme/extdep" in router_cfg.offline_dep_store_index
+    # Must round-trip through pickle for ProcessPoolExecutor Stage 2 workers
+    unpickled_cfg = pickle.loads(pickle.dumps(router_cfg))
+    assert "acme/extdep" in unpickled_cfg.allowed_external_rl_deps
+
+    # External-dep candidate is now RL-eligible under `router_cfg` (was rejected before fix!)
+    ext_cand = RoutableCandidate(
+        candidate_id="mc:acme/uses_ext@0.1.0",
+        module_or_repo="acme/uses_ext",
+        source_type="mooncakes",
+        version_or_sha="0.1.0",
+        repo_url="https://github.com/acme/uses_ext",
+        author="acme",
+        license_status="permissive",
+        spdx_license="Apache-2.0",
+        files=(
+            CandidateFileInput(
+                rel_path="moon.mod",
+                content='name = "acme/uses_ext"\nversion = "0.1.0"\nimport {\n  "acme/extdep@0.1.0",\n}\n',
+            ),
+            CandidateFileInput(
+                rel_path="moon.pkg",
+                content='import {\n  "acme/extdep",\n}\n',
+            ),
+            CandidateFileInput(
+                rel_path="lib.mbt",
+                content="pub fn run(x : Int) -> Int {\n  @extdep.helper(x)\n}\n",
+            ),
+            CandidateFileInput(
+                rel_path="lib_test.mbt",
+                content='test "t1" {\n  assert_eq(run(1), 2)\n}\ntest "t2" {\n  assert_eq(run(2), 3)\n}\n',
+            ),
+        ),
+    )
+    # Pair with a CPT anchor candidate so router can select an RL cluster cleanly
+    cpt_anchor = RoutableCandidate(
+        candidate_id="mc:acme/anchor@0.1.0",
+        module_or_repo="acme/anchor",
+        source_type="mooncakes",
+        version_or_sha="0.1.0",
+        repo_url="https://github.com/acme/anchor",
+        author="acme",
+        license_status="permissive",
+        spdx_license="Apache-2.0",
+        stage_lock="cpt_only",
+        files=(CandidateFileInput(rel_path="lib.mbt", content="pub fn a() -> Int {\n  1\n}\n"),),
+    )
+    routing_res = route_candidates([ext_cand, cpt_anchor], config=router_cfg)
+    assert routing_res.eligible_rl_cluster_count == 1
+
+    # (b) Stage 3 `_collect_repo_prose_cpt_records` NEVER bypasses submodule `dirty_rels`,
+    #     sibling submodules, or holdout decontamination via `repo_root`!
+    mono = tmp_path / "monorepo"
+    pkg_a = mono / "pkg_a"
+    pkg_b = mono / "pkg_b"
+    write_text_lf_nobom(pkg_a / "moon.mod", 'name = "acme/pkg_a"\nversion = "0.1.0"\n')
+    write_text_lf_nobom(pkg_b / "moon.mod", 'name = "acme/pkg_b"\nversion = "0.1.0"\n')
+    write_text_lf_nobom(
+        mono / "README.md",
+        "# Clean Monorepo Root\n\n"
+        "Top-level architecture documentation for the monorepo covering module layout, "
+        "build configuration, and zero-warning MoonBit 1.0 practices.\n\n"
+        "```moonbit\npub fn root_ok(x : Int) -> Int {\n  x + 1\n}\n```\n",
+    )
+    # Contaminated submodule README (`pkg_a/README.md` listed in dirty_paths_by_cid)
+    write_text_lf_nobom(
+        pkg_a / "README.md",
+        "# Contaminated Submodule A\n\n"
+        "This submodule README has abundant prose describing package architecture, types, "
+        "and MoonBit 1.0 APIs, yet is marked dirty in Stage 2 and must NEVER leak through "
+        "repo_root scanning.\n\n"
+        "```moonbit\npub fn dirty_a(x : Int) -> Int {\n  x * 2\n}\n```\n",
+    )
+    # Sibling submodule `pkg_b` NOT routed into CPT -> its README must NOT leak through repo_root!
+    write_text_lf_nobom(
+        pkg_b / "README.md",
+        "# Excluded Submodule B\n\n"
+        "This sibling submodule README has abundant prose describing package architecture, "
+        "types, and MoonBit 1.0 APIs, yet belongs to an unrouted sibling submodule and "
+        "must NEVER leak through repo_root scanning.\n\n"
+        "```moonbit\npub fn sibling_b(x : Int) -> Int {\n  x * 3\n}\n```\n",
+    )
+    # Holdout-leaking doc at repo_root/docs/guide.md -> blocked by `decontam_index`!
+    holdout_snippet = (
+        "pub fn leaked_holdout_prose_fn(a : Int, b : Int) -> Int {\n"
+        "  let c = a + b\n"
+        "  let d = c * 3\n"
+        "  let e = d - 2\n"
+        "  e + a + b\n"
+        "}\n"
+    )
+    write_text_lf_nobom(
+        mono / "docs" / "guide.md",
+        "# Holdout Guide\n\n"
+        "This repository design guide provides detailed prose documentation on MoonBit 1.0 "
+        "module organization, pure Wasm compilation targets, and testing patterns, while "
+        "embedding a holdout benchmark snippet that must be rejected by decontamination.\n\n"
+        f"```moonbit\n{holdout_snippet}```\n",
+    )
+    decontam_idx = HoldoutDecontamIndex.build(
+        extra_snippets=[HoldoutCodeSnippet(benchmark="demo", task_id="demo/prose1", code=holdout_snippet)],
+        run_moon_fmt=False,
+    )
+
+    row_a = _make_cpt_routing(cid="gh:acme/mono#pkg_a", repo="acme/mono", cluster_id="cl_mono").to_row_dict()
+    cand_map = {
+        "gh:acme/mono#pkg_a": {"kind": "module", "dir": str(pkg_a), "repo_root": str(mono), "repo": "acme/mono"},
+    }
+    prose_recs, prose_summary = mod._collect_repo_prose_cpt_records(
+        routed_rows=[row_a],
+        cand_dir_map=cand_map,
+        dirty_paths_by_cid={"gh:acme/mono#pkg_a": {"README.md"}},
+        excluded_urls=set(),
+        sources_config=REPO_ROOT / "configs" / "sources.yaml",
+        cpt_builder=CptCorpusBuilder(bridge=bridge),
+        bridge=bridge,
+        sandbox_pool=sandbox_pool,
+        ckpt_path=tmp_path / "mono_prose_ckpt.jsonl",
+        resume=False,
+        decontam_index=decontam_idx,
+    )
+    assert len(prose_recs) == 1
+    assert "Clean Monorepo Root" in prose_recs[0].text
+    assert "Contaminated Submodule A" not in prose_recs[0].text
+    assert "Excluded Submodule B" not in prose_recs[0].text
+    assert "Holdout Guide" not in prose_recs[0].text
+    assert prose_summary["outcomes"].get("repo_prose_rejected:holdout_decontam", 0) >= 1

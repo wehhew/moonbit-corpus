@@ -176,7 +176,7 @@ moonbit-corpus/
   - `fim_spans` (`list<struct<kind: string, start_byte: int32, end_byte: int32>>`)：精确对齐函数体/类型定义的字节跨度；
   - `token_count` (`int32`)：基于主力目标模型分词器统计的 Token 数。
 - **`sft_permissive`**（严格保持 13 列 `SFT_PERMISSIVE_ARROW_SCHEMA` 不变）：
-  - `messages` (`list<struct<role: string, content: string>>`)：标准多轮对话格式（`docstring_to_code` 的 Prompt 函数签名统一来自 `.mbt` 源码并完整保留位置/标签参数名；`mbti_to_impl` 在 ```` ```mbti ```` 围栏内提供规范 `.mbti` 接口并要求助手输出保留显式参数名的零警告 `.mbt` 实现；`config_migration` 提供无损 `moon.mod.json`/`moon.pkg.json` → 1.0 `moon.mod`/`moon.pkg` 迁移对）；
+  - `messages` (`list<struct<role: string, content: string>>`)：标准多轮对话格式（`docstring_to_code` 的 Prompt 函数签名统一来自 `.mbt` 源码并完整保留位置/标签参数名；`mbti_to_impl` 在 ```` ```mbti ```` 围栏内提供与文件完整对齐的规范 `.mbti` 接口并要求助手输出保留显式参数名的零警告 `.mbt` 实现；`config_migration` 提供无损 `moon.mod.json`/`moon.pkg.json` → 1.0 `moon.mod`/`moon.pkg` 迁移对，排除需 `moon.work` 的本地路径或未版本化依赖）；
   - `task_type` (`string`)：`docstring_to_code` | `compiler_repair` | `verified_translation` | `code_to_test` | `semantic_bugfix` | `mbti_to_impl` | `config_migration`；
   - `compile_verified` (`bool`) / `test_verified` (`bool`)（其中 `verified_translation`、`code_to_test` 与 `semantic_bugfix` 同级强制 `test_verified=True`，须通过零权限 Wasm 沙箱测试验证；`config_migration` 通过 `config_guard` 零危险钩子 + `moonbitlang/moon_config` 解析 + `moon check --frozen --no-mbti --deny-warn` 验证 `compile_verified=True`）。
 - **`rl_verifiable`**（原生兼容 `verl` RLVR 格式）：
