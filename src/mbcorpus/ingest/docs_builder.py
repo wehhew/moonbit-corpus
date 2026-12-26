@@ -22,6 +22,7 @@ from mbcorpus.ingest.github_repos import (
     verify_not_shallow,
 )
 from mbcorpus.io_utils import (
+    force_rmtree,
     iter_project_files,
     read_text_bom_safe,
     sha256_bytes,
@@ -856,11 +857,13 @@ def extract_moonbit_fences(markdown_text: str) -> list[tuple[int, str, str]]:
 
 
 _MISSING_CONTEXT_DIAG_RE = re.compile(
-    r"(?i)(?:\bunbound\b|\bundefined\b|\bnot\s+found\b|\bnot\s+defined\b"
+    r"(?i)(?:\bunbound\b|\bundefined\b|\bnot\s+found\b|\bnot\s+defined\b|\bnot\s+in\s+scope\b"
     r"|\bhas\s+no\s+(?:method|field)\b|\bdoes\s+not\s+implement\b"
+    r"|\bno\s+record\s+definition\b|\bis\s+not\s+a\s+constructor\b|\bno\s+such\b"
     r"|\bcannot\s+find\b|\bunknown\s+(?:type|constructor|field|method|trait|label)\b"
     r"|\bconstructor\b.*\bnot\b|\btrait\b.*\bnot\b)"
 )
+_STMT_BINDING_RE = re.compile(r"\b(?:let|fn)\b")
 
 
 def _is_potentially_missing_context_error(chk_or_eval: Any) -> bool:
@@ -1193,7 +1196,12 @@ def validate_doc_code_fences(
         if fence_passed:
             passed_count += 1
             if wrapped_test:
-                accumulated_stmt_fences.append(code)
+                # Only accumulate statement fences that introduce local bindings (`let`/`fn`) so
+                # pure non-Unit expression snippets (e.g. `a + 5`) never poison later fences with
+                # `moonc` Error [4139] ("value cannot be implicitly ignored").
+                code_no_comments = re.sub(r"//[^\n]*", "", code)
+                if _STMT_BINDING_RE.search(code_no_comments):
+                    accumulated_stmt_fences.append(code)
             else:
                 test_blk_cnt = int(ana.get("feature_counts", {}).get("test_block", 0))
                 if test_blk_cnt == 0 or cur_non_test_syms:
@@ -1404,6 +1412,8 @@ _SAFE_SLUG_RE = re.compile(r"[^A-Za-z0-9_]+")
 def materialize_apache2_examples_workspace(
     apache2_examples: Sequence[ApacheCodeExample | Mapping[str, Any]],
     dest_dir: Path,
+    *,
+    clean_dest: bool = True,
 ) -> list[Path]:
     """Materialize extracted `moonbit-docs` `Apache-2.0` code examples (`next/sources`, `next/example`)
     into a clean local workspace of MoonBit modules ready for Stage 2/3/4 ingestion.
@@ -1412,8 +1422,12 @@ def materialize_apache2_examples_workspace(
     - Standalone valid `.mbt` example files outside any `moon.mod` tree are wrapped into isolated
       single-file Apache-2.0 modules under `<dest_dir>/_standalone/` so `CptCorpusBuilder` and
       `sft_builder` can compile-verify each example independently without cross-file symbol clashes.
+    - When `clean_dest=True` (default), clears previous materialized output before writing so
+      deleted upstream examples never linger across runs.
     """
     dest_resolved = dest_dir.resolve()
+    if clean_dest and dest_resolved.exists():
+        force_rmtree(dest_resolved)
     dest_resolved.mkdir(parents=True, exist_ok=True)
 
     normalized_items: list[tuple[str, str, bool | None]] = []
@@ -1504,7 +1518,10 @@ _HTML_BADGE_IMG_RE = re.compile(
     rf"<img\b[^>]*src=[\"']https?://[^\"']*{_BADGE_HOST_PATTERN}[^\"']*[\"'][^>]*>",
     re.IGNORECASE,
 )
+_HTML_IMG_TAG_RE = re.compile(r"<img\b[^>]*>", re.IGNORECASE)
 _HTML_TAG_STRIP_RE = re.compile(r"</?(?:p|div|a|span|center|br|img)\b[^>]*>", re.IGNORECASE)
+_HTML_ENTITY_NBSP_RE = re.compile(r"&nbsp;", re.IGNORECASE)
+_HTML_BLOCK_OPEN_RE = re.compile(r"^[ \t]*<(?P<tag>p|div|center)\b[^>]*>", re.IGNORECASE)
 
 _PROSE_ALLOWED_ROOT_DOC_NAMES: frozenset[str] = frozenset(
     {
@@ -1579,6 +1596,22 @@ class PermissiveRepoProseDoc:
         }
 
 
+def _is_badge_only_html_fragment(fragment: str) -> bool:
+    has_html_badge = bool(_HTML_BADGE_IMG_RE.search(fragment))
+    has_md_badge = bool(_MD_BADGE_TOKEN_RE.search(fragment) or _MD_REF_BADGE_TOKEN_RE.search(fragment))
+    if not (has_html_badge or has_md_badge):
+        return False
+    without_badge_imgs = _HTML_BADGE_IMG_RE.sub("", fragment)
+    # Never strip blocks that also include a non-badge image (e.g. a project logo)
+    if _HTML_IMG_TAG_RE.search(without_badge_imgs):
+        return False
+    rem = _MD_BADGE_TOKEN_RE.sub("", without_badge_imgs)
+    rem = _MD_REF_BADGE_TOKEN_RE.sub("", rem)
+    rem = _HTML_TAG_STRIP_RE.sub("", rem)
+    rem = _HTML_ENTITY_NBSP_RE.sub("", rem)
+    return not rem.strip(" \t\r\n|·•-")
+
+
 def _is_badge_only_line(line: str) -> bool:
     stripped = line.strip()
     if not stripped:
@@ -1592,16 +1625,41 @@ def _is_badge_only_line(line: str) -> bool:
         return True
     # HTML badge-only lines (<p align="center"><a ...><img src="...shields.io..."></a></p>)
     if _HTML_BADGE_IMG_RE.search(stripped):
-        rem_html = _HTML_TAG_STRIP_RE.sub("", stripped)
-        if not rem_html.strip(" \t|·•-&nbsp;"):
-            return True
+        return _is_badge_only_html_fragment(stripped)
     return False
+
+
+def _match_multiline_html_badge_block_end(lines: Sequence[str], start_idx: int, max_lines: int = 30) -> int | None:
+    """If `lines[start_idx]` opens a multi-line `<p>` / `<div>` / `<center>` block that contains
+    ONLY badge images/links (and zero prose or non-badge images), return its inclusive closing
+    line index; otherwise return `None`.
+    """
+    m_open = _HTML_BLOCK_OPEN_RE.match(lines[start_idx])
+    if not m_open:
+        return None
+    tag = m_open.group("tag").lower()
+    open_re = re.compile(rf"<{tag}\b[^>]*>", re.IGNORECASE)
+    close_re = re.compile(rf"</{tag}\s*>", re.IGNORECASE)
+    depth = len(open_re.findall(lines[start_idx])) - len(close_re.findall(lines[start_idx]))
+    if depth <= 0:
+        return None
+    limit = min(len(lines), start_idx + max_lines)
+    j = start_idx + 1
+    while j < limit:
+        if _FENCE_OPEN_RE.match(lines[j]):
+            return None
+        depth += len(open_re.findall(lines[j])) - len(close_re.findall(lines[j]))
+        if depth <= 0:
+            fragment = "\n".join(lines[start_idx : j + 1])
+            return j if _is_badge_only_html_fragment(fragment) else None
+        j += 1
+    return None
 
 
 def clean_repo_markdown_prose(raw_markdown: str) -> str:
     """Clean a permissive repository's Markdown prose for CPT ingestion:
     - Normalizes UTF-8 BOM / CRLF -> LF,
-    - Removes CI/shields/coverage badge-only lines outside code fences,
+    - Removes CI/shields/coverage badge-only lines and multi-line HTML badge wrapper blocks outside code fences,
     - Normalizes MoonBit fences (`mbt`, `mbt check`, `moonbit check` -> `moonbit`, preserving `moonbit nocheck`)
       and strips Sphinx `// start` / `// end` region markers inside MoonBit fences,
     - Collapses excessive blank lines (3+ -> 2) outside code fences.
@@ -1656,6 +1714,11 @@ def clean_repo_markdown_prose(raw_markdown: str) -> str:
                 out_lines.extend(lines[i : j + 1])
             blank_run = 0
             i = j + 1
+            continue
+
+        badge_block_end = _match_multiline_html_badge_block_end(lines, i)
+        if badge_block_end is not None:
+            i = badge_block_end + 1
             continue
 
         if _is_badge_only_line(line):

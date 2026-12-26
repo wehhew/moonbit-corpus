@@ -58,6 +58,7 @@ from mbcorpus.builders.sft_builder import (
     _assistant_mbt_preserves_param_names,
     _infer_config_migration_target_filename,
     _strip_comments_and_strings_keep_layout,
+    _validate_moon_mod_import_entries,
     estimate_sft_messages_tokens,
     extract_mbti_code_blocks,
     extract_moonbit_code_blocks,
@@ -830,12 +831,26 @@ def _audit_sft_record_layer4(row: Mapping[str, Any]) -> dict[str, list[str]]:
         checked_assistant_texts = assistant_texts
 
     assistant_blocks: list[str] = []
+    fenced_assistant_blocks: list[str] = []
     for atxt in checked_assistant_texts:
         extracted = extract_moonbit_code_blocks(atxt)
         if extracted:
+            fenced_assistant_blocks.extend(extracted)
             assistant_blocks.extend(extracted)
         elif atxt.strip():
             assistant_blocks.append(atxt)
+
+    if task_type == "mbti_to_impl" and not fenced_assistant_blocks:
+        if rec_id not in issues["erased_mbti_signature_in_prompt"]:
+            issues["erased_mbti_signature_in_prompt"].append(rec_id)
+    elif task_type == "config_migration":
+        joined_asst = "\n".join(checked_assistant_texts)
+        has_json_asst_fence = bool(
+            _extract_fenced_blocks_by_lang(joined_asst, frozenset({"json", "jsonc"}))
+        )
+        if not fenced_assistant_blocks or has_json_asst_fence:
+            if rec_id not in issues["invalid_config_migration"]:
+                issues["invalid_config_migration"].append(rec_id)
 
     for code_blk in assistant_blocks:
         if has_double_option_antipattern(code_blk):
@@ -860,12 +875,18 @@ def _audit_sft_record_layer4(row: Mapping[str, Any]) -> dict[str, list[str]]:
                 combined_user, "\n".join(checked_assistant_texts)
             )
             norm_cfg = _normalize_lf(code_blk).strip()
+            mod_imports_ok = (
+                _validate_moon_mod_import_entries(norm_cfg)[0]
+                if target_cfg == "moon.mod"
+                else True
+            )
             if (
                 target_cfg not in ("moon.mod", "moon.pkg")
                 or not norm_cfg
                 or norm_cfg.startswith("{")
                 or _DEPRECATED_CONFIG_SYNTAX_RE.search(norm_cfg)
                 or has_dangerous_config_hooks(target_cfg, norm_cfg)
+                or not mod_imports_ok
             ):
                 if rec_id not in issues["invalid_config_migration"]:
                     issues["invalid_config_migration"].append(rec_id)
